@@ -3,8 +3,9 @@
 -- Version: 1.0.0
 -- Date: 2026-03-07
 
--- Enable UUID generation
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+-- Enable required extensions
+-- Note: gen_random_uuid() is built-in since PostgreSQL 13+
+-- pgcrypto provides additional crypto functions if needed
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- Create database (run as postgres superuser)

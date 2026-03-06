@@ -10,7 +10,7 @@ Group=trading
 WorkingDirectory=/opt/stock_automation
 Environment="PATH=/opt/stock_automation/venv/bin"
 EnvironmentFile=/opt/stock_automation/config/.env
-ExecStart=/opt/stock_automation/venv/bin/python3 -m src.main
+ExecStart=/opt/stock_automation/venv/bin/python3 -m stock_automation.main
 Restart=always
 RestartSec=10
 

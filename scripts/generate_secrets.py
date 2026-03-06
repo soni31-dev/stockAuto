@@ -114,7 +114,7 @@ DISCORD_WEBHOOK_URL=
     print("  3. Rotate keys periodically for security")
     print()
     print("To test encryption:")
-    print(f"  python3 -c \"from cryptography.fernet import Fernet; f = Fernet(b'{fernet_key}'); print(f.encrypt(b'test'))\"")
+    print(f"  python3 -c \"from cryptography.fernet import Fernet; f = Fernet('{fernet_key}'.encode()); print(f.encrypt(b'test'))\"")
     print()
 
 

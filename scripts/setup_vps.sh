@@ -57,7 +57,7 @@ update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
 update-alternatives --set python3 /usr/bin/python3.11
 
 # Verify Python version
-PYTHON_VERSION=$(python3 --version)
+PYTHON_VERSION=$(python3 --version 2>&1) || { echo -e "${RED}✗ Python 3.11 installation failed${NC}"; exit 1; }
 echo -e "${GREEN}✓ Python installed: ${PYTHON_VERSION}${NC}"
 
 echo -e "${GREEN}Step 4: Installing PostgreSQL 15+...${NC}"
@@ -72,7 +72,7 @@ systemctl start postgresql
 systemctl enable postgresql
 
 # Verify PostgreSQL version
-PG_VERSION=$(psql --version)
+PG_VERSION=$(psql --version 2>&1) || { echo -e "${RED}✗ PostgreSQL installation failed${NC}"; exit 1; }
 echo -e "${GREEN}✓ PostgreSQL installed: ${PG_VERSION}${NC}"
 
 echo -e "${GREEN}Step 5: Installing Redis...${NC}"
@@ -87,7 +87,7 @@ systemctl restart redis-server
 systemctl enable redis-server
 
 # Verify Redis
-REDIS_VERSION=$(redis-server --version)
+REDIS_VERSION=$(redis-server --version 2>&1) || { echo -e "${RED}✗ Redis installation failed${NC}"; exit 1; }
 echo -e "${GREEN}✓ Redis installed: ${REDIS_VERSION}${NC}"
 
 echo -e "${GREEN}Step 6: Creating Python virtual environment...${NC}"

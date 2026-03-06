@@ -60,15 +60,28 @@ echo -e "${GREEN}✓ Database and user created${NC}"
 
 echo -e "${GREEN}Step 2: Running schema initialization...${NC}"
 
+# Determine script directory and project root
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+
+# Validate schema files exist
+for schema_file in init_db.sql credentials.sql system_config.sql; do
+    if [[ ! -f "${PROJECT_ROOT}/database/schemas/${schema_file}" ]]; then
+        echo -e "${YELLOW}✗ Schema file not found: database/schemas/${schema_file}${NC}"
+        echo "Ensure you are running from the project root or schema files exist."
+        exit 1
+    fi
+done
+
 # Run init_db.sql
-sudo -u postgres psql -d ${DB_NAME} -f database/schemas/init_db.sql
+sudo -u postgres psql -d ${DB_NAME} -f "${PROJECT_ROOT}/database/schemas/init_db.sql"
 
 # Run credentials.sql
-sudo -u postgres psql -d ${DB_NAME} -f database/schemas/credentials.sql
+sudo -u postgres psql -d ${DB_NAME} -f "${PROJECT_ROOT}/database/schemas/credentials.sql"
 echo -e "${GREEN}✓ credentials table created${NC}"
 
 # Run system_config.sql
-sudo -u postgres psql -d ${DB_NAME} -f database/schemas/system_config.sql
+sudo -u postgres psql -d ${DB_NAME} -f "${PROJECT_ROOT}/database/schemas/system_config.sql"
 echo -e "${GREEN}✓ system_config table created with initial parameters${NC}"
 
 echo ""

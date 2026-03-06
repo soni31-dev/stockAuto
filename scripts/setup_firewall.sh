@@ -34,9 +34,10 @@ echo -e "${GREEN}Step 3: Allowing HTTPS (port 443)...${NC}"
 ufw allow 443/tcp comment 'HTTPS for dashboard'
 
 echo -e "${GREEN}Step 4: Configuring PostgreSQL (port 5432)...${NC}"
-# PostgreSQL should only be accessible from localhost
-# No external rule needed - only loopback access
-echo -e "${YELLOW}PostgreSQL will only be accessible from localhost (127.0.0.1)${NC}"
+# Explicitly deny external PostgreSQL access as defense-in-depth
+# PostgreSQL binds to localhost by default, but this ensures firewall blocks it too
+ufw deny 5432/tcp comment 'Deny external PostgreSQL access'
+echo -e "${YELLOW}PostgreSQL explicitly blocked from external access (localhost only)${NC}"
 
 echo -e "${GREEN}Step 5: Enabling UFW...${NC}"
 # Enable firewall

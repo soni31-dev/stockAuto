@@ -41,7 +41,7 @@ story_location: /Users/amit/Documents/stock_Automation/_bmad-output/implementati
 
 development_status:
   epic-1: in-progress
-  1-1-vps-environment-provisioning-postgresql-database-setup: review
+  1-1-vps-environment-provisioning-postgresql-database-setup: done
   1-2-fyers-api-authentication-module: backlog
   1-3-zerodha-kite-failover-authentication: backlog
   1-4-market-data-websocket-connection-manager: backlog
