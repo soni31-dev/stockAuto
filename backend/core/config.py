@@ -1,0 +1,90 @@
+"""
+Application configuration using Pydantic Settings.
+Loads from config/.env file with type-safe validation.
+"""
+
+import logging
+from typing import Optional
+
+from pydantic import model_validator
+from pydantic_settings import BaseSettings
+
+logger = logging.getLogger(__name__)
+
+
+class Settings(BaseSettings):
+    """Type-safe application settings with environment validation."""
+
+    # FYERS API
+    fyers_app_id: str = ""
+    fyers_secret_key: str = ""
+    fyers_redirect_url: str = "http://localhost:8000/api/auth/fyers/callback"
+
+    # Zerodha (Failover) - Story 1.3
+    zerodha_api_key: str = ""
+    zerodha_api_secret: str = ""
+
+    # Database
+    db_host: str = "localhost"
+    db_port: int = 5432
+    db_name: str = "stock_automation"
+    db_user: str = "trading_user"
+    db_password: str = ""
+
+    # Encryption
+    fernet_key: str = ""
+
+    # Environment
+    environment: str = "development"
+
+    # Telegram (Story 1.8)
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
+    # Discord (Optional, Story 1.8)
+    discord_webhook_url: Optional[str] = None
+
+    # JWT (Story 1.10)
+    jwt_secret_key: str = ""
+    jwt_algorithm: str = "HS256"
+    jwt_expiration_hours: int = 24
+
+    # System
+    max_workers: int = 6
+    ops_limit: int = 8  # SEBI <10 OPS, use 8 for safety
+
+    model_config = {
+        "env_file": "config/.env",
+        "env_file_encoding": "utf-8",
+        "case_sensitive": False,
+    }
+
+    @model_validator(mode="after")
+    def validate_production_settings(self) -> "Settings":
+        """Validate critical fields are set in production environment."""
+        if self.environment == "production":
+            missing = []
+            if not self.db_password:
+                missing.append("DB_PASSWORD")
+            if not self.fernet_key:
+                missing.append("FERNET_KEY")
+            if not self.jwt_secret_key:
+                missing.append("JWT_SECRET_KEY")
+            if missing:
+                raise ValueError(
+                    f"Required settings missing for production: {', '.join(missing)}"
+                )
+        return self
+
+    @property
+    def database_url(self) -> str:
+        return f"postgresql+asyncpg://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}"
+
+    @property
+    def database_url_sync(self) -> str:
+        return f"postgresql://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}"
+
+
+def get_settings() -> Settings:
+    """Factory function for settings. Allows override in tests."""
+    return Settings()
