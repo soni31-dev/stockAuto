@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     # Zerodha (Failover) - Story 1.3
     zerodha_api_key: str = ""
     zerodha_api_secret: str = ""
+    zerodha_redirect_url: str = "http://localhost:8000/api/auth/zerodha/callback"
 
     # Database
     db_host: str = "localhost"

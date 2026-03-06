@@ -20,6 +20,7 @@ redis[hiredis]==5.0.1        # Redis client with hiredis C parser
 
 # Broker SDKs
 fyers-apiv3>=3.0.0           # FYERS API v3 SDK (primary broker)
+kiteconnect>=4.0.0           # Zerodha Kite Connect SDK (failover broker)
 
 # HTTP & WebSocket
 aiohttp==3.9.1               # Async HTTP client/server
