@@ -1,0 +1,44 @@
+[Unit]
+Description=Stock Automation Trading System
+After=network.target postgresql.service redis-server.service
+Wants=postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=trading
+Group=trading
+WorkingDirectory=/opt/stock_automation
+Environment="PATH=/opt/stock_automation/venv/bin"
+EnvironmentFile=/opt/stock_automation/config/.env
+ExecStart=/opt/stock_automation/venv/bin/python3 -m src.main
+Restart=always
+RestartSec=10
+
+# Watchdog configuration for auto-restart
+WatchdogSec=60
+NotifyAccess=all
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/stock_automation/logs
+ReadOnlyPaths=/opt/stock_automation
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=trading_system
+
+# Graceful shutdown
+TimeoutStopSec=30
+KillMode=mixed
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

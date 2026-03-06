@@ -1,0 +1,181 @@
+# generated: 2026-03-07
+# project: stock_Automation
+# project_key: NOKEY
+# tracking_system: file-system
+# story_location: /Users/amit/Documents/stock_Automation/_bmad-output/implementation-artifacts
+
+# STATUS DEFINITIONS:
+# ==================
+# Epic Status:
+#   - backlog: Epic not yet started
+#   - in-progress: Epic actively being worked on
+#   - done: All stories in epic completed
+#
+# Epic Status Transitions:
+#   - backlog → in-progress: Automatically when first story is created (via create-story)
+#   - in-progress → done: Manually when all stories reach 'done' status
+#
+# Story Status:
+#   - backlog: Story only exists in epic file
+#   - ready-for-dev: Story file created in stories folder
+#   - in-progress: Developer actively working on implementation
+#   - review: Ready for code review (via Dev's code-review workflow)
+#   - done: Story completed
+#
+# Retrospective Status:
+#   - optional: Can be completed but not required
+#   - done: Retrospective has been completed
+#
+# WORKFLOW NOTES:
+# ===============
+# - Epic transitions to 'in-progress' automatically when first story is created
+# - Stories can be worked in parallel if team capacity allows
+# - SM typically creates next story after previous one is 'done' to incorporate learnings
+# - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
+
+generated: 2026-03-07
+project: stock_Automation
+project_key: NOKEY
+tracking_system: file-system
+story_location: /Users/amit/Documents/stock_Automation/_bmad-output/implementation-artifacts
+
+development_status:
+  epic-1: in-progress
+  1-1-vps-environment-provisioning-postgresql-database-setup: review
+  1-2-fyers-api-authentication-module: backlog
+  1-3-zerodha-kite-failover-authentication: backlog
+  1-4-market-data-websocket-connection-manager: backlog
+  1-5-market-depth-websocket-for-order-flow: backlog
+  1-6-order-updates-websocket-connection: backlog
+  1-7-structured-logging-with-audit-trail: backlog
+  1-8-telegram-and-discord-alert-integration: backlog
+  1-9-dashboard-backend-fastapi-foundation: backlog
+  1-10-basic-jwt-authentication-for-api-endpoints: backlog
+  epic-1-retrospective: optional
+
+  epic-2: backlog
+  2-1-single-candlestick-pattern-detection: backlog
+  2-2-dual-candlestick-pattern-detection: backlog
+  2-3-triple-candlestick-pattern-detection: backlog
+  2-4-chart-pattern-detection-double-top-bottom-h-s-triangles: backlog
+  2-5-fake-breakout-reversal-detection: backlog
+  2-6-orb-setup-preparation: backlog
+  epic-2-retrospective: optional
+
+  epic-3: backlog
+  3-1-independent-timeframe-scanning-loops: backlog
+  3-2-timeframe-priority-hierarchy-enforcement: backlog
+  3-3-timeframe-specific-exit-windows: backlog
+  3-4-timeframe-specific-ema-configuration: backlog
+  3-5-base-confidence-score-calculation: backlog
+  3-6-rsi-and-macd-basic-scoring: backlog
+  3-7-confidence-threshold-enforcement: backlog
+  epic-3-retrospective: optional
+
+  epic-4: backlog
+  4-1-position-sizing-with-1-risk-per-trade: backlog
+  4-2-daily-loss-limit-enforcement-3-max: backlog
+  4-3-per-stock-allocation-limit-20-max: backlog
+  4-4-max-open-positions-limit-3-concurrent: backlog
+  4-5-stop-loss-calculation-and-order-placement: backlog
+  4-6-trailing-stop-loss-at-80-of-peak-profit: backlog
+  4-7-time-based-exit-and-auto-square-off: backlog
+  4-8-emergency-kill-switch-dashboard-telegram: backlog
+  epic-4-retrospective: optional
+
+  epic-5: backlog
+  5-1-event-calendar-database-and-management-api: backlog
+  5-2-event-based-confidence-threshold-increase: backlog
+  5-3-event-based-position-size-reduction: backlog
+  5-4-us-fed-decision-trading-block-first-30-minutes: backlog
+  epic-5-retrospective: optional
+
+  epic-6: backlog
+  6-1-adx-calculation-for-trend-strength: backlog
+  6-2-vwap-consistency-analysis-for-range-detection: backlog
+  6-3-atr-volatility-classification: backlog
+  6-4-market-regime-classification-and-storage: backlog
+  6-5-regime-based-pattern-filtering: backlog
+  epic-6-retrospective: optional
+
+  epic-7: backlog
+  7-1-relative-strength-calculation-vs-nifty-50: backlog
+  7-2-liquidity-filter-minimum-average-daily-volume: backlog
+  7-3-atr-volatility-filter-minimum-daily-range: backlog
+  7-4-market-cap-classification-and-filter: backlog
+  7-5-final-watchlist-scoring-and-daily-selection: backlog
+  epic-7-retrospective: optional
+
+  epic-8: backlog
+  8-1-nse-fii-dii-data-scraper: backlog
+  8-2-fii-dii-bias-classification-consecutive-days-analysis: backlog
+  8-3-fii-dii-confidence-score-adjustment: backlog
+  epic-8-retrospective: optional
+
+  epic-9: backlog
+  9-1-ema-gradient-scoring-25-pts-max: backlog
+  9-2-vwap-with-1sd-and-2sd-bands: backlog
+  9-3-vwap-pullback-detection-with-s-r-confluence-bonus: backlog
+  epic-9-retrospective: optional
+
+  epic-10: backlog
+  10-1-exit-priority-framework-implementation: backlog
+  10-2-1r-profit-detection-and-partial-exit: backlog
+  10-3-stop-loss-to-breakeven-after-partial-exit: backlog
+  10-4-atr-target-exit-timeframe-specific-multipliers: backlog
+  10-5-s-r-zone-exit-0-3-tolerance: backlog
+  10-6-dead-trade-exit-40-confidence-at-halfway-point: backlog
+  10-7-max-time-exit-with-2-candle-buffer: backlog
+  10-8-remaining-position-trailing-stop-after-partial-exit: backlog
+  epic-10-retrospective: optional
+
+  epic-11: backlog
+  11-1-orb-range-capture-9-15-9-45-am-min-0-5-range: backlog
+  11-2-breakout-detection-with-volume-confirmation: backlog
+  11-3-orb-risk-management-sl-at-opposite-end-target-range-projected: backlog
+  epic-11-retrospective: optional
+
+  epic-12: backlog
+  12-1-obi-calculation-from-5-level-depth: backlog
+  12-2-volume-delta-calculation-60-second-window: backlog
+  12-3-obi-gradient-scoring-0-3-15pts-max-30pts: backlog
+  12-4-large-order-detection-5-avg-size-5pts-bonus: backlog
+  12-5-momentum-death-exit-rsi-extreme-volume-delta-flip: backlog
+  epic-12-retrospective: optional
+
+  epic-13: backlog
+  13-1-6-dimension-integration-with-final-weighting: backlog
+  13-2-rsi-gradient-scoring-50-60-optimal-15pts: backlog
+  13-3-macd-histogram-acceleration-scoring: backlog
+  13-4-s-r-vwap-combined-scoring-max-15pts-confluence-5: backlog
+  13-5-enhanced-volume-profile-with-recency-weighting: backlog
+  epic-13-retrospective: optional
+
+  epic-14: backlog
+  14-1-real-time-positions-table-with-websocket-updates-jwt-authentication: backlog
+  14-2-confidence-breakdown-visualization: backlog
+  14-3-configuration-panel-with-150-parameters: backlog
+  14-4-trade-history-with-pagination-and-filters-system-status-monitoring: backlog
+  14-5-emergency-kill-switch-prominence: backlog
+  14-6-event-calendar-dashboard-ui-integration: backlog
+  14-7-backtesting-ui-with-job-configuration-and-results: backlog
+  epic-14-retrospective: optional
+
+  epic-15: backlog
+  15-1-historical-data-loader-with-candle-reconstruction: backlog
+  15-2-frozen-logic-engine-with-zero-lookahead-bias: backlog
+  15-3-performance-metrics-and-per-pattern-analysis: backlog
+  epic-15-retrospective: optional
+
+  epic-16: backlog
+  16-1-5-year-audit-trail-with-immutable-logs: backlog
+  16-2-production-error-handling-with-auto-recovery: backlog
+  16-3-security-hardening-encryption-ssh-firewall-ssl: backlog
+  16-4-deployment-automation-with-runbooks: backlog
+  epic-16-retrospective: optional
+
+  epic-17: backlog
+  17-1-paper-trading-mode-with-realistic-fills-and-slippage: backlog
+  17-2-performance-tracking-against-5-success-criteria: backlog
+  17-3-gradual-capital-deployment-20-40-70-100: backlog
+  epic-17-retrospective: optional
