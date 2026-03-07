@@ -4,6 +4,7 @@ Loads from config/.env file with type-safe validation.
 """
 
 import logging
+from functools import lru_cache
 from typing import Optional
 
 from pydantic import model_validator
@@ -50,6 +51,10 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expiration_hours: int = 24
 
+    # Admin Credentials (Story 1.10)
+    admin_username: str = "admin"
+    admin_password_hash: str = ""
+
     # System
     max_workers: int = 6
     ops_limit: int = 8  # SEBI <10 OPS, use 8 for safety
@@ -71,6 +76,8 @@ class Settings(BaseSettings):
                 missing.append("FERNET_KEY")
             if not self.jwt_secret_key:
                 missing.append("JWT_SECRET_KEY")
+            if not self.admin_password_hash:
+                missing.append("ADMIN_PASSWORD_HASH")
             if missing:
                 raise ValueError(
                     f"Required settings missing for production: {', '.join(missing)}"
@@ -86,6 +93,7 @@ class Settings(BaseSettings):
         return f"postgresql://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}"
 
 
+@lru_cache
 def get_settings() -> Settings:
-    """Factory function for settings. Allows override in tests."""
+    """Factory function for settings. Cached after first call."""
     return Settings()

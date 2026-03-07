@@ -434,5 +434,6 @@ class TestSettings:
             db_password="secure_pass",
             fernet_key="secure_key",
             jwt_secret_key="secure_jwt",
+            admin_password_hash="$2b$12$test_hash",
         )
         assert settings.environment == "production"

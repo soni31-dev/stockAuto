@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.dependencies import get_db
+from backend.api.dependencies import get_current_user, get_db
 
 router = APIRouter(prefix="/system", tags=["system"])
 
@@ -15,7 +15,10 @@ _start_time = time.monotonic()
 
 
 @router.get("/status")
-async def get_system_status(db: AsyncSession = Depends(get_db)):
+async def get_system_status(
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     """Return system health information."""
     db_status = "connected"
     try:
@@ -33,6 +36,6 @@ async def get_system_status(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/kill-switch", status_code=501)
-async def kill_switch():
+async def kill_switch(username: str = Depends(get_current_user)):
     """Kill switch stub — not yet implemented."""
     return {"detail": "Kill switch not implemented", "error_code": "NOT_IMPLEMENTED"}

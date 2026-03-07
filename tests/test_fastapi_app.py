@@ -20,13 +20,14 @@ def mock_db_session():
 
 @pytest.fixture
 def client(mock_db_session):
-    """Async test client with mocked database dependency."""
-    from backend.api.dependencies import get_db
+    """Async test client with mocked database and auth dependencies."""
+    from backend.api.dependencies import get_current_user, get_db
 
     async def override_get_db():
         yield mock_db_session
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = lambda: "admin"
     yield
     app.dependency_overrides.clear()
 
@@ -160,14 +161,15 @@ class TestWebSocket:
 
     @pytest.mark.asyncio
     async def test_websocket_connects_and_sends_ack(self, client):
-        """WebSocket at /ws should accept and send acknowledgement."""
+        """WebSocket at /ws should accept and send acknowledgement with valid token."""
         from starlette.testclient import TestClient
 
-        with TestClient(app) as tc:
-            with tc.websocket_connect("/ws") as ws:
-                data = ws.receive_json()
-                assert data["type"] == "connected"
-                assert "WebSocket connected" in data["message"]
+        with patch("backend.main.verify_token", return_value="admin"):
+            with TestClient(app) as tc:
+                with tc.websocket_connect("/ws?token=mock-token") as ws:
+                    data = ws.receive_json()
+                    assert data["type"] == "connected"
+                    assert "WebSocket connected" in data["message"]
 
 
 # --- Dependency Injection Tests (AC: #5) ---

@@ -3,11 +3,12 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from backend.api.routes import config, positions, system, trades
+from backend.api.auth import verify_token
+from backend.api.routes import auth, config, positions, system, trades
 from backend.database import close_engine
 from backend.utils.logging import setup_logging
 
@@ -35,6 +36,7 @@ app.add_middleware(
 )
 
 # Include routers under /api/v1 prefix
+app.include_router(auth.router, prefix="/api/v1")
 app.include_router(system.router, prefix="/api/v1")
 app.include_router(positions.router, prefix="/api/v1")
 app.include_router(trades.router, prefix="/api/v1")
@@ -52,8 +54,16 @@ async def global_exception_handler(request, exc):
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(ws: WebSocket):
+async def websocket_endpoint(ws: WebSocket, token: str = Query(default=None)):
     """WebSocket endpoint for real-time dashboard updates."""
+    if not token:
+        await ws.close(code=1008)
+        return
+    try:
+        verify_token(token)
+    except Exception:
+        await ws.close(code=1008)
+        return
     await ws.accept()
     await ws.send_json({"type": "connected", "message": "WebSocket connected"})
     try:

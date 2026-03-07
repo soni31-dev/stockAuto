@@ -9,6 +9,7 @@ alembic==1.13.1              # Database migrations
 
 # Security & Encryption
 cryptography==41.0.7         # Fernet encryption for credentials
+passlib[bcrypt]==1.7.4       # Password hashing with bcrypt
 python-dotenv==1.0.0         # Environment variable management
 
 # Data Validation

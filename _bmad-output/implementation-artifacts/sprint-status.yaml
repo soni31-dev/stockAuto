@@ -50,7 +50,7 @@ development_status:
   1-7-structured-logging-with-audit-trail: done
   1-8-telegram-and-discord-alert-integration: done
   1-9-dashboard-backend-fastapi-foundation: done
-  1-10-basic-jwt-authentication-for-api-endpoints: backlog
+  1-10-basic-jwt-authentication-for-api-endpoints: done
   epic-1-retrospective: optional
 
   epic-2: backlog
