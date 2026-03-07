@@ -237,9 +237,7 @@ class TestReconnection:
         manager = WebSocketManager(
             access_token="token", symbols=["NSE:SBIN-EQ"]
         )
-        # At attempt 4, backoff = 2^4 = 16s (>10s)
-        manager.reconnect_attempts = 4
-        manager._check_trading_pause()
+        manager._check_trading_pause(16)  # 16s > 10s threshold
         assert manager.trading_paused is True
 
     @pytest.mark.asyncio
@@ -248,9 +246,7 @@ class TestReconnection:
         manager = WebSocketManager(
             access_token="token", symbols=["NSE:SBIN-EQ"]
         )
-        # At attempt 3, backoff = 2^3 = 8s (<10s)
-        manager.reconnect_attempts = 3
-        manager._check_trading_pause()
+        manager._check_trading_pause(8)  # 8s <= 10s threshold
         assert manager.trading_paused is False
 
     @pytest.mark.asyncio
@@ -269,8 +265,8 @@ class TestReconnection:
         manager = WebSocketManager(
             access_token="token", symbols=["NSE:SBIN-EQ"]
         )
-        manager.reconnect_attempts = 4  # backoff = 16s
-        manager._check_trading_pause()
+        manager.reconnect_attempts = 4
+        manager._check_trading_pause(16)
 
         alerts = manager.get_pending_alerts()
         assert len(alerts) == 1
@@ -399,8 +395,7 @@ class TestTradingPauseAlerts:
         manager = WebSocketManager(
             access_token="token", symbols=["NSE:SBIN-EQ"]
         )
-        manager.reconnect_attempts = 4
-        manager._check_trading_pause()
+        manager._check_trading_pause(16)
         assert len(manager.get_pending_alerts()) == 1
         manager.clear_pending_alerts()
         assert len(manager.get_pending_alerts()) == 0

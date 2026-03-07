@@ -226,7 +226,7 @@ class WebSocketManager:
             backoff, self.reconnect_attempts,
         )
 
-        self._check_trading_pause()
+        self._check_trading_pause(backoff)
 
         await asyncio.sleep(backoff)
 
@@ -250,9 +250,8 @@ class WebSocketManager:
             self._trading_paused = False
             logger.warning("Trading RESUMED - market data WebSocket reconnected")
 
-    def _check_trading_pause(self) -> None:
+    def _check_trading_pause(self, backoff: int) -> None:
         """Pause trading if backoff exceeds threshold."""
-        backoff = self._calculate_backoff(self.reconnect_attempts)
         if backoff > self.TRADING_PAUSE_THRESHOLD_SECONDS:
             if not self._trading_paused:
                 self._trading_paused = True
