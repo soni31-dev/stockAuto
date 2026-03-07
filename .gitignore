@@ -65,7 +65,8 @@ htmlcov/
 database/backups/
 
 # Logs
-logs/
+logs/*
+!logs/.gitkeep
 *.log
 *.log.*
 
