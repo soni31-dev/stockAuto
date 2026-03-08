@@ -1,11 +1,11 @@
-"""Candlestick and chart pattern detection engine.
+"""Candlestick, chart pattern, and fake breakout detection engine.
 
 Detects single-candle patterns (Hammer, Shooting Star, Doji, Marubozu),
 dual-candle patterns (Engulfing, Piercing, Dark Cloud Cover),
 triple-candle patterns (Morning Star, Evening Star, Three White Soldiers,
-Three Black Crows), and chart patterns (Double Top, Double Bottom,
-Head & Shoulders, Triangle Breakout) from OHLC candle data using
-ratio-based analysis.
+Three Black Crows), chart patterns (Double Top, Double Bottom,
+Head & Shoulders, Triangle Breakout), and fake breakout reversals
+against provided support/resistance levels, using ratio-based analysis.
 """
 
 import logging
@@ -114,9 +114,124 @@ MIN_CHART_PATTERN_CANDLES = 20                        # Minimum candles required
 MAX_CHART_PATTERN_CANDLES = 50                        # Maximum candles to analyze
 TRIANGLE_MIN_TOUCH_POINTS = 4                         # Min swing points (2 highs + 2 lows)
 
+# Base confidence and thresholds for fake breakout patterns (highest tier)
+FAKE_BREAKOUT_CONFIDENCE = 85
+FAKE_BREAKOUT_TOLERANCE = Decimal("0.002")                # 0.2% tolerance for "closing back within"
+
+
+@dataclass(frozen=True)
+class PatternConfig:
+    """Immutable configuration for all pattern detection thresholds and confidence scores.
+
+    Use PatternConfig.defaults() for hardcoded default values.
+    Use PatternConfig.from_database(session) to load from system_config table.
+    """
+
+    # Single-candle thresholds
+    small_body_max_ratio: Decimal = Decimal("0.30")
+    long_shadow_min_ratio: Decimal = Decimal("2.0")
+    short_shadow_max_ratio: Decimal = Decimal("0.10")
+    doji_tolerance: Decimal = Decimal("0.001")
+    marubozu_body_min_ratio: Decimal = Decimal("0.90")
+
+    # Single-candle confidence
+    hammer_confidence: int = 55
+    shooting_star_confidence: int = 55
+    doji_confidence: int = 40
+    marubozu_confidence: int = 60
+
+    # Dual-candle confidence
+    bullish_engulfing_confidence: int = 65
+    bearish_engulfing_confidence: int = 65
+    piercing_pattern_confidence: int = 65
+    dark_cloud_cover_confidence: int = 65
+
+    # Dual-candle thresholds
+    piercing_penetration_ratio: Decimal = Decimal("0.5")
+
+    # Triple-candle confidence
+    morning_star_confidence: int = 75
+    evening_star_confidence: int = 75
+    three_white_soldiers_confidence: int = 75
+    three_black_crows_confidence: int = 75
+
+    # Triple-candle thresholds
+    star_first_body_min_ratio: Decimal = Decimal("0.50")
+    star_small_body_ratio: Decimal = Decimal("0.30")
+    star_penetration_ratio: Decimal = Decimal("0.5")
+    soldiers_min_body_ratio: Decimal = Decimal("0.50")
+
+    # Chart pattern confidence
+    double_top_confidence: int = 80
+    double_bottom_confidence: int = 80
+    head_and_shoulders_confidence: int = 80
+    triangle_breakout_confidence: int = 80
+
+    # Chart pattern thresholds
+    swing_window_size: int = 5
+    price_similarity_tolerance: Decimal = Decimal("0.015")
+    shoulder_height_tolerance: Decimal = Decimal("0.02")
+    min_chart_pattern_candles: int = 20
+    max_chart_pattern_candles: int = 50
+    triangle_min_touch_points: int = 4
+
+    # Fake breakout
+    fake_breakout_confidence: int = 85
+    fake_breakout_tolerance: Decimal = Decimal("0.002")
+
+    @classmethod
+    def defaults(cls) -> "PatternConfig":
+        """Return PatternConfig with all hardcoded default values."""
+        return cls()
+
+    @classmethod
+    def from_database(cls, session) -> "PatternConfig":
+        """Load pattern detection config from system_config table.
+
+        Falls back to hardcoded defaults for any missing parameters.
+        """
+        from sqlalchemy import text
+
+        try:
+            result = session.execute(
+                text("SELECT parameter_name, parameter_value, data_type "
+                     "FROM system_config WHERE category = 'pattern_detection'")
+            ).fetchall()
+        except Exception:
+            logger.warning("Failed to load pattern config from DB, using defaults")
+            return cls.defaults()
+
+        if not result:
+            return cls.defaults()
+
+        db_values: dict = {}
+        field_names = set(cls.__dataclass_fields__.keys())
+
+        for row in result:
+            name = row.parameter_name
+            if name not in field_names:
+                continue
+            value = row.parameter_value
+            data_type = row.data_type
+            if data_type == "int":
+                db_values[name] = int(value)
+            elif data_type == "float":
+                db_values[name] = Decimal(value)
+            elif data_type == "string":
+                db_values[name] = value
+
+        return cls(**db_values)
+
 
 class PatternDetector:
-    """Stateless candlestick and chart pattern detector. Thread-safe."""
+    """Configurable candlestick and chart pattern detector. Thread-safe.
+
+    Accepts an optional PatternConfig for customizable thresholds and confidence
+    scores. Uses PatternConfig.defaults() when no config is provided.
+    """
+
+    def __init__(self, config: PatternConfig | None = None) -> None:
+        self.config = config if config is not None else PatternConfig.defaults()
 
     def detect_single_patterns(self, candle: CandleData) -> list[PatternResult]:
         """Detect all matching single-candle patterns.
@@ -216,7 +331,7 @@ class PatternDetector:
         return PatternResult(
             name="Bullish Engulfing",
             direction=Direction.LONG,
-            confidence=BULLISH_ENGULFING_CONFIDENCE,
+            confidence=self.config.bullish_engulfing_confidence,
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
@@ -241,7 +356,7 @@ class PatternDetector:
         return PatternResult(
             name="Bearish Engulfing",
             direction=Direction.SHORT,
-            confidence=BEARISH_ENGULFING_CONFIDENCE,
+            confidence=self.config.bearish_engulfing_confidence,
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
@@ -264,14 +379,14 @@ class PatternDetector:
 
         # Current must close above 50% into prior body
         # Prior body midpoint: prev.close + 0.5 * (prev.open - prev.close)
-        midpoint = prev.close + PIERCING_PENETRATION_RATIO * prev_body
+        midpoint = prev.close + self.config.piercing_penetration_ratio * prev_body
         if curr.close < midpoint:
             return None
 
         return PatternResult(
             name="Piercing Pattern",
             direction=Direction.LONG,
-            confidence=PIERCING_PATTERN_CONFIDENCE,
+            confidence=self.config.piercing_pattern_confidence,
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
@@ -294,14 +409,14 @@ class PatternDetector:
 
         # Current must close below 50% into prior body
         # Prior body midpoint: prev.close - 0.5 * (prev.close - prev.open)
-        midpoint = prev.close - PIERCING_PENETRATION_RATIO * prev_body
+        midpoint = prev.close - self.config.piercing_penetration_ratio * prev_body
         if curr.close > midpoint:
             return None
 
         return PatternResult(
             name="Dark Cloud Cover",
             direction=Direction.SHORT,
-            confidence=DARK_CLOUD_COVER_CONFIDENCE,
+            confidence=self.config.dark_cloud_cover_confidence,
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
@@ -378,24 +493,24 @@ class PatternDetector:
         # 1st candle: bearish with strong body
         if first.close >= first.open:
             return None
-        if first_range <= 0 or first_body / first_range < STAR_FIRST_BODY_MIN_RATIO:
+        if first_range <= 0 or first_body / first_range < self.config.star_first_body_min_ratio:
             return None
 
         # 2nd candle: small body (doji-like)
-        if second_range > 0 and second_body / second_range > STAR_SMALL_BODY_RATIO:
+        if second_range > 0 and second_body / second_range > self.config.star_small_body_ratio:
             return None
 
         # 3rd candle: bullish, penetrates 50% into 1st body
         if third.close <= third.open:
             return None
-        midpoint = first.close + STAR_PENETRATION_RATIO * first_body
+        midpoint = first.close + self.config.star_penetration_ratio * first_body
         if third.close < midpoint:
             return None
 
         return PatternResult(
             name="Morning Star",
             direction=Direction.LONG,
-            confidence=MORNING_STAR_CONFIDENCE,
+            confidence=self.config.morning_star_confidence,
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
@@ -416,24 +531,24 @@ class PatternDetector:
         # 1st candle: bullish with strong body
         if first.close <= first.open:
             return None
-        if first_range <= 0 or first_body / first_range < STAR_FIRST_BODY_MIN_RATIO:
+        if first_range <= 0 or first_body / first_range < self.config.star_first_body_min_ratio:
             return None
 
         # 2nd candle: small body (doji-like)
-        if second_range > 0 and second_body / second_range > STAR_SMALL_BODY_RATIO:
+        if second_range > 0 and second_body / second_range > self.config.star_small_body_ratio:
             return None
 
         # 3rd candle: bearish, penetrates 50% into 1st body
         if third.close >= third.open:
             return None
-        midpoint = first.close - STAR_PENETRATION_RATIO * first_body
+        midpoint = first.close - self.config.star_penetration_ratio * first_body
         if third.close > midpoint:
             return None
 
         return PatternResult(
             name="Evening Star",
             direction=Direction.SHORT,
-            confidence=EVENING_STAR_CONFIDENCE,
+            confidence=self.config.evening_star_confidence,
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
@@ -460,11 +575,11 @@ class PatternDetector:
             return None
 
         # Each candle must have strong body (≥50% of its range)
-        if first_range <= 0 or first_body / first_range < SOLDIERS_MIN_BODY_RATIO:
+        if first_range <= 0 or first_body / first_range < self.config.soldiers_min_body_ratio:
             return None
-        if second_range <= 0 or second_body / second_range < SOLDIERS_MIN_BODY_RATIO:
+        if second_range <= 0 or second_body / second_range < self.config.soldiers_min_body_ratio:
             return None
-        if third_range <= 0 or third_body / third_range < SOLDIERS_MIN_BODY_RATIO:
+        if third_range <= 0 or third_body / third_range < self.config.soldiers_min_body_ratio:
             return None
 
         # Each candle opens within prior candle's body
@@ -481,7 +596,7 @@ class PatternDetector:
         return PatternResult(
             name="Three White Soldiers",
             direction=Direction.LONG,
-            confidence=THREE_WHITE_SOLDIERS_CONFIDENCE,
+            confidence=self.config.three_white_soldiers_confidence,
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
@@ -508,11 +623,11 @@ class PatternDetector:
             return None
 
         # Each candle must have strong body (≥50% of its range)
-        if first_range <= 0 or first_body / first_range < SOLDIERS_MIN_BODY_RATIO:
+        if first_range <= 0 or first_body / first_range < self.config.soldiers_min_body_ratio:
             return None
-        if second_range <= 0 or second_body / second_range < SOLDIERS_MIN_BODY_RATIO:
+        if second_range <= 0 or second_body / second_range < self.config.soldiers_min_body_ratio:
             return None
-        if third_range <= 0 or third_body / third_range < SOLDIERS_MIN_BODY_RATIO:
+        if third_range <= 0 or third_body / third_range < self.config.soldiers_min_body_ratio:
             return None
 
         # Each candle opens within prior candle's body
@@ -529,7 +644,7 @@ class PatternDetector:
         return PatternResult(
             name="Three Black Crows",
             direction=Direction.SHORT,
-            confidence=THREE_BLACK_CROWS_CONFIDENCE,
+            confidence=self.config.three_black_crows_confidence,
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
@@ -545,12 +660,12 @@ class PatternDetector:
         Returns a list of ChartPatternResult for each pattern found.
         Returns empty list if candle count is outside [20, 50] or no patterns match.
         """
-        if len(candles) < MIN_CHART_PATTERN_CANDLES or len(candles) > MAX_CHART_PATTERN_CANDLES:
+        if len(candles) < self.config.min_chart_pattern_candles or len(candles) > self.config.max_chart_pattern_candles:
             return []
 
         # Pre-compute swing highs and swing lows
-        swing_highs = self._find_swing_highs(candles, SWING_WINDOW_SIZE)
-        swing_lows = self._find_swing_lows(candles, SWING_WINDOW_SIZE)
+        swing_highs = self._find_swing_highs(candles, self.config.swing_window_size)
+        swing_lows = self._find_swing_lows(candles, self.config.swing_window_size)
 
         logger.debug(
             "Analyzing %d candles for chart patterns %s %s: "
@@ -639,11 +754,11 @@ class PatternDetector:
                 idx2, sh2 = swing_highs[j]
 
                 # Peaks must be separated enough
-                if idx2 - idx1 < SWING_WINDOW_SIZE:
+                if idx2 - idx1 < self.config.swing_window_size:
                     continue
 
                 # Peaks must be at similar price
-                if not self._prices_similar(sh1.high, sh2.high, PRICE_SIMILARITY_TOLERANCE):
+                if not self._prices_similar(sh1.high, sh2.high, self.config.price_similarity_tolerance):
                     continue
 
                 # Must have at least one swing low between the peaks
@@ -661,7 +776,7 @@ class PatternDetector:
                 return ChartPatternResult(
                     name="Double Top",
                     direction=Direction.SHORT,
-                    confidence=DOUBLE_TOP_CONFIDENCE,
+                    confidence=self.config.double_top_confidence,
                     symbol=candles[-1].symbol,
                     timeframe=candles[-1].timeframe,
                     timestamp=candles[-1].timestamp,
@@ -685,10 +800,10 @@ class PatternDetector:
             for j in range(i + 1, len(swing_lows)):
                 idx2, sl2 = swing_lows[j]
 
-                if idx2 - idx1 < SWING_WINDOW_SIZE:
+                if idx2 - idx1 < self.config.swing_window_size:
                     continue
 
-                if not self._prices_similar(sl1.low, sl2.low, PRICE_SIMILARITY_TOLERANCE):
+                if not self._prices_similar(sl1.low, sl2.low, self.config.price_similarity_tolerance):
                     continue
 
                 # Must have at least one swing high between troughs
@@ -706,7 +821,7 @@ class PatternDetector:
                 return ChartPatternResult(
                     name="Double Bottom",
                     direction=Direction.LONG,
-                    confidence=DOUBLE_BOTTOM_CONFIDENCE,
+                    confidence=self.config.double_bottom_confidence,
                     symbol=candles[-1].symbol,
                     timeframe=candles[-1].timeframe,
                     timestamp=candles[-1].timestamp,
@@ -739,7 +854,7 @@ class PatternDetector:
                         continue
 
                     # Shoulders must be at similar height
-                    if not self._prices_similar(left.high, right.high, SHOULDER_HEIGHT_TOLERANCE):
+                    if not self._prices_similar(left.high, right.high, self.config.shoulder_height_tolerance):
                         continue
 
                     # Must have swing lows between left–head and head–right (neckline)
@@ -760,7 +875,7 @@ class PatternDetector:
                     return ChartPatternResult(
                         name="Head & Shoulders",
                         direction=Direction.SHORT,
-                        confidence=HEAD_AND_SHOULDERS_CONFIDENCE,
+                        confidence=self.config.head_and_shoulders_confidence,
                         symbol=candles[-1].symbol,
                         timeframe=candles[-1].timeframe,
                         timestamp=candles[-1].timestamp,
@@ -778,7 +893,7 @@ class PatternDetector:
         """Detect Triangle Breakout: converging trendlines with breakout on last candle."""
         if len(swing_highs) < 2 or len(swing_lows) < 2:
             return None
-        if len(swing_highs) + len(swing_lows) < TRIANGLE_MIN_TOUCH_POINTS:
+        if len(swing_highs) + len(swing_lows) < self.config.triangle_min_touch_points:
             return None
 
         # Use first and last swing highs for upper trendline
@@ -819,7 +934,7 @@ class PatternDetector:
         return ChartPatternResult(
             name="Triangle Breakout",
             direction=direction,
-            confidence=TRIANGLE_BREAKOUT_CONFIDENCE,
+            confidence=self.config.triangle_breakout_confidence,
             symbol=candles[-1].symbol,
             timeframe=candles[-1].timeframe,
             timestamp=candles[-1].timestamp,
@@ -827,13 +942,99 @@ class PatternDetector:
             resistance_level=upper_at_last,
         )
 
+    # --- Fake Breakout Reversal Detection ---
+
+    def detect_fake_breakouts(
+        self,
+        prev_candle: CandleData,
+        curr_candle: CandleData,
+        support_levels: list[Decimal],
+        resistance_levels: list[Decimal],
+    ) -> list[ChartPatternResult]:
+        """Detect fake breakout reversals against provided S/R levels.
+
+        Checks both same-candle fake breakouts (wick breaks level but close reverses)
+        and next-candle fake breakouts (prev closes beyond level, curr closes back).
+
+        Returns a list of ChartPatternResult for each fake breakout detected.
+        """
+        results: list[ChartPatternResult] = []
+        tolerance = self.config.fake_breakout_tolerance
+
+        # Check each resistance level
+        for level in resistance_levels:
+            level_with_tol = level * (1 + tolerance)
+
+            # Same-candle: wick breaks above resistance but close is back within tolerance
+            if curr_candle.high > level and curr_candle.close < level_with_tol:
+                results.append(ChartPatternResult(
+                    name="Fake Breakout",
+                    direction=Direction.SHORT,
+                    confidence=self.config.fake_breakout_confidence,
+                    symbol=curr_candle.symbol,
+                    timeframe=curr_candle.timeframe,
+                    timestamp=curr_candle.timestamp,
+                    support_level=curr_candle.close,
+                    resistance_level=level,
+                ))
+            # Next-candle: prev closes above resistance, curr closes back within tolerance
+            elif prev_candle.close > level and curr_candle.close < level_with_tol:
+                results.append(ChartPatternResult(
+                    name="Fake Breakout",
+                    direction=Direction.SHORT,
+                    confidence=self.config.fake_breakout_confidence,
+                    symbol=curr_candle.symbol,
+                    timeframe=curr_candle.timeframe,
+                    timestamp=curr_candle.timestamp,
+                    support_level=curr_candle.close,
+                    resistance_level=level,
+                ))
+
+        # Check each support level
+        for level in support_levels:
+            level_with_tol = level * (1 - tolerance)
+
+            # Same-candle: wick breaks below support but close is back within tolerance
+            if curr_candle.low < level and curr_candle.close > level_with_tol:
+                results.append(ChartPatternResult(
+                    name="Fake Breakout",
+                    direction=Direction.LONG,
+                    confidence=self.config.fake_breakout_confidence,
+                    symbol=curr_candle.symbol,
+                    timeframe=curr_candle.timeframe,
+                    timestamp=curr_candle.timestamp,
+                    support_level=level,
+                    resistance_level=curr_candle.close,
+                ))
+            # Next-candle: prev closes below support, curr closes back within tolerance
+            elif prev_candle.close < level and curr_candle.close > level_with_tol:
+                results.append(ChartPatternResult(
+                    name="Fake Breakout",
+                    direction=Direction.LONG,
+                    confidence=self.config.fake_breakout_confidence,
+                    symbol=curr_candle.symbol,
+                    timeframe=curr_candle.timeframe,
+                    timestamp=curr_candle.timestamp,
+                    support_level=level,
+                    resistance_level=curr_candle.close,
+                ))
+
+        if results:
+            logger.debug(
+                "Detected %d fake breakout(s) for %s %s: %s",
+                len(results), curr_candle.symbol, curr_candle.timeframe,
+                ", ".join(f"{r.direction.value} at {r.resistance_level}/{r.support_level}" for r in results),
+            )
+
+        return results
+
     def _is_hammer(
         self, candle: CandleData, total_range: Decimal
     ) -> Optional[PatternResult]:
         body = abs(candle.close - candle.open)
         body_ratio = body / total_range
 
-        if body_ratio > SMALL_BODY_MAX_RATIO:
+        if body_ratio > self.config.small_body_max_ratio:
             return None
 
         body_bottom = min(candle.open, candle.close)
@@ -842,17 +1043,17 @@ class PatternDetector:
         upper_shadow = candle.high - body_top
 
         # Long lower shadow >= 2x body
-        if body > 0 and lower_shadow < LONG_SHADOW_MIN_RATIO * body:
+        if body > 0 and lower_shadow < self.config.long_shadow_min_ratio * body:
             return None
 
         # Minimal upper shadow <= 10% of range
-        if upper_shadow > SHORT_SHADOW_MAX_RATIO * total_range:
+        if upper_shadow > self.config.short_shadow_max_ratio * total_range:
             return None
 
         return PatternResult(
             name="Hammer",
             direction=Direction.LONG,
-            confidence=HAMMER_CONFIDENCE,
+            confidence=self.config.hammer_confidence,
             symbol=candle.symbol,
             timeframe=candle.timeframe,
             timestamp=candle.timestamp,
@@ -864,7 +1065,7 @@ class PatternDetector:
         body = abs(candle.close - candle.open)
         body_ratio = body / total_range
 
-        if body_ratio > SMALL_BODY_MAX_RATIO:
+        if body_ratio > self.config.small_body_max_ratio:
             return None
 
         body_bottom = min(candle.open, candle.close)
@@ -873,17 +1074,17 @@ class PatternDetector:
         lower_shadow = body_bottom - candle.low
 
         # Long upper shadow >= 2x body
-        if body > 0 and upper_shadow < LONG_SHADOW_MIN_RATIO * body:
+        if body > 0 and upper_shadow < self.config.long_shadow_min_ratio * body:
             return None
 
         # Minimal lower shadow <= 10% of range
-        if lower_shadow > SHORT_SHADOW_MAX_RATIO * total_range:
+        if lower_shadow > self.config.short_shadow_max_ratio * total_range:
             return None
 
         return PatternResult(
             name="Shooting Star",
             direction=Direction.SHORT,
-            confidence=SHOOTING_STAR_CONFIDENCE,
+            confidence=self.config.shooting_star_confidence,
             symbol=candle.symbol,
             timeframe=candle.timeframe,
             timestamp=candle.timestamp,
@@ -894,13 +1095,13 @@ class PatternDetector:
     ) -> Optional[PatternResult]:
         body = abs(candle.close - candle.open)
 
-        if body > DOJI_TOLERANCE * total_range:
+        if body > self.config.doji_tolerance * total_range:
             return None
 
         return PatternResult(
             name="Doji",
             direction=Direction.NEUTRAL,
-            confidence=DOJI_CONFIDENCE,
+            confidence=self.config.doji_confidence,
             symbol=candle.symbol,
             timeframe=candle.timeframe,
             timestamp=candle.timestamp,
@@ -912,7 +1113,7 @@ class PatternDetector:
         body = abs(candle.close - candle.open)
         body_ratio = body / total_range
 
-        if body_ratio < MARUBOZU_BODY_MIN_RATIO:
+        if body_ratio < self.config.marubozu_body_min_ratio:
             return None
 
         direction = Direction.LONG if candle.close > candle.open else Direction.SHORT
@@ -920,7 +1121,7 @@ class PatternDetector:
         return PatternResult(
             name="Marubozu",
             direction=direction,
-            confidence=MARUBOZU_CONFIDENCE,
+            confidence=self.config.marubozu_confidence,
             symbol=candle.symbol,
             timeframe=candle.timeframe,
             timestamp=candle.timestamp,

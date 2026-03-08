@@ -571,6 +571,23 @@ So that I can trade when price breaks a level but immediately reverses.
 **And** the pattern includes the broken level, reversal confirmation candle, and direction
 **And** fake breakout patterns receive high confidence scores due to trapped traders
 
+**Additional Requirement (added 2026-03-08):**
+
+**Given** the PatternDetector module has hardcoded thresholds and confidence scores
+**When** Story 2.5 is implemented
+**Then** ALL PatternDetector thresholds and base confidence scores are made configurable via the system_config table (exists from Story 1.1)
+**And** default values are seeded in `database/seeds/system_config.sql`
+**And** PatternDetector loads config from DB on init, with current hardcoded values as fallback defaults
+**And** the UI config panel (Epic 14) will expose these values for editing
+
+Affected constants to make configurable:
+- Detection thresholds: SMALL_BODY_MAX_RATIO, LONG_SHADOW_MIN_RATIO, SHORT_SHADOW_MAX_RATIO, DOJI_TOLERANCE, MARUBOZU_BODY_MIN_RATIO
+- Dual thresholds: PIERCING_PENETRATION_RATIO
+- Triple thresholds: STAR_FIRST_BODY_MIN_RATIO, STAR_SMALL_BODY_RATIO, STAR_PENETRATION_RATIO, SOLDIERS_MIN_BODY_RATIO
+- Chart thresholds: SWING_WINDOW_SIZE, PRICE_SIMILARITY_TOLERANCE, SHOULDER_HEIGHT_TOLERANCE, MIN_CHART_PATTERN_CANDLES, MAX_CHART_PATTERN_CANDLES, TRIANGLE_MIN_TOUCH_POINTS
+- All base confidence scores: HAMMER(55), SHOOTING_STAR(55), DOJI(40), MARUBOZU(60), dual(65), triple(75), chart(80)
+- Fake breakout thresholds and confidence (new in this story)
+
 ### Story 2.6: ORB Setup Preparation
 
 As a trading algorithm,
