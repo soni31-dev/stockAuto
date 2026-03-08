@@ -56,7 +56,7 @@ development_status:
   epic-2: in-progress
   2-1-single-candlestick-pattern-detection: done
   2-2-dual-candlestick-pattern-detection: done
-  2-3-triple-candlestick-pattern-detection: backlog
+  2-3-triple-candlestick-pattern-detection: done
   2-4-chart-pattern-detection-double-top-bottom-h-s-triangles: backlog
   2-5-fake-breakout-reversal-detection: backlog
   2-6-orb-setup-preparation: backlog

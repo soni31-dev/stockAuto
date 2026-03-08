@@ -1,8 +1,9 @@
 """Candlestick pattern detection engine.
 
-Detects single-candle patterns (Hammer, Shooting Star, Doji, Marubozu)
-and dual-candle patterns (Engulfing, Piercing, Dark Cloud Cover)
-from OHLC candle data using ratio-based analysis.
+Detects single-candle patterns (Hammer, Shooting Star, Doji, Marubozu),
+dual-candle patterns (Engulfing, Piercing, Dark Cloud Cover),
+and triple-candle patterns (Morning Star, Evening Star, Three White Soldiers,
+Three Black Crows) from OHLC candle data using ratio-based analysis.
 """
 
 import logging
@@ -70,6 +71,18 @@ DARK_CLOUD_COVER_CONFIDENCE = 65
 
 # Dual-candle detection thresholds
 PIERCING_PENETRATION_RATIO = Decimal("0.5")
+
+# Base confidence scores for triple-candle patterns (+20 over single-candle)
+MORNING_STAR_CONFIDENCE = 75
+EVENING_STAR_CONFIDENCE = 75
+THREE_WHITE_SOLDIERS_CONFIDENCE = 75
+THREE_BLACK_CROWS_CONFIDENCE = 75
+
+# Triple-candle detection thresholds
+STAR_FIRST_BODY_MIN_RATIO = Decimal("0.50")  # 1st candle strong body ≥ 50% of its range
+STAR_SMALL_BODY_RATIO = Decimal("0.30")      # 2nd candle body ≤ 30% of its range
+STAR_PENETRATION_RATIO = Decimal("0.5")      # 3rd candle penetrates 50% into 1st body
+SOLDIERS_MIN_BODY_RATIO = Decimal("0.50")    # Each candle body ≥ 50% of its range
 
 
 class PatternDetector:
@@ -262,6 +275,234 @@ class PatternDetector:
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
+        )
+
+    def detect_triple_patterns(
+        self,
+        first: CandleData,
+        second: CandleData,
+        third: CandleData,
+    ) -> list[PatternResult]:
+        """Detect all matching triple-candle patterns.
+
+        Returns a list of PatternResult for each pattern found.
+        Returns empty list if no patterns match or all candles have zero body.
+        """
+        first_body = abs(first.close - first.open)
+        second_body = abs(second.close - second.open)
+        third_body = abs(third.close - third.open)
+
+        if first_body <= 0 and second_body <= 0 and third_body <= 0:
+            return []
+
+        first_range = first.high - first.low
+        second_range = second.high - second.low
+        third_range = third.high - third.low
+
+        logger.debug(
+            "Analyzing triple candles %s %s: "
+            "first O=%s C=%s, second O=%s C=%s, third O=%s C=%s",
+            third.symbol, third.timeframe,
+            first.open, first.close,
+            second.open, second.close,
+            third.open, third.close,
+        )
+
+        results: list[PatternResult] = []
+
+        for detector in (
+            self._is_morning_star,
+            self._is_evening_star,
+            self._is_three_white_soldiers,
+            self._is_three_black_crows,
+        ):
+            result = detector(
+                first, second, third,
+                first_body, second_body, third_body,
+                first_range, second_range, third_range,
+            )
+            if result is not None:
+                results.append(result)
+
+        if results:
+            logger.debug(
+                "Detected %d triple pattern(s) for %s %s: %s",
+                len(results), third.symbol, third.timeframe,
+                ", ".join(f"{r.name}({r.confidence})" for r in results),
+            )
+
+        return results
+
+    def _is_morning_star(
+        self,
+        first: CandleData,
+        _second: CandleData,
+        third: CandleData,
+        first_body: Decimal,
+        second_body: Decimal,
+        _third_body: Decimal,
+        first_range: Decimal,
+        second_range: Decimal,
+        _third_range: Decimal,
+    ) -> Optional[PatternResult]:
+        # 1st candle: bearish with strong body
+        if first.close >= first.open:
+            return None
+        if first_range <= 0 or first_body / first_range < STAR_FIRST_BODY_MIN_RATIO:
+            return None
+
+        # 2nd candle: small body (doji-like)
+        if second_range > 0 and second_body / second_range > STAR_SMALL_BODY_RATIO:
+            return None
+
+        # 3rd candle: bullish, penetrates 50% into 1st body
+        if third.close <= third.open:
+            return None
+        midpoint = first.close + STAR_PENETRATION_RATIO * first_body
+        if third.close < midpoint:
+            return None
+
+        return PatternResult(
+            name="Morning Star",
+            direction=Direction.LONG,
+            confidence=MORNING_STAR_CONFIDENCE,
+            symbol=third.symbol,
+            timeframe=third.timeframe,
+            timestamp=third.timestamp,
+        )
+
+    def _is_evening_star(
+        self,
+        first: CandleData,
+        _second: CandleData,
+        third: CandleData,
+        first_body: Decimal,
+        second_body: Decimal,
+        _third_body: Decimal,
+        first_range: Decimal,
+        second_range: Decimal,
+        _third_range: Decimal,
+    ) -> Optional[PatternResult]:
+        # 1st candle: bullish with strong body
+        if first.close <= first.open:
+            return None
+        if first_range <= 0 or first_body / first_range < STAR_FIRST_BODY_MIN_RATIO:
+            return None
+
+        # 2nd candle: small body (doji-like)
+        if second_range > 0 and second_body / second_range > STAR_SMALL_BODY_RATIO:
+            return None
+
+        # 3rd candle: bearish, penetrates 50% into 1st body
+        if third.close >= third.open:
+            return None
+        midpoint = first.close - STAR_PENETRATION_RATIO * first_body
+        if third.close > midpoint:
+            return None
+
+        return PatternResult(
+            name="Evening Star",
+            direction=Direction.SHORT,
+            confidence=EVENING_STAR_CONFIDENCE,
+            symbol=third.symbol,
+            timeframe=third.timeframe,
+            timestamp=third.timestamp,
+        )
+
+    def _is_three_white_soldiers(
+        self,
+        first: CandleData,
+        second: CandleData,
+        third: CandleData,
+        first_body: Decimal,
+        second_body: Decimal,
+        third_body: Decimal,
+        first_range: Decimal,
+        second_range: Decimal,
+        third_range: Decimal,
+    ) -> Optional[PatternResult]:
+        # All 3 candles must be bullish
+        if first.close <= first.open:
+            return None
+        if second.close <= second.open:
+            return None
+        if third.close <= third.open:
+            return None
+
+        # Each candle must have strong body (≥50% of its range)
+        if first_range <= 0 or first_body / first_range < SOLDIERS_MIN_BODY_RATIO:
+            return None
+        if second_range <= 0 or second_body / second_range < SOLDIERS_MIN_BODY_RATIO:
+            return None
+        if third_range <= 0 or third_body / third_range < SOLDIERS_MIN_BODY_RATIO:
+            return None
+
+        # Each candle opens within prior candle's body
+        # For bullish: prev_open <= curr_open <= prev_close
+        if not (first.open <= second.open <= first.close):
+            return None
+        if not (second.open <= third.open <= second.close):
+            return None
+
+        # Closes progressively higher
+        if not (first.close < second.close < third.close):
+            return None
+
+        return PatternResult(
+            name="Three White Soldiers",
+            direction=Direction.LONG,
+            confidence=THREE_WHITE_SOLDIERS_CONFIDENCE,
+            symbol=third.symbol,
+            timeframe=third.timeframe,
+            timestamp=third.timestamp,
+        )
+
+    def _is_three_black_crows(
+        self,
+        first: CandleData,
+        second: CandleData,
+        third: CandleData,
+        first_body: Decimal,
+        second_body: Decimal,
+        third_body: Decimal,
+        first_range: Decimal,
+        second_range: Decimal,
+        third_range: Decimal,
+    ) -> Optional[PatternResult]:
+        # All 3 candles must be bearish
+        if first.close >= first.open:
+            return None
+        if second.close >= second.open:
+            return None
+        if third.close >= third.open:
+            return None
+
+        # Each candle must have strong body (≥50% of its range)
+        if first_range <= 0 or first_body / first_range < SOLDIERS_MIN_BODY_RATIO:
+            return None
+        if second_range <= 0 or second_body / second_range < SOLDIERS_MIN_BODY_RATIO:
+            return None
+        if third_range <= 0 or third_body / third_range < SOLDIERS_MIN_BODY_RATIO:
+            return None
+
+        # Each candle opens within prior candle's body
+        # For bearish: prev_close <= curr_open <= prev_open
+        if not (first.close <= second.open <= first.open):
+            return None
+        if not (second.close <= third.open <= second.open):
+            return None
+
+        # Closes progressively lower
+        if not (first.close > second.close > third.close):
+            return None
+
+        return PatternResult(
+            name="Three Black Crows",
+            direction=Direction.SHORT,
+            confidence=THREE_BLACK_CROWS_CONFIDENCE,
+            symbol=third.symbol,
+            timeframe=third.timeframe,
+            timestamp=third.timestamp,
         )
 
     def _is_hammer(
