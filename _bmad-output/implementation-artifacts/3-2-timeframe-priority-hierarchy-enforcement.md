@@ -1,6 +1,6 @@
 # Story 3.2: Timeframe Priority Hierarchy Enforcement
 
-Status: review
+Status: done
 
 ## Story
 
