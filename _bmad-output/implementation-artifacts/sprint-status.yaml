@@ -59,7 +59,7 @@ development_status:
   2-3-triple-candlestick-pattern-detection: done
   2-4-chart-pattern-detection-double-top-bottom-h-s-triangles: done
   2-5-fake-breakout-reversal-detection: done
-  2-6-orb-setup-preparation: backlog
+  2-6-orb-setup-preparation: done
   epic-2-retrospective: optional
 
   epic-3: backlog
