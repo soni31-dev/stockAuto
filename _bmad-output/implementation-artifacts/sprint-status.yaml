@@ -66,7 +66,7 @@ development_status:
   3-1-independent-timeframe-scanning-loops: done
   3-2-timeframe-priority-hierarchy-enforcement: done
   3-3-timeframe-specific-exit-windows: done
-  3-4-timeframe-specific-ema-configuration: backlog
+  3-4-timeframe-specific-ema-configuration: done
   3-5-base-confidence-score-calculation: backlog
   3-6-rsi-and-macd-basic-scoring: backlog
   3-7-confidence-threshold-enforcement: backlog
