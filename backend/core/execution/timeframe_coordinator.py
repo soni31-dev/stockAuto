@@ -8,9 +8,7 @@ Provides an execution_lock for mutual exclusion during order placement (Epic 4).
 import logging
 import threading
 from dataclasses import dataclass
-from typing import Union
 
-from backend.core.pattern_detector import ChartPatternResult, PatternResult
 from backend.core.timeframe_scanner import ScanResult
 
 logger = logging.getLogger(__name__)
@@ -146,45 +144,50 @@ class TimeframeCoordinator:
         output: list[PrioritizedSignal] = []
 
         for symbol, entries in symbol_map.items():
-            # Sort by priority DESC
-            entries.sort(key=lambda x: -x[1])
+            try:
+                # Sort by priority DESC
+                entries.sort(key=lambda x: -x[1])
 
-            # Find highest-priority entry with non-empty patterns
-            blocking_tf: str | None = None
-            blocking_priority: int = 0
+                # Find highest-priority entry with non-empty patterns
+                blocking_tf: str | None = None
+                blocking_priority: int = 0
 
-            for tf, priority, sr in entries:
-                if sr.patterns and priority > blocking_priority:
-                    blocking_tf = tf
-                    blocking_priority = priority
-                    break  # Highest priority with patterns found
+                for tf, priority, sr in entries:
+                    if sr.patterns and priority > blocking_priority:
+                        blocking_tf = tf
+                        blocking_priority = priority
+                        break  # Highest priority with patterns found
 
-            # Check cross-cycle active signals
-            with self._state_lock:
-                active_tf = self._active_signals.get(symbol)
+                # Check cross-cycle active signals
+                with self._state_lock:
+                    active_tf = self._active_signals.get(symbol)
 
-            if active_tf is not None:
-                active_priority = self.config.get_priority(active_tf)
-                if active_priority > blocking_priority:
-                    blocking_tf = active_tf
-                    blocking_priority = active_priority
+                if active_tf is not None:
+                    active_priority = self.config.get_priority(active_tf)
+                    if active_priority > blocking_priority:
+                        blocking_tf = active_tf
+                        blocking_priority = active_priority
 
-            # Assign statuses
-            for tf, priority, sr in entries:
-                if blocking_tf is not None and priority < blocking_priority:
-                    output.append(PrioritizedSignal(
-                        scan_result=sr,
-                        priority=priority,
-                        status="SKIPPED",
-                        skip_reason=f"Blocked by {blocking_tf} signal",
-                    ))
-                else:
-                    output.append(PrioritizedSignal(
-                        scan_result=sr,
-                        priority=priority,
-                        status="ACTIVE",
-                        skip_reason="",
-                    ))
+                # Assign statuses
+                for tf, priority, sr in entries:
+                    if blocking_tf is not None and priority < blocking_priority:
+                        output.append(PrioritizedSignal(
+                            scan_result=sr,
+                            priority=priority,
+                            status="SKIPPED",
+                            skip_reason=f"Blocked by {blocking_tf} signal",
+                        ))
+                    else:
+                        output.append(PrioritizedSignal(
+                            scan_result=sr,
+                            priority=priority,
+                            status="ACTIVE",
+                            skip_reason="",
+                        ))
+            except Exception:
+                logger.warning(
+                    "Error resolving conflicts for symbol %s, skipping", symbol
+                )
 
         return output
 

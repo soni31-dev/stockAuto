@@ -7,15 +7,12 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
 
 from backend.core.pattern_detector import (
-    CandleData,
     Direction,
-    PatternDetector,
     PatternResult,
 )
 from backend.core.timeframe_scanner import ScanResult
@@ -112,6 +109,8 @@ class TestTimeframePriorityConfig:
         assert config.get_priority("1h") == 5
         assert config.get_priority("15m") == 3
         assert config.get_priority("5m") == 1
+        # Verify priorities sorted DESC by value
+        assert config.priorities == (("1h", 5), ("15m", 3), ("5m", 1))
 
     def test_from_database_error_returns_defaults(self):
         from backend.core.execution.timeframe_coordinator import TimeframePriorityConfig
