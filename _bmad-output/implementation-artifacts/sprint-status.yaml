@@ -62,8 +62,8 @@ development_status:
   2-6-orb-setup-preparation: done
   epic-2-retrospective: optional
 
-  epic-3: backlog
-  3-1-independent-timeframe-scanning-loops: backlog
+  epic-3: in-progress
+  3-1-independent-timeframe-scanning-loops: done
   3-2-timeframe-priority-hierarchy-enforcement: backlog
   3-3-timeframe-specific-exit-windows: backlog
   3-4-timeframe-specific-ema-configuration: backlog
