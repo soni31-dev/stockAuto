@@ -1,9 +1,11 @@
-"""Candlestick pattern detection engine.
+"""Candlestick and chart pattern detection engine.
 
 Detects single-candle patterns (Hammer, Shooting Star, Doji, Marubozu),
 dual-candle patterns (Engulfing, Piercing, Dark Cloud Cover),
-and triple-candle patterns (Morning Star, Evening Star, Three White Soldiers,
-Three Black Crows) from OHLC candle data using ratio-based analysis.
+triple-candle patterns (Morning Star, Evening Star, Three White Soldiers,
+Three Black Crows), and chart patterns (Double Top, Double Bottom,
+Head & Shoulders, Triangle Breakout) from OHLC candle data using
+ratio-based analysis.
 """
 
 import logging
@@ -50,6 +52,20 @@ class PatternResult:
     timestamp: datetime
 
 
+@dataclass(frozen=True)
+class ChartPatternResult:
+    """Detected chart pattern with direction, confidence, and S/R levels."""
+
+    name: str
+    direction: Direction
+    confidence: int
+    symbol: str
+    timeframe: str
+    timestamp: datetime
+    support_level: Decimal
+    resistance_level: Decimal
+
+
 # Detection thresholds
 SMALL_BODY_MAX_RATIO = Decimal("0.30")
 LONG_SHADOW_MIN_RATIO = Decimal("2.0")
@@ -84,9 +100,23 @@ STAR_SMALL_BODY_RATIO = Decimal("0.30")      # 2nd candle body ≤ 30% of its ra
 STAR_PENETRATION_RATIO = Decimal("0.5")      # 3rd candle penetrates 50% into 1st body
 SOLDIERS_MIN_BODY_RATIO = Decimal("0.50")    # Each candle body ≥ 50% of its range
 
+# Base confidence scores for chart patterns (highest tier — multi-candle structural)
+DOUBLE_TOP_CONFIDENCE = 80
+DOUBLE_BOTTOM_CONFIDENCE = 80
+HEAD_AND_SHOULDERS_CONFIDENCE = 80
+TRIANGLE_BREAKOUT_CONFIDENCE = 80
+
+# Chart pattern detection thresholds
+SWING_WINDOW_SIZE = 5                                 # Candles on each side for swing detection
+PRICE_SIMILARITY_TOLERANCE = Decimal("0.015")         # 1.5% for similar price matching
+SHOULDER_HEIGHT_TOLERANCE = Decimal("0.02")           # 2% for H&S shoulder height matching
+MIN_CHART_PATTERN_CANDLES = 20                        # Minimum candles required
+MAX_CHART_PATTERN_CANDLES = 50                        # Maximum candles to analyze
+TRIANGLE_MIN_TOUCH_POINTS = 4                         # Min swing points (2 highs + 2 lows)
+
 
 class PatternDetector:
-    """Stateless candlestick pattern detector. Thread-safe."""
+    """Stateless candlestick and chart pattern detector. Thread-safe."""
 
     def detect_single_patterns(self, candle: CandleData) -> list[PatternResult]:
         """Detect all matching single-candle patterns.
@@ -503,6 +533,298 @@ class PatternDetector:
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
+        )
+
+    # --- Chart Pattern Detection (20-50 candles) ---
+
+    def detect_chart_patterns(
+        self, candles: list[CandleData]
+    ) -> list[ChartPatternResult]:
+        """Detect chart patterns from a list of 20-50 historical candles.
+
+        Returns a list of ChartPatternResult for each pattern found.
+        Returns empty list if candle count is outside [20, 50] or no patterns match.
+        """
+        if len(candles) < MIN_CHART_PATTERN_CANDLES or len(candles) > MAX_CHART_PATTERN_CANDLES:
+            return []
+
+        # Pre-compute swing highs and swing lows
+        swing_highs = self._find_swing_highs(candles, SWING_WINDOW_SIZE)
+        swing_lows = self._find_swing_lows(candles, SWING_WINDOW_SIZE)
+
+        logger.debug(
+            "Analyzing %d candles for chart patterns %s %s: "
+            "%d swing highs, %d swing lows",
+            len(candles), candles[-1].symbol, candles[-1].timeframe,
+            len(swing_highs), len(swing_lows),
+        )
+
+        results: list[ChartPatternResult] = []
+
+        for detector in (
+            self._is_double_top,
+            self._is_double_bottom,
+            self._is_head_and_shoulders,
+            self._is_triangle_breakout,
+        ):
+            result = detector(candles, swing_highs, swing_lows)
+            if result is not None:
+                results.append(result)
+
+        if results:
+            logger.debug(
+                "Detected %d chart pattern(s) for %s %s: %s",
+                len(results), candles[-1].symbol, candles[-1].timeframe,
+                ", ".join(f"{r.name}({r.confidence})" for r in results),
+            )
+
+        return results
+
+    @staticmethod
+    def _find_swing_highs(
+        candles: list[CandleData], window: int
+    ) -> list[tuple[int, CandleData]]:
+        """Find swing high points. A swing high at index i has a higher high
+        than all candles within `window` positions on each side."""
+        swing_highs = []
+        for i in range(window, len(candles) - window):
+            is_swing = True
+            for j in range(1, window + 1):
+                if candles[i].high <= candles[i - j].high or candles[i].high <= candles[i + j].high:
+                    is_swing = False
+                    break
+            if is_swing:
+                swing_highs.append((i, candles[i]))
+        return swing_highs
+
+    @staticmethod
+    def _find_swing_lows(
+        candles: list[CandleData], window: int
+    ) -> list[tuple[int, CandleData]]:
+        """Find swing low points. A swing low at index i has a lower low
+        than all candles within `window` positions on each side."""
+        swing_lows = []
+        for i in range(window, len(candles) - window):
+            is_swing = True
+            for j in range(1, window + 1):
+                if candles[i].low >= candles[i - j].low or candles[i].low >= candles[i + j].low:
+                    is_swing = False
+                    break
+            if is_swing:
+                swing_lows.append((i, candles[i]))
+        return swing_lows
+
+    @staticmethod
+    def _prices_similar(price_a: Decimal, price_b: Decimal, tolerance: Decimal) -> bool:
+        """Check if two prices are within tolerance of each other (percentage-based)."""
+        max_price = max(price_a, price_b)
+        if max_price <= 0:
+            return price_a == price_b
+        return abs(price_a - price_b) / max_price <= tolerance
+
+    def _is_double_top(
+        self,
+        candles: list[CandleData],
+        swing_highs: list[tuple[int, CandleData]],
+        swing_lows: list[tuple[int, CandleData]],
+    ) -> Optional[ChartPatternResult]:
+        """Detect Double Top: two swing highs at similar price with valley between."""
+        if len(swing_highs) < 2:
+            return None
+
+        # Check all pairs of swing highs for similar price
+        for i in range(len(swing_highs) - 1):
+            idx1, sh1 = swing_highs[i]
+            for j in range(i + 1, len(swing_highs)):
+                idx2, sh2 = swing_highs[j]
+
+                # Peaks must be separated enough
+                if idx2 - idx1 < SWING_WINDOW_SIZE:
+                    continue
+
+                # Peaks must be at similar price
+                if not self._prices_similar(sh1.high, sh2.high, PRICE_SIMILARITY_TOLERANCE):
+                    continue
+
+                # Must have at least one swing low between the peaks
+                valley_lows = [
+                    (idx, sl) for idx, sl in swing_lows if idx1 < idx < idx2
+                ]
+                if not valley_lows:
+                    continue
+
+                # Use the deepest valley as the neckline
+                _neckline_idx, neckline_candle = min(valley_lows, key=lambda x: x[1].low)
+                support = neckline_candle.low
+                resistance = (sh1.high + sh2.high) / 2
+
+                return ChartPatternResult(
+                    name="Double Top",
+                    direction=Direction.SHORT,
+                    confidence=DOUBLE_TOP_CONFIDENCE,
+                    symbol=candles[-1].symbol,
+                    timeframe=candles[-1].timeframe,
+                    timestamp=candles[-1].timestamp,
+                    support_level=support,
+                    resistance_level=resistance,
+                )
+        return None
+
+    def _is_double_bottom(
+        self,
+        candles: list[CandleData],
+        swing_highs: list[tuple[int, CandleData]],
+        swing_lows: list[tuple[int, CandleData]],
+    ) -> Optional[ChartPatternResult]:
+        """Detect Double Bottom: two swing lows at similar price with peak between."""
+        if len(swing_lows) < 2:
+            return None
+
+        for i in range(len(swing_lows) - 1):
+            idx1, sl1 = swing_lows[i]
+            for j in range(i + 1, len(swing_lows)):
+                idx2, sl2 = swing_lows[j]
+
+                if idx2 - idx1 < SWING_WINDOW_SIZE:
+                    continue
+
+                if not self._prices_similar(sl1.low, sl2.low, PRICE_SIMILARITY_TOLERANCE):
+                    continue
+
+                # Must have at least one swing high between troughs
+                peak_highs = [
+                    (idx, sh) for idx, sh in swing_highs if idx1 < idx < idx2
+                ]
+                if not peak_highs:
+                    continue
+
+                # Use the highest peak as the neckline
+                _neckline_idx, neckline_candle = max(peak_highs, key=lambda x: x[1].high)
+                support = (sl1.low + sl2.low) / 2
+                resistance = neckline_candle.high
+
+                return ChartPatternResult(
+                    name="Double Bottom",
+                    direction=Direction.LONG,
+                    confidence=DOUBLE_BOTTOM_CONFIDENCE,
+                    symbol=candles[-1].symbol,
+                    timeframe=candles[-1].timeframe,
+                    timestamp=candles[-1].timestamp,
+                    support_level=support,
+                    resistance_level=resistance,
+                )
+        return None
+
+    def _is_head_and_shoulders(
+        self,
+        candles: list[CandleData],
+        swing_highs: list[tuple[int, CandleData]],
+        swing_lows: list[tuple[int, CandleData]],
+    ) -> Optional[ChartPatternResult]:
+        """Detect Head & Shoulders: three swing highs where middle is highest,
+        left and right shoulders at similar height."""
+        if len(swing_highs) < 3:
+            return None
+
+        # Check all triplets of swing highs
+        for i in range(len(swing_highs) - 2):
+            idx_l, left = swing_highs[i]
+            for j in range(i + 1, len(swing_highs) - 1):
+                idx_h, head = swing_highs[j]
+                for k in range(j + 1, len(swing_highs)):
+                    idx_r, right = swing_highs[k]
+
+                    # Head must be highest
+                    if head.high <= left.high or head.high <= right.high:
+                        continue
+
+                    # Shoulders must be at similar height
+                    if not self._prices_similar(left.high, right.high, SHOULDER_HEIGHT_TOLERANCE):
+                        continue
+
+                    # Must have swing lows between left–head and head–right (neckline)
+                    left_head_lows = [
+                        (idx, sl) for idx, sl in swing_lows if idx_l < idx < idx_h
+                    ]
+                    head_right_lows = [
+                        (idx, sl) for idx, sl in swing_lows if idx_h < idx < idx_r
+                    ]
+                    if not left_head_lows or not head_right_lows:
+                        continue
+
+                    # Neckline = average of deepest lows between shoulder-head pairs
+                    nl1 = min(left_head_lows, key=lambda x: x[1].low)[1].low
+                    nl2 = min(head_right_lows, key=lambda x: x[1].low)[1].low
+                    neckline = (nl1 + nl2) / 2
+
+                    return ChartPatternResult(
+                        name="Head & Shoulders",
+                        direction=Direction.SHORT,
+                        confidence=HEAD_AND_SHOULDERS_CONFIDENCE,
+                        symbol=candles[-1].symbol,
+                        timeframe=candles[-1].timeframe,
+                        timestamp=candles[-1].timestamp,
+                        support_level=neckline,
+                        resistance_level=head.high,
+                    )
+        return None
+
+    def _is_triangle_breakout(
+        self,
+        candles: list[CandleData],
+        swing_highs: list[tuple[int, CandleData]],
+        swing_lows: list[tuple[int, CandleData]],
+    ) -> Optional[ChartPatternResult]:
+        """Detect Triangle Breakout: converging trendlines with breakout on last candle."""
+        if len(swing_highs) < 2 or len(swing_lows) < 2:
+            return None
+        if len(swing_highs) + len(swing_lows) < TRIANGLE_MIN_TOUCH_POINTS:
+            return None
+
+        # Use first and last swing highs for upper trendline
+        idx_h1, sh1 = swing_highs[0]
+        idx_h2, sh2 = swing_highs[-1]
+        # Use first and last swing lows for lower trendline
+        idx_l1, sl1 = swing_lows[0]
+        idx_l2, sl2 = swing_lows[-1]
+
+        # Need separation for trendline calculation
+        if idx_h2 == idx_h1 or idx_l2 == idx_l1:
+            return None
+
+        # Check convergence: upper must be descending or flat, lower must be ascending or flat
+        # At least one must be converging (not both flat)
+        upper_slope = (sh2.high - sh1.high) / Decimal(str(idx_h2 - idx_h1))
+        lower_slope = (sl2.low - sl1.low) / Decimal(str(idx_l2 - idx_l1))
+
+        if upper_slope > 0 or lower_slope < 0:
+            return None  # Not converging
+        if upper_slope == 0 and lower_slope == 0:
+            return None  # Parallel, not converging
+
+        # Calculate trendline values at the last candle index
+        last_idx = len(candles) - 1
+        upper_at_last = sh1.high + upper_slope * Decimal(str(last_idx - idx_h1))
+        lower_at_last = sl1.low + lower_slope * Decimal(str(last_idx - idx_l1))
+
+        # Check breakout on last candle
+        last_candle = candles[-1]
+        if last_candle.close > upper_at_last:
+            direction = Direction.LONG
+        elif last_candle.close < lower_at_last:
+            direction = Direction.SHORT
+        else:
+            return None  # No breakout
+
+        return ChartPatternResult(
+            name="Triangle Breakout",
+            direction=direction,
+            confidence=TRIANGLE_BREAKOUT_CONFIDENCE,
+            symbol=candles[-1].symbol,
+            timeframe=candles[-1].timeframe,
+            timestamp=candles[-1].timestamp,
+            support_level=lower_at_last,
+            resistance_level=upper_at_last,
         )
 
     def _is_hammer(
