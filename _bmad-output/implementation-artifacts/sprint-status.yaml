@@ -64,7 +64,7 @@ development_status:
 
   epic-3: in-progress
   3-1-independent-timeframe-scanning-loops: done
-  3-2-timeframe-priority-hierarchy-enforcement: backlog
+  3-2-timeframe-priority-hierarchy-enforcement: review
   3-3-timeframe-specific-exit-windows: backlog
   3-4-timeframe-specific-ema-configuration: backlog
   3-5-base-confidence-score-calculation: backlog
