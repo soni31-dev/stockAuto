@@ -1,0 +1,115 @@
+import { useState } from 'react'
+import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
+import StatusBadge from '@/components/shared/StatusBadge'
+import { formatINR, cn } from '@/lib/utils'
+import type { Account } from '@/lib/types'
+
+interface AccountCardProps {
+  account: Account
+  onToggleActive: (id: string, isActive: boolean) => Promise<void>
+  onConnect: (id: string) => Promise<void>
+  onDisconnect: (id: string) => Promise<void>
+  onEdit: (account: Account) => void
+}
+
+const borderColors: Record<string, string> = {
+  connected: 'border-l-profit',
+  disconnected: 'border-l-muted-foreground',
+  error: 'border-l-loss',
+}
+
+export default function AccountCard({
+  account,
+  onToggleActive,
+  onConnect,
+  onDisconnect,
+  onEdit,
+}: AccountCardProps) {
+  const [toggling, setToggling] = useState(false)
+  const [connecting, setConnecting] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+
+  async function handleToggle(checked: boolean) {
+    setToggling(true)
+    setActionError(null)
+    try {
+      await onToggleActive(account.id, checked)
+    } catch {
+      setActionError('Failed to update status')
+    } finally {
+      setToggling(false)
+    }
+  }
+
+  async function handleConnectDisconnect() {
+    setConnecting(true)
+    setActionError(null)
+    try {
+      if (account.auth_status === 'connected') {
+        await onDisconnect(account.id)
+      } else {
+        await onConnect(account.id)
+      }
+    } catch {
+      setActionError('Connection action failed')
+    } finally {
+      setConnecting(false)
+    }
+  }
+
+  return (
+    <Card
+      className={cn(
+        'bg-card border-border border-l-4',
+        borderColors[account.auth_status] ?? borderColors.disconnected
+      )}
+    >
+      <CardHeader className="flex flex-row items-center justify-between pb-2">
+        <div>
+          <h3 className="text-lg font-semibold text-foreground">{account.account_name}</h3>
+          <p className="text-xs text-muted-foreground">{account.broker.toUpperCase()}</p>
+        </div>
+        <StatusBadge status={account.auth_status} />
+      </CardHeader>
+      <CardContent className="pb-3">
+        <p className="text-xl font-mono font-semibold text-foreground tabular-nums">
+          {formatINR(account.capital_amount)}
+        </p>
+        {actionError && (
+          <p className="text-xs text-loss mt-1">{actionError}</p>
+        )}
+      </CardContent>
+      <CardFooter className="flex items-center justify-between pt-0">
+        <div className="flex items-center gap-2">
+          <Switch
+            checked={account.is_active}
+            onCheckedChange={handleToggle}
+            disabled={toggling}
+          />
+          <span className="text-xs text-muted-foreground">
+            {account.is_active ? 'Active' : 'Inactive'}
+          </span>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" onClick={() => onEdit(account)}>
+            Edit
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleConnectDisconnect}
+            disabled={connecting}
+          >
+            {connecting
+              ? '...'
+              : account.auth_status === 'connected'
+                ? 'Disconnect'
+                : 'Connect'}
+          </Button>
+        </div>
+      </CardFooter>
+    </Card>
+  )
+}
