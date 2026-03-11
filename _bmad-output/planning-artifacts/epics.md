@@ -194,35 +194,36 @@ This document provides the complete epic and story breakdown for stock_Automatio
 
 ### FR Coverage Map
 
-| Requirement | Epic | Stories |
-|-------------|------|---------|
-| FR-0.0.1 to FR-0.0.10 | Epic 1 | 1.1-1.10 |
-| FR-0.1.1 to FR-0.1.4 | Epic 2 | 2.1-2.6 |
-| FR-0.2.1 to FR-0.2.4 | Epic 3 | 3.1-3.4 |
-| FR-0.3.1 to FR-0.3.3 | Epic 3 | 3.5-3.7 |
-| FR-0.4.1 to FR-0.4.8 | Epic 4 | 4.1-4.8 |
-| FR-1.1 to FR-1.4 | Epic 5 | 5.1-5.4 |
-| FR-1.5 | Epic 14 | 14.6 |
-| FR-2.1 to FR-2.5 | Epic 6 | 6.1-6.5 |
-| FR-3.1 to FR-3.5 | Epic 7 | 7.1-7.5 |
-| FR-5.1 to FR-5.3 | Epic 8 | 8.1-8.3 |
-| FR-6.1 to FR-6.3 | Epic 9 | 9.1-9.3 |
-| FR-4.1 to FR-4.3, FR-7.1 to FR-7.3, FR-7.5, FR-7.6 | Epic 10 | 10.1-10.8 |
-| FR-7.4 | Epic 12 | 12.5 |
-| FR-8.1 to FR-8.3 | Epic 11 | 11.1-11.3 |
-| FR-9.1 to FR-9.4 | Epic 12 | 12.1-12.4 |
-| FR-10.1 to FR-10.5 | Epic 13 | 13.1-13.5 |
-| FR-11.1 to FR-11.8 | Epic 14 | 14.1-14.7 |
-| FR-12.1 to FR-12.3 | Epic 15 | 15.1-15.3 |
-| FR-13.1 to FR-13.4 | Epic 16 | 16.1-16.4 |
-| FR-14.1 to FR-14.3 | Epic 17 | 17.1-17.3 |
+| Requirement | Epic | Stories | Notes |
+|-------------|------|---------|-------|
+| FR-0.0.1 to FR-0.0.3, FR-0.0.5 to FR-0.0.10 | Epic 1 | 1.1-1.2, 1.4-1.10 | FR-0.0.4 removed (Zerodha failover); Story 1.3 archived |
+| FR-0.1.1 to FR-0.1.4 | Epic 2 | 2.1-2.6 | Shared analysis — unchanged |
+| FR-0.2.1 to FR-0.2.4 | Epic 3 | 3.1-3.4 | Shared analysis — unchanged |
+| FR-0.3.1 to FR-0.3.3 | Epic 3 | 3.5-3.7 | Shared analysis — unchanged |
+| FR-MA.1 to FR-MA.6 | Epic 3A | 3A.1-3A.6 | NEW — Multi-account foundation |
+| FR-0.4.1 to FR-0.4.8 | Epic 4 | 4.1-4.8 | Per-account risk management |
+| FR-1.1 to FR-1.4 | Epic 5 | 5.1-5.4 | Stories 5.3-5.4 per-account scoped |
+| FR-1.5 | Epic 14 | 14.6 | |
+| FR-2.1 to FR-2.5 | Epic 6 | 6.1-6.5 | Shared analysis — unchanged |
+| FR-3.1 to FR-3.5 | Epic 7 | 7.1-7.5 | Shared analysis — unchanged |
+| FR-5.1 to FR-5.3 | Epic 8 | 8.1-8.3 | Shared analysis — unchanged |
+| FR-6.1 to FR-6.3 | Epic 9 | 9.1-9.3 | Shared analysis — unchanged |
+| FR-4.1 to FR-4.3, FR-7.1 to FR-7.3, FR-7.5, FR-7.6 | Epic 10 | 10.1-10.8 | Per-account exit execution |
+| FR-7.4 | Epic 12 | 12.5 | Per-account exit scoping |
+| FR-8.1 to FR-8.3 | Epic 11 | 11.1-11.3 | Story 11.3 per-account scoped |
+| FR-9.1 to FR-9.4 | Epic 12 | 12.1-12.4 | Shared analysis — unchanged |
+| FR-10.1 to FR-10.5 | Epic 13 | 13.1-13.5 | Shared analysis — unchanged |
+| FR-11.1 to FR-11.8 | Epic 14 | 14.1-14.7 | Login (3A.6), multi-account views, per-account config, per-account + global kill switch |
+| FR-12.1 to FR-12.3 | Epic 15 | 15.1-15.3 | Minor account-awareness |
+| FR-13.1 to FR-13.4 | Epic 16 | 16.1-16.4 | account_id in audit trail and error handling |
+| FR-14.1 to FR-14.3 | Epic 17 | 17.1-17.3 | Per-account paper trading and phased deployment |
 
 ## Epic List
 
 **Epic 1: Infrastructure & Broker Integration**
-VPS setup, database, broker authentication (FYERS/Zerodha failover), WebSocket connections (market data, depth, orders), logging, alerts, and dashboard backend foundation.
-- **FRs Covered:** FR-0.0.1 to FR-0.0.10 (10 requirements from Phase 0.0)
-- **User Outcome:** Robust infrastructure foundation with broker integration, real-time data streams, monitoring, and alert systems.
+VPS setup, database, FYERS API authentication, WebSocket connections (market data, depth, orders), logging, alerts, and dashboard backend foundation. *(Zerodha failover removed — see Sprint Change Proposal 2026-03-09.)*
+- **FRs Covered:** FR-0.0.1 to FR-0.0.3, FR-0.0.5 to FR-0.0.10 (9 requirements from Phase 0.0; FR-0.0.4 removed)
+- **User Outcome:** Robust infrastructure foundation with FYERS broker integration, real-time data streams, monitoring, and alert systems.
 
 **Epic 2: Core Pattern Detection**
 Candlestick pattern detection (single, dual, triple), chart patterns (reversal, continuation, breakout), special setups (fake breakout, ORB prep), and pattern priority resolution.
@@ -234,10 +235,18 @@ Independent timeframe scanning (5M/15M/1H), priority hierarchy, timeframe-specif
 - **FRs Covered:** FR-0.2.1 to FR-0.3.3 (7 requirements from Phases 0.2-0.3)
 - **User Outcome:** Multi-timeframe pattern detection with intelligent prioritization and foundational confidence scoring framework.
 
+**Epic 3A: Multi-Account Foundation**
+Account management system for up to 5 FYERS broker accounts with independent authentication, per-account order WebSocket connections, account-scoped database schema, per-account configuration, and login page. Refactors Epic 1 infrastructure from single-account to multi-account. Analysis engine (Epics 2-3) remains shared — one brain, multiple hands.
+- **FRs Covered:** FR-MA.1 to FR-MA.6 (6 new multi-account requirements)
+- **User Outcome:** Single platform manages up to 5 FYERS demat accounts, each with independent execution, risk limits, and capital pools, while sharing one analysis engine.
+- **Dependencies:** Epic 1 (refactors its broker auth, order WebSocket, and DB schema)
+- **Prerequisite for:** Epic 4 (risk management needs per-account capital and positions)
+
 **Epic 4: Risk Management Framework**
-Position sizing (1% risk), daily loss limits (3%), per-stock allocation (20%), max positions (3), stop-loss automation, trailing stops, time-based exits, and emergency kill switch.
+Per-account position sizing (1% risk), per-account daily loss limits (3%), per-account allocation limits (20%), per-account max positions (3), stop-loss automation, trailing stops, time-based exits, and emergency kill switch (per-account + global).
 - **FRs Covered:** FR-0.4.1 to FR-0.4.8 (8 requirements from Phase 0.4)
-- **User Outcome:** Comprehensive risk controls protecting capital with automated position management and emergency safeguards.
+- **User Outcome:** Comprehensive per-account risk controls protecting each account's capital independently, with automated position management and emergency safeguards. One account hitting its daily loss limit does NOT stop other accounts.
+- **Dependencies:** Epic 3A (accounts table, per-account config, multi-auth)
 
 **Epic 5: Event-Aware Trading**
 Event calendar integration with adaptive confidence thresholds and position sizing based on scheduled market events.
@@ -265,9 +274,10 @@ Advanced EMA gradient scoring and VWAP bands with pullback detection for higher-
 - **User Outcome:** More precise entries at VWAP pullbacks with better EMA alignment scoring.
 
 **Epic 10: Profit Optimization - Dynamic Exits**
-6-level exit priority system with ATR targets, S/R zones, dead trade detection, and max time exits.
+6-level exit priority system with ATR targets, S/R zones, dead trade detection, and max time exits. Exit logic operates on per-account positions — each account manages its own exits independently via its own FYERS connection.
 - **FRs Covered:** FR-4.1 to FR-4.3, FR-7.1, FR-7.2, FR-7.3, FR-7.5, FR-7.6 (8 requirements from Phases 4 and 7, excluding FR-7.4 which moved to Epic 12)
 - **User Outcome:** System maximizes profit capture with intelligent exits based on multiple technical factors.
+- **Dependencies:** Epic 3A (account-scoped positions), Epic 4 (per-account risk framework)
 
 **Epic 11: Opening Range Breakout Strategy**
 ORB range capture, breakout detection with volume confirmation, and specialized risk management for morning breakouts.
@@ -340,20 +350,11 @@ So that it can place orders and receive market data.
 **And** authentication failures trigger Telegram alerts
 **And** the system retries authentication 3 times with exponential backoff before failing
 
-### Story 1.3: Zerodha Kite Failover Authentication
+### Story 1.3: ~~Zerodha Kite Failover Authentication~~ [ARCHIVED]
 
-As a trader,
-I want Zerodha Kite as a backup broker,
-So that trading continues if FYERS is unavailable.
-
-**Acceptance Criteria:**
-
-**Given** both FYERS and Zerodha credentials are configured
-**When** FYERS authentication fails after 3 retries
-**Then** the system automatically attempts Zerodha authentication
-**And** all broker API calls use the active broker connection
-**And** the Dashboard displays which broker is currently active
-**And** failover events are logged to the audit trail
+> **ARCHIVED (2026-03-09):** Removed as part of multi-account sprint change. With 5 FYERS accounts, per-account Zerodha failover adds excessive complexity. FYERS is the sole broker. Can be resurrected as a separate epic if failover is needed in the future.
+>
+> **Original Story:** As a trader, I want Zerodha Kite as a backup broker, so that trading continues if FYERS is unavailable.
 
 ### Story 1.4: Market Data WebSocket Connection Manager
 
@@ -412,7 +413,8 @@ So that I can debug issues and maintain SEBI compliance.
 **When** a trade decision, pattern detection, or order is executed
 **Then** a JSON log entry is written with timestamp, component, action, and context
 **And** logs are rotated daily with 7-day retention
-**And** a separate `audit_trail` table stores trade decisions for 5 years
+**And** a separate `audit_trail` table stores trade decisions for 5 years with account_id for per-account audit filtering
+**And** compliance reports can be generated per account or across all accounts
 **And** audit logs include: pattern detected, confidence score breakdown, entry/exit reasons
 **And** credentials are never logged (masked in log output)
 
@@ -713,70 +715,223 @@ So that only high-probability setups are traded.
 **And** confidence >70 allows entry with +20% position size (within risk limits)
 **And** blocked trades are visible in Dashboard with reason
 
+## Epic 3A: Multi-Account Foundation
+
+Account management system for up to 5 FYERS broker accounts with independent authentication, order execution, and configuration. Refactors single-account Epic 1 infrastructure to support N accounts while preserving shared analysis engine (Epics 2-3).
+
+### Story 3A.1: Accounts Table and Account Management API
+
+As a system operator,
+I want a database table for broker accounts and CRUD API endpoints,
+So that I can register and manage up to 5 FYERS accounts.
+
+**Acceptance Criteria:**
+
+**Given** the system database is running
+**When** the accounts table migration runs
+**Then** an `accounts` table is created with columns: id (UUID), account_name (TEXT, unique), broker (TEXT, default 'fyers'), fyers_app_id (TEXT), api_key_encrypted (TEXT), api_secret_encrypted (TEXT), capital_amount (DECIMAL), is_active (BOOLEAN, default FALSE), auth_status (TEXT, default 'disconnected'), created_at (TIMESTAMP), updated_at (TIMESTAMP)
+**And** a maximum of 5 accounts can be created (enforced at API level)
+**And** REST endpoints exist: GET `/api/v1/accounts` (list all), POST `/api/v1/accounts` (create), GET `/api/v1/accounts/{id}` (detail), PATCH `/api/v1/accounts/{id}` (update), DELETE `/api/v1/accounts/{id}` (soft-delete)
+**And** all endpoints require JWT authentication (Story 1.10)
+**And** credential fields are encrypted using Fernet before storage (Story 1.1 pattern)
+**And** a default "primary" account is seeded to maintain backward compatibility with existing tests
+
+**Implementation Notes:**
+- Default account ensures all existing 733 tests continue to pass without modification
+- Account credentials follow the same Fernet encryption pattern from Story 1.1
+- Soft-delete sets is_active=FALSE rather than removing the row
+
+### Story 3A.2: Multi-Account FYERS Authentication
+
+As a trader,
+I want each FYERS account to authenticate independently on startup,
+So that all accounts can trade simultaneously.
+
+**Acceptance Criteria:**
+
+**Given** 1-5 accounts exist in the accounts table with stored credentials
+**When** the system starts at 9:10 AM IST
+**Then** authentication runs for each active account independently
+**And** each account obtains its own FYERS access token
+**And** one account's auth failure does NOT block other accounts from authenticating
+**And** auth_status in accounts table is updated to 'connected' (success) or 'error' (failure) per account
+**And** failed accounts retry 3 times with exponential backoff, then mark as 'error'
+**And** Telegram alert includes account_name: "Auth failed for [account_name]: [error]"
+**And** the system proceeds with whichever accounts successfully authenticate
+**And** existing single-account FYERS auth code (Story 1.2) is refactored, not duplicated
+
+**Implementation Notes:**
+- Refactors `backend/core/broker/fyers_auth.py` to accept account_id parameter
+- Auth tokens stored in-memory keyed by account_id
+- Parallel authentication using asyncio.gather for faster startup
+
+### Story 3A.3: Per-Account Order WebSocket Connections
+
+As a trading algorithm,
+I want each account to have its own order updates WebSocket,
+So that order fills and rejections are tracked independently per account.
+
+**Acceptance Criteria:**
+
+**Given** N accounts are authenticated (1 ≤ N ≤ 5)
+**When** the order WebSocket manager starts
+**Then** it opens one order WebSocket connection per authenticated account (wss://api.fyers.in/orders-ws/v2)
+**And** each connection uses that account's auth token
+**And** order updates route to the correct account's position tracker
+**And** one account's WebSocket disconnection does NOT affect other accounts' connections
+**And** each connection has independent reconnection with exponential backoff
+**And** connection health is tracked per account (healthy/reconnecting/disconnected)
+**And** System Status dashboard shows per-account WebSocket status
+
+**Implementation Notes:**
+- Refactors `backend/core/websocket_manager.py` order WebSocket section
+- Market data WebSocket (SymbolUpdate) and depth WebSocket (DepthUpdate) remain SHARED — single connection serving all accounts
+- Only ORDER WebSocket is per-account (each account has its own orders)
+
+### Story 3A.4: Account-Scoped Database Schema Migration
+
+As a system operator,
+I want account_id added to positions, trades, orders, and audit tables,
+So that all execution data is tracked per account.
+
+**Acceptance Criteria:**
+
+**Given** the accounts table exists (Story 3A.1)
+**When** the schema migration runs
+**Then** `account_id` (UUID, FK to accounts.id) is added to: positions, trades, orders, daily_pnl, audit_trail
+**And** a default account record exists so `account_id` has a valid FK target for existing data
+**And** existing rows are migrated to reference the default account
+**And** all existing queries continue to work (backward compatible — default account_id applied where missing)
+**And** indexes are added on account_id for query performance
+**And** all 733+ existing tests pass without modification (default account used implicitly)
+
+**Implementation Notes:**
+- Migration must be reversible
+- Default account created in Story 3A.1 serves as FK target for legacy data
+- New queries should always include account_id filter; legacy queries work via default
+
+### Story 3A.5: Per-Account Configuration System
+
+As a system operator,
+I want account-specific configuration (capital, risk limits) separated from shared analysis configuration,
+So that each account can have different risk parameters while sharing pattern detection settings.
+
+**Acceptance Criteria:**
+
+**Given** the accounts table exists and system_config table contains 150+ parameters
+**When** the configuration system loads
+**Then** parameters are classified as SHARED (analysis, patterns, indicators) or PER-ACCOUNT (capital, risk limits, position sizing)
+**And** a new `account_config` table exists with columns: id, account_id (FK), parameter_name, parameter_value, data_type — mirroring system_config structure
+**And** per-account config overrides shared defaults (account_config > system_config for per-account params)
+**And** API endpoints exist: GET `/api/v1/accounts/{id}/config`, PATCH `/api/v1/accounts/{id}/config`
+**And** shared config remains at `/api/v1/config` (unchanged from Story 1.9)
+**And** per-account parameters include at minimum: capital_amount, risk_per_trade_pct, daily_loss_limit_pct, max_symbol_allocation_pct, max_open_positions
+**And** each account defaults to shared config values until explicitly overridden
+
+**Implementation Notes:**
+- Shared parameters: all confidence scoring, pattern detection, EMA/VWAP, RSI/MACD, market regime, stock selection, timeframe settings
+- Per-account parameters: capital, risk percentages, position limits, trading enabled/disabled
+- Config resolution: check account_config first, fall back to system_config
+
+### Story 3A.6: Login Page and Account Management Dashboard
+
+As a system operator,
+I want a login page and account management UI,
+So that I can securely access the system and connect/disconnect FYERS accounts.
+
+**Acceptance Criteria:**
+
+**Given** the React frontend is running
+**When** I navigate to any route without a valid JWT token
+**Then** I am redirected to `/login`
+**And** the login page displays username/password form (single admin user — Amit)
+**And** successful login stores JWT in localStorage and redirects to Dashboard (/)
+**And** failed login shows "Invalid credentials" error
+**And** after login, the header displays a user menu with "Account Management" and "Logout" options
+**When** I navigate to `/accounts` (or Account Management section)
+**Then** I see a list of configured FYERS accounts with: account_name, auth_status (connected/disconnected/error), capital_amount, is_active toggle
+**And** I can add a new account (up to 5): enter account_name, FYERS app_id, API key, API secret, capital amount
+**And** I can connect/disconnect individual accounts (triggers auth flow per Story 3A.2)
+**And** I can edit account details (capital amount, credentials)
+**And** I can start/stop trading per account independently (is_active toggle)
+**And** a "Start All" / "Stop All" button controls all accounts simultaneously
+**And** credentials are never displayed in plaintext after initial entry (masked with *****)
+
+**Implementation Notes:**
+- This pulls the login page forward from Epic 14, Story 14.1
+- Epic 14 Story 14.1 will be modified to focus only on the positions table + WebSocket updates (login already implemented here)
+- Uses shadcn/ui components consistent with UX spec (dark theme, #0D1117 background)
+- Account management can be a section within the existing Dashboard layout or a dedicated /accounts route
+
 ## Epic 4: Risk Management Framework
 
-Position sizing (1% risk), daily loss limits (3%), per-stock allocation (20%), max positions (3), stop-loss automation, trailing stops, time-based exits, and emergency kill switch.
+Per-account position sizing (1% risk), per-account daily loss limits (3%), per-account allocation limits (20%), per-account max positions (3), stop-loss automation, trailing stops, time-based exits, and emergency kill switch (per-account + global). All risk limits are evaluated independently per account using that account's capital and configuration (Epic 3A).
 
 ### Story 4.1: Position Sizing with 1% Risk Per Trade
 
 As a trading algorithm,
-I want position size calculated to risk exactly 1% of capital per trade,
-So that no single loss significantly impacts the account.
+I want position size calculated to risk exactly 1% of the account's capital per trade,
+So that no single loss significantly impacts any individual account.
 
 **Acceptance Criteria:**
 
-**Given** total account capital is known and stop-loss distance is calculated
-**When** the system sizes a position
-**Then** position size = (Account * 0.01) / (Entry - StopLoss)
-**And** position size respects per-stock allocation limit (20% capital max, Story 4.3)
-**And** position size respects max open positions limit (3 concurrent, Story 4.4)
+**Given** a trading signal is distributed to an active account and that account's capital and risk config are loaded
+**When** the system sizes a position for that account
+**Then** position size = (Account Capital * risk_per_trade_pct) / (Entry - StopLoss), where risk_per_trade_pct defaults to 0.01 but is configurable per account (Story 3A.5)
+**And** position size respects that account's per-stock allocation limit (Story 4.3)
+**And** position size respects that account's max open positions limit (Story 4.4)
 **And** calculated position size is rounded to valid lot sizes for the broker
+**And** position sizing uses the specific account's FYERS connection for order placement
+**And** the position record includes account_id (Story 3A.4)
 
 ### Story 4.2: Daily Loss Limit Enforcement (3% Max)
 
 As a risk manager,
-I want trading halted if daily loss reaches 3% of capital,
-So that catastrophic loss days are prevented.
+I want trading halted for a specific account if its daily loss reaches 3% of that account's capital,
+So that catastrophic loss days are prevented per account without affecting other accounts.
 
 **Acceptance Criteria:**
 
-**Given** the system is tracking realized P&L for the day
-**When** cumulative daily loss reaches -3% of starting capital
-**Then** all scanning loops are paused immediately
-**And** no new trades are allowed for the remainder of the day
-**And** existing positions remain open with stop-losses active
-**And** Telegram alert is sent: "DAILY LOSS LIMIT REACHED: -3%, trading halted"
-**And** Dashboard displays "HALTED - Daily Loss Limit" banner
+**Given** the system is tracking realized P&L per account for the day
+**When** an account's cumulative daily loss reaches its daily_loss_limit_pct (default -3%) of that account's starting capital
+**Then** that account is paused — no new trades for that account for the remainder of the day
+**And** OTHER accounts continue trading normally (account isolation)
+**And** the paused account's existing positions remain open with stop-losses active
+**And** Telegram alert includes account name: "DAILY LOSS LIMIT REACHED for [account_name]: -3%, account halted"
+**And** Dashboard displays per-account "HALTED - Daily Loss Limit" status badge
+**And** daily_pnl records include account_id (Story 3A.4)
 
 ### Story 4.3: Per-Stock Allocation Limit (20% Max)
 
 As a risk manager,
-I want no more than 20% of capital allocated to a single stock,
-So that concentration risk is limited.
+I want no more than 20% of an account's capital allocated to a single stock,
+So that concentration risk is limited per account.
 
 **Acceptance Criteria:**
 
-**Given** total capital is known and a new position is being sized
+**Given** an account's capital is known and a new position is being sized for that account
 **When** the position size is calculated
-**Then** the system checks total exposure to that symbol (including open positions)
-**And** position size is capped such that total symbol exposure ≤20% of capital
-**And** if the cap is hit, the trade is either sized down or blocked
-**And** blocked trades log reason: "MAX_SYMBOL_ALLOCATION_REACHED"
+**Then** the system checks that account's total exposure to that symbol (including open positions for that account only)
+**And** position size is capped such that total symbol exposure ≤ that account's max_symbol_allocation_pct (default 20%) of that account's capital
+**And** if the cap is hit, the trade is either sized down or blocked for that account
+**And** blocked trades log reason: "MAX_SYMBOL_ALLOCATION_REACHED" with account_name
+**And** the same stock can be held by multiple accounts simultaneously (each account's allocation is independent)
 
 ### Story 4.4: Max Open Positions Limit (3 Concurrent)
 
 As a risk manager,
-I want no more than 3 positions open simultaneously,
-So that the system remains manageable and focused.
+I want no more than 3 positions open simultaneously per account,
+So that each account remains manageable and focused.
 
 **Acceptance Criteria:**
 
-**Given** the system has open positions
-**When** a new trade signal is generated
-**Then** the system counts current open positions
-**And** if count ≥3, the new trade is blocked
-**And** blocked trade logs reason: "MAX_OPEN_POSITIONS_REACHED"
-**And** Dashboard displays open position count prominently
+**Given** an account has open positions
+**When** a new trade signal is distributed to that account
+**Then** the system counts that account's current open positions
+**And** if count ≥ that account's max_open_positions (default 3), the new trade is blocked for that account
+**And** blocked trade logs reason: "MAX_OPEN_POSITIONS_REACHED" with account_name
+**And** Dashboard displays open position count per account
+**And** other accounts with available capacity can still take the same trade signal
 
 ### Story 4.5: Stop-Loss Calculation and Order Placement
 
@@ -792,6 +947,8 @@ So that downside risk is always defined.
 **And** stop-loss is placed as a broker stop-loss order (not just tracked in code)
 **And** stop-loss order ID is stored in the `positions` table
 **And** stop-loss failures (order rejection) trigger ERROR-level alerts and position is closed immediately at market
+**And** stop-loss orders are placed via the specific account's FYERS connection
+**And** the positions record includes account_id
 
 ### Story 4.6: Trailing Stop-Loss at 80% of Peak Profit
 
@@ -807,6 +964,8 @@ So that I lock in most gains while allowing room for volatility.
 **And** the broker stop-loss order is updated via API
 **And** trailing only moves stop-loss up (long) or down (short), never against the position
 **And** trailing stop updates are logged in audit trail
+**And** trailing stop updates use the specific account's FYERS connection for broker order modifications
+**And** trailing stop audit entries include account_id
 
 ### Story 4.7: Time-Based Exit and Auto Square-Off
 
@@ -818,28 +977,32 @@ So that I don't hold overnight risk or face market close penalties.
 
 **Given** the system time is ≥3:20 PM IST
 **When** the square-off process runs
-**Then** all open positions are closed at market price
-**And** stop-loss orders are canceled
-**And** final P&L is calculated and logged
-**And** Telegram alert sends daily summary: total P&L, win rate, trades count
+**Then** all open positions across all accounts are closed at market price, each via its own FYERS connection
+**And** stop-loss orders are canceled per account
+**And** final P&L is calculated and logged per account
+**And** Telegram alert sends daily summary per account: account_name, P&L, win rate, trades count — plus a combined total
 **And** the system stops scanning for new trades until next market open
 
 ### Story 4.8: Emergency Kill Switch (Dashboard & Telegram)
 
 As a trader,
-I want an emergency kill switch accessible from Dashboard and Telegram,
-So that I can instantly halt trading in emergencies.
+I want emergency kill switches at both per-account and global levels,
+So that I can halt a single account or all accounts instantly in emergencies.
 
 **Acceptance Criteria:**
 
-**Given** the system is running and trading is active
-**When** the kill switch is triggered (Dashboard button or Telegram command `/kill`)
-**Then** all scanning loops pause within 2 seconds
-**And** no new trades are allowed
-**And** existing open positions remain untouched (stop-losses active)
-**And** Dashboard displays "EMERGENCY STOP ACTIVATED" banner in red
-**And** Telegram confirms: "Kill switch activated. Scanning halted. Open positions remain."
-**And** trading can only resume via explicit "Resume" action in Dashboard
+**Given** the system is running and one or more accounts are trading
+**When** a per-account kill switch is triggered (Dashboard per-account stop button or Telegram `/kill [account_name]`)
+**Then** that account pauses within 2 seconds — no new trades for that account
+**And** other accounts continue trading normally
+**And** the stopped account's open positions remain untouched (stop-losses active)
+**And** Dashboard shows per-account "STOPPED" status badge
+**And** Telegram confirms: "Kill switch activated for [account_name]. Open positions remain."
+**When** the global kill switch is triggered (Dashboard "STOP ALL" button or Telegram `/killall`)
+**Then** ALL accounts pause within 2 seconds
+**And** Dashboard displays "EMERGENCY STOP — ALL ACCOUNTS" banner in red
+**And** Telegram confirms: "Global kill switch activated. All accounts halted."
+**And** trading can resume per-account or globally via Dashboard "Resume" / "Resume All" actions
 
 ## Epic 5: Event-Aware Trading
 
@@ -887,6 +1050,7 @@ So that risk exposure is lower during uncertainty.
 **Then** the calculated size is multiplied by 0.5 before order placement
 **And** the reduction is logged with reason "EVENT_SIZE_REDUCTION"
 **And** the Dashboard displays "Event Mode: 50% Position Sizing" indicator
+**And** position size reduction is applied using the specific account's capital and position sizing config
 
 ### Story 5.4: US Fed Decision Trading Block (First 30 Minutes)
 
@@ -899,8 +1063,8 @@ So that whipsaw moves don't trigger false signals.
 **Given** an event with event_type=FED_DECISION is scheduled
 **When** the event time is reached
 **Then** all scanning loops are paused for 30 minutes
-**And** no new trades are allowed during this period
-**And** existing positions remain open with stop-losses active
+**And** no new trades are allowed for any account during this period
+**And** existing positions across all accounts remain open with stop-losses active
 **And** Telegram alert: "Fed decision block: trading paused for 30 minutes"
 **And** trading auto-resumes after 30 minutes
 
@@ -1178,7 +1342,7 @@ So that high-probability mean-reversion entries are rewarded.
 
 ## Epic 10: Profit Optimization - Dynamic Exits
 
-6-level exit priority system with ATR targets, S/R zones, dead trade exits, and max time management.
+6-level exit priority system with ATR targets, S/R zones, dead trade detection, and max time exits. Exit logic operates on per-account positions — each account manages its own exits independently via its own FYERS connection.
 
 ### Story 10.1: Exit Priority Framework Implementation
 
@@ -1194,6 +1358,8 @@ So that exits are triggered in the correct order of importance.
 **And** the first triggered exit is executed immediately
 **And** lower-priority exits are not evaluated once a higher-priority exit triggers
 **And** exit reason is logged in audit trail and displayed in Dashboard
+**And** exit logic operates on the specific account's positions only (account isolation)
+**And** exit orders are placed via that account's FYERS connection
 
 ### Story 10.2: 1R Profit Detection and Partial Exit
 
@@ -1209,6 +1375,8 @@ So that I lock in partial gains while letting the rest run.
 **And** the `positions` table is updated: partial_exit_qty, partial_exit_price, partial_exit_time
 **And** remaining 50% continues with updated risk management (Story 10.3)
 **And** Telegram alert: "Partial exit: 1R achieved on [symbol]"
+**And** exit logic operates on the specific account's positions only (account isolation)
+**And** exit orders are placed via that account's FYERS connection
 
 ### Story 10.3: Stop-Loss to Breakeven After Partial Exit
 
@@ -1224,6 +1392,8 @@ So that the remaining position has zero risk.
 **And** the broker stop-loss order is updated via API
 **And** the new stop-loss level is stored in `positions` table
 **And** audit trail logs: "Stop-loss moved to breakeven after 1R partial exit"
+**And** exit logic operates on the specific account's positions only (account isolation)
+**And** exit orders are placed via that account's FYERS connection
 
 ### Story 10.4: ATR Target Exit (Timeframe-Specific Multipliers)
 
@@ -1241,6 +1411,8 @@ So that profit targets match the timeframe's typical range.
 **And** target price = Entry + (ATR × multiplier) for longs (Entry - (ATR × multiplier) for shorts)
 **And** when price reaches target, position is closed at market
 **And** exit logs reason: "ATR_TARGET_EXIT"
+**And** exit logic operates on the specific account's positions only (account isolation)
+**And** exit orders are placed via that account's FYERS connection
 
 ### Story 10.5: S/R Zone Exit (0.3% Tolerance)
 
@@ -1255,6 +1427,8 @@ So that I take profit before potential reversals.
 **Then** the position is closed at market
 **And** exit logs reason: "SR_ZONE_EXIT" with the specific S/R level
 **And** S/R zones are recalculated daily at 9:15 AM using previous session data
+**And** exit logic operates on the specific account's positions only (account isolation)
+**And** exit orders are placed via that account's FYERS connection
 
 ### Story 10.6: Dead Trade Exit (<40% Confidence at Halfway Point)
 
@@ -1269,6 +1443,8 @@ So that weak trades are cut early.
 **Then** if current confidence <40 (pattern invalidated, EMA broken, volume dried up), position is closed
 **And** exit logs reason: "DEAD_TRADE_EXIT"
 **And** confidence re-evaluation uses live market data (current EMA, RSI, volume, etc.)
+**And** exit logic operates on the specific account's positions only (account isolation)
+**And** exit orders are placed via that account's FYERS connection
 
 ### Story 10.7: Max Time Exit with 2-Candle Buffer
 
@@ -1283,6 +1459,8 @@ So that positions don't overstay their intended duration.
 **Then** the position is closed at market
 **And** exit logs reason: "MAX_TIME_EXIT"
 **And** this is the lowest-priority exit (only triggers if all others failed)
+**And** exit logic operates on the specific account's positions only (account isolation)
+**And** exit orders are placed via that account's FYERS connection
 
 ### Story 10.8: Remaining Position Trailing Stop After Partial Exit
 
@@ -1298,6 +1476,8 @@ So that I maximize profit on winning trades.
 **And** if price reaches 2R profit, trailing tightens to 90% of peak
 **And** the broker stop-loss order is updated on each new peak
 **And** trailing updates are logged in audit trail
+**And** exit logic operates on the specific account's positions only (account isolation)
+**And** exit orders are placed via that account's FYERS connection
 
 ## Epic 11: Opening Range Breakout Strategy
 
@@ -1349,6 +1529,8 @@ So that risk/reward is optimal for breakout trades.
 **And** position size follows normal 1% risk calculation (Story 4.1)
 **And** ORB trades are valid only until 11:00 AM (no ORB entries after that)
 **And** ORB trades follow standard exit priority framework (Epic 10)
+**And** ORB entry orders are placed independently per account via each account's FYERS connection
+**And** ORB position sizing uses each account's capital and risk config (Story 3A.5)
 
 ## Epic 12: Order Flow Integration & Momentum Death Detection
 
@@ -1431,6 +1613,7 @@ So that I exit before trend exhaustion leads to reversal.
 **Then** the position is closed at market
 **And** exit logs reason: "MOMENTUM_DEATH"
 **And** volume delta = (aggressive buy volume - aggressive sell volume) calculated from order flow data (Story 12.2)
+**And** momentum death exit executes per-account — each account's affected position is exited via its own FYERS connection
 
 ## Epic 13: Complete 6-Dimension Confidence Engine
 
@@ -1729,6 +1912,8 @@ So that temporary failures don't crash the entire system.
 **And** systemd watchdog auto-restarts the service if it crashes
 **And** the system performs startup health checks before resuming trading: broker auth OK, database accessible, WebSocket connections established
 **And** error details include stack trace, context data, and timestamp
+**And** per-account error recovery: one account's error state does not trigger recovery actions on other accounts
+**And** error logs include account_id for account-specific debugging
 
 ### Story 16.3: Security Hardening (Encryption, SSH, Firewall, SSL)
 
@@ -1770,8 +1955,8 @@ Paper trading mode with realistic fills, performance tracking against success cr
 ### Story 17.1: Paper Trading Mode with Realistic Fills and Slippage
 
 As a trader,
-I want to run the system in paper trading mode with realistic order fills,
-So that I can validate performance before risking real capital.
+I want a paper trading mode with simulated order fills per account,
+So that I can validate the system across multiple accounts without risking real capital.
 
 **Acceptance Criteria:**
 
@@ -1783,6 +1968,8 @@ So that I can validate performance before risking real capital.
 **And** simulated fills respect market hours and circuit breakers
 **And** paper positions are stored in `paper_positions` table (separate from live)
 **And** P&L is calculated and tracked exactly as live trading
+**And** paper trading can be enabled per account (some accounts live, some paper)
+**And** each paper account tracks its own simulated positions, P&L, and fills independently
 
 ### Story 17.2: Performance Tracking Against 5 Success Criteria
 
@@ -1802,12 +1989,14 @@ So that I can objectively decide when to go live.
 5. Total P&L positive for all 3 months (no losing month)
 **And** Dashboard displays success criteria tracker with green (met), yellow (close), red (not met) indicators
 **And** only if all 5 criteria are met does the system recommend live trading
+**And** performance metrics are tracked per account and in aggregate across all accounts
+**And** success criteria (65-70% win rate, 8%+ return) are evaluated per account
 
 ### Story 17.3: Gradual Capital Deployment (20%→40%→70%→100%)
 
 As a trader,
-I want capital deployed gradually in phases after paper trading success,
-So that I can scale up cautiously.
+I want to gradually increase capital deployment per account from 20% to 100%,
+So that I can phase in each account independently based on its performance.
 
 **Acceptance Criteria:**
 
@@ -1821,4 +2010,6 @@ So that I can scale up cautiously.
 **And** each phase requires manual approval via Dashboard to proceed to next phase
 **And** if any phase is unprofitable, capital reverts to previous phase allocation
 **And** phased deployment status is displayed in Dashboard
+**And** each account can be at a different deployment phase (e.g., Account 1 at 70%, Account 2 at 20%)
+**And** deployment phase is configurable per account via account_config (Story 3A.5)
 

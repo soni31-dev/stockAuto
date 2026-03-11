@@ -366,6 +366,76 @@ class TestBrokerAPIAbstraction:
             manager.set_refresh_token("")
 
 
+# === from_account() Factory Tests ===
+
+
+class TestFyersFromAccount:
+    """Tests for FyersAuthManager.from_account() factory method."""
+
+    def setup_method(self):
+        """Set up credential manager and mock account."""
+        from cryptography.fernet import Fernet
+        self.fernet_key = Fernet.generate_key().decode()
+        self.cm = CredentialManager(self.fernet_key)
+
+    def _make_account(self, **overrides):
+        """Create a mock Account with all required fields."""
+        from backend.models.account import Account
+        defaults = dict(
+            account_name="test_account",
+            fyers_app_id="TEST_APP_ID",
+            api_secret_encrypted=self.cm.encrypt_credential("test_secret_key"),
+            refresh_token_encrypted="",
+        )
+        defaults.update(overrides)
+        account = Account(**{k: v for k, v in defaults.items() if k in (
+            "account_name", "fyers_app_id", "api_secret_encrypted",
+            "refresh_token_encrypted",
+        )})
+        return account
+
+    def test_from_account_basic(self):
+        """from_account creates manager with decrypted credentials."""
+        account = self._make_account()
+        manager = FyersAuthManager.from_account(account, self.cm)
+        assert manager.broker_name == BrokerName.FYERS
+        assert manager._app_id == "TEST_APP_ID"
+        assert manager._secret_key == "test_secret_key"
+        assert manager._refresh_token is None
+        assert not manager.is_authenticated()
+
+    def test_from_account_with_refresh_token(self):
+        """from_account sets refresh token when stored in account."""
+        encrypted_refresh = self.cm.encrypt_credential("my_refresh_token")
+        account = self._make_account(refresh_token_encrypted=encrypted_refresh)
+        manager = FyersAuthManager.from_account(account, self.cm)
+        assert manager._refresh_token == "my_refresh_token"
+
+    def test_from_account_empty_refresh_token(self):
+        """from_account does not set refresh token when empty."""
+        account = self._make_account(refresh_token_encrypted="")
+        manager = FyersAuthManager.from_account(account, self.cm)
+        assert manager._refresh_token is None
+
+    def test_from_account_empty_app_id_raises(self):
+        """from_account raises ValueError when app_id is empty."""
+        account = self._make_account(fyers_app_id="")
+        with pytest.raises(ValueError, match="app_id cannot be empty"):
+            FyersAuthManager.from_account(account, self.cm)
+
+    def test_from_account_empty_secret_raises(self):
+        """from_account raises ValueError when api_secret is empty."""
+        account = self._make_account(api_secret_encrypted="")
+        with pytest.raises((ValueError, Exception)):
+            FyersAuthManager.from_account(account, self.cm)
+
+    def test_from_account_fyers_app_id_not_decrypted(self):
+        """from_account uses fyers_app_id directly (plain text, NOT encrypted)."""
+        account = self._make_account(fyers_app_id="PLAIN_TEXT_APP_ID")
+        manager = FyersAuthManager.from_account(account, self.cm)
+        assert manager._app_id == "PLAIN_TEXT_APP_ID"
+
+
 # === Settings Tests ===
 
 

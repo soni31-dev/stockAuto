@@ -21,6 +21,7 @@ from backend.services.broker_api import (
     BrokerAPI,
     BrokerName,
     BrowserAuthRequired,
+    OrderResponse,
 )
 from backend.utils.encryption import CredentialManager
 
@@ -76,6 +77,41 @@ class FyersAuthManager(BrokerAPI):
     @property
     def broker_name(self) -> BrokerName:
         return BrokerName.FYERS
+
+    @classmethod
+    def from_account(
+        cls,
+        account,
+        credential_manager: CredentialManager,
+        redirect_url: str = "http://localhost:8000/api/auth/fyers/callback",
+    ) -> "FyersAuthManager":
+        """
+        Create FyersAuthManager from an Account ORM instance.
+
+        Uses fyers_app_id directly (plain text) and decrypts api_secret_encrypted.
+        If refresh_token_encrypted is non-empty, decrypts and stores it.
+
+        Args:
+            account: Account ORM model instance
+            credential_manager: CredentialManager for decrypting encrypted fields
+            redirect_url: OAuth redirect URL
+        """
+        app_id = account.fyers_app_id
+        secret_key = credential_manager.decrypt_credential(
+            account.api_secret_encrypted
+        )
+        instance = cls(
+            app_id=app_id,
+            secret_key=secret_key,
+            redirect_url=redirect_url,
+            credential_manager=credential_manager,
+        )
+        if account.refresh_token_encrypted:
+            refresh_token = credential_manager.decrypt_credential(
+                account.refresh_token_encrypted
+            )
+            instance.set_refresh_token(refresh_token)
+        return instance
 
     @classmethod
     def from_encrypted_credentials(
@@ -268,6 +304,258 @@ class FyersAuthManager(BrokerAPI):
                 BrokerName.FYERS,
                 "fyers_apiv3 package not installed",
                 attempts=0,
+            )
+
+    async def place_order(self, order_data: dict) -> OrderResponse:
+        """Place an order via FYERS API.
+
+        Args:
+            order_data: Dict with FYERS order parameters (symbol, qty, type, side, etc.)
+
+        Returns:
+            OrderResponse with order_id and status.
+
+        Raises:
+            AuthenticationError: When not authenticated (_fyers_model is None).
+        """
+        if self._fyers_model is None:
+            raise AuthenticationError(
+                BrokerName.FYERS,
+                "Not authenticated — call authenticate() first",
+                attempts=0,
+            )
+
+        try:
+            response = self._fyers_model.place_order(data=order_data)
+            if isinstance(response, dict) and response.get("s") == "ok":
+                return OrderResponse(
+                    order_id=str(response.get("id", "")),
+                    status="ok",
+                    message=response.get("message", "Order placed"),
+                    success=True,
+                )
+            else:
+                error_msg = (
+                    response.get("message", "Order failed")
+                    if isinstance(response, dict)
+                    else str(response)
+                )
+                return OrderResponse(
+                    order_id="",
+                    status="error",
+                    message=error_msg,
+                    success=False,
+                )
+        except AuthenticationError:
+            raise
+        except Exception as e:
+            logger.error("FYERS place_order error: %s", str(e))
+            return OrderResponse(
+                order_id="",
+                status="error",
+                message=str(e),
+                success=False,
+            )
+
+    async def modify_order(self, order_data: dict) -> OrderResponse:
+        """Modify an existing order via FYERS API.
+
+        Retries up to 2 times on failure before returning a failed OrderResponse.
+
+        Args:
+            order_data: Dict with FYERS modify params (id, type, stopPrice).
+
+        Returns:
+            OrderResponse with status.
+
+        Raises:
+            AuthenticationError: When not authenticated (_fyers_model is None).
+        """
+        if self._fyers_model is None:
+            raise AuthenticationError(
+                BrokerName.FYERS,
+                "Not authenticated — call authenticate() first",
+                attempts=0,
+            )
+
+        max_attempts = 3  # 1 initial + 2 retries
+        last_error = ""
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                logger.info(
+                    "FYERS modify_order attempt %d: order_id=%s, stopPrice=%s",
+                    attempt,
+                    order_data.get("id", ""),
+                    order_data.get("stopPrice", ""),
+                )
+                response = self._fyers_model.update_order(data=order_data)
+                if isinstance(response, dict) and response.get("s") == "ok":
+                    return OrderResponse(
+                        order_id=str(response.get("id", order_data.get("id", ""))),
+                        status="ok",
+                        message=response.get("message", "Order modified"),
+                        success=True,
+                    )
+                else:
+                    last_error = (
+                        response.get("message", "Modify failed")
+                        if isinstance(response, dict)
+                        else str(response)
+                    )
+                    logger.warning(
+                        "FYERS modify_order attempt %d failed: %s",
+                        attempt,
+                        last_error,
+                    )
+                    # API returned error (not exception) — don't retry
+                    return OrderResponse(
+                        order_id=order_data.get("id", ""),
+                        status="error",
+                        message=last_error,
+                        success=False,
+                    )
+            except AuthenticationError:
+                raise
+            except Exception as e:
+                last_error = str(e)
+                logger.warning(
+                    "FYERS modify_order attempt %d exception: %s",
+                    attempt,
+                    last_error,
+                )
+                if attempt < max_attempts:
+                    continue
+
+        return OrderResponse(
+            order_id=order_data.get("id", ""),
+            status="error",
+            message=last_error,
+            success=False,
+        )
+
+    async def exit_positions(self) -> OrderResponse:
+        """Exit all open positions at market price via FYERS API.
+
+        Retries up to 4 times on exception (5 total attempts per PRD).
+        API error responses are NOT retried.
+
+        Returns:
+            OrderResponse with status.
+
+        Raises:
+            AuthenticationError: When not authenticated (_fyers_model is None).
+        """
+        if self._fyers_model is None:
+            raise AuthenticationError(
+                BrokerName.FYERS,
+                "Not authenticated — call authenticate() first",
+                attempts=0,
+            )
+
+        max_attempts = 5
+        last_error = ""
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                logger.info("FYERS exit_positions attempt %d", attempt)
+                response = self._fyers_model.exit_positions()
+                if isinstance(response, dict) and response.get("s") == "ok":
+                    return OrderResponse(
+                        order_id="",
+                        status="ok",
+                        message=response.get("message", "All positions closed"),
+                        success=True,
+                    )
+                else:
+                    last_error = (
+                        response.get("message", "Exit failed")
+                        if isinstance(response, dict)
+                        else str(response)
+                    )
+                    logger.warning(
+                        "FYERS exit_positions attempt %d failed: %s",
+                        attempt,
+                        last_error,
+                    )
+                    # API returned error (not exception) — don't retry
+                    return OrderResponse(
+                        order_id="",
+                        status="error",
+                        message=last_error,
+                        success=False,
+                    )
+            except AuthenticationError:
+                raise
+            except Exception as e:
+                last_error = str(e)
+                logger.warning(
+                    "FYERS exit_positions attempt %d exception: %s",
+                    attempt,
+                    last_error,
+                )
+                if attempt < max_attempts:
+                    continue
+
+        return OrderResponse(
+            order_id="",
+            status="error",
+            message=last_error,
+            success=False,
+        )
+
+    async def cancel_order(self, order_id: str) -> OrderResponse:
+        """Cancel a specific order via FYERS API.
+
+        Single attempt only — cancels are idempotent.
+
+        Args:
+            order_id: The FYERS order ID to cancel.
+
+        Returns:
+            OrderResponse with status.
+
+        Raises:
+            AuthenticationError: When not authenticated (_fyers_model is None).
+        """
+        if self._fyers_model is None:
+            raise AuthenticationError(
+                BrokerName.FYERS,
+                "Not authenticated — call authenticate() first",
+                attempts=0,
+            )
+
+        try:
+            logger.info("FYERS cancel_order: order_id=%s", order_id)
+            response = self._fyers_model.cancel_order(data={"id": order_id})
+            if isinstance(response, dict) and response.get("s") == "ok":
+                return OrderResponse(
+                    order_id=order_id,
+                    status="ok",
+                    message=response.get("message", "Order cancelled"),
+                    success=True,
+                )
+            else:
+                error_msg = (
+                    response.get("message", "Cancel failed")
+                    if isinstance(response, dict)
+                    else str(response)
+                )
+                return OrderResponse(
+                    order_id=order_id,
+                    status="error",
+                    message=error_msg,
+                    success=False,
+                )
+        except AuthenticationError:
+            raise
+        except Exception as e:
+            logger.error("FYERS cancel_order error: %s", str(e))
+            return OrderResponse(
+                order_id=order_id,
+                status="error",
+                message=str(e),
+                success=False,
             )
 
     async def authenticate_with_auth_code(self, auth_code: str) -> AuthResult:

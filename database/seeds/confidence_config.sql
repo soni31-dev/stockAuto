@@ -12,5 +12,7 @@ VALUES
     ('confidence_volume_normal_pct', '1.0', 'float', 'confidence', 0.5, 3.0, '1.0', 'Volume ratio threshold for normal score', TRUE),
     ('confidence_volume_normal_score', '5', 'int', 'confidence', 0, 20, '5', 'Score for normal volume', TRUE),
     ('confidence_volume_avg_period', '20', 'int', 'confidence', 5, 100, '20', 'Number of candles for volume average', TRUE),
-    ('confidence_min_threshold', '50', 'int', 'confidence', 0, 100, '50', 'Minimum confidence to allow trade', TRUE)
+    ('confidence_min_threshold', '50', 'int', 'confidence', 0, 100, '50', 'Minimum confidence to allow trade', TRUE),
+    ('confidence_high_threshold', '70', 'int', 'confidence', 30, 100, '70', 'Confidence score above which position size bonus applies', TRUE),
+    ('confidence_position_size_bonus', '0.20', 'float', 'confidence', 0.0, 1.0, '0.20', 'Position size bonus multiplier for high confidence trades', TRUE)
 ON CONFLICT (parameter_name) DO NOTHING;

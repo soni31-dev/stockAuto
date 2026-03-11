@@ -1,8 +1,10 @@
-"""Tests for base confidence score calculation.
+"""Tests for base confidence score calculation with threshold enforcement.
 
-TDD tests for ConfidenceConfig, ConfidenceResult, and BaseConfidenceScorer.
+TDD tests for ConfidenceConfig, ConfidenceResult, BaseConfidenceScorer,
+and confidence level classification (BLOCKED/NORMAL/HIGH).
 """
 
+import logging
 from datetime import datetime
 from decimal import Decimal
 from unittest.mock import MagicMock
@@ -233,7 +235,7 @@ class TestConfidenceConfig:
 
 class TestConfidenceResult:
     def test_creation_with_values(self):
-        from backend.core.confidence_engine import ConfidenceResult
+        from backend.core.confidence_engine import ConfidenceResult, MAX_BASE_SCORE
 
         result = ConfidenceResult(
             symbol="RELIANCE",
@@ -242,17 +244,17 @@ class TestConfidenceResult:
             ema_score=20,
             volume_score=10,
             total_score=50,
-            max_possible=70,
+            max_possible=MAX_BASE_SCORE,
             trade_allowed=True,
             pattern_name="Hammer",
             pattern_type="single",
         )
         assert result.total_score == 50
         assert result.trade_allowed is True
-        assert result.max_possible == 70
+        assert result.max_possible == 90
 
     def test_threshold_boundary_below(self):
-        from backend.core.confidence_engine import ConfidenceResult
+        from backend.core.confidence_engine import ConfidenceResult, MAX_BASE_SCORE
 
         result = ConfidenceResult(
             symbol="RELIANCE",
@@ -261,7 +263,7 @@ class TestConfidenceResult:
             ema_score=20,
             volume_score=0,
             total_score=40,
-            max_possible=70,
+            max_possible=MAX_BASE_SCORE,
             trade_allowed=False,
             pattern_name="Hammer",
             pattern_type="single",
@@ -269,12 +271,12 @@ class TestConfidenceResult:
         assert result.trade_allowed is False
 
     def test_frozen_immutability(self):
-        from backend.core.confidence_engine import ConfidenceResult
+        from backend.core.confidence_engine import ConfidenceResult, MAX_BASE_SCORE
 
         result = ConfidenceResult(
             symbol="RELIANCE", timeframe="5m",
             pattern_score=20, ema_score=20, volume_score=10,
-            total_score=50, max_possible=70, trade_allowed=True,
+            total_score=50, max_possible=MAX_BASE_SCORE, trade_allowed=True,
             pattern_name="Hammer", pattern_type="single",
         )
         with pytest.raises(AttributeError):
@@ -467,7 +469,7 @@ class TestScoreVolume:
 class TestCalculate:
     """Test full confidence calculation."""
 
-    def test_max_score_70(self):
+    def test_max_score_without_rsi_macd(self):
         from backend.core.confidence_engine import BaseConfidenceScorer
 
         scorer = BaseConfidenceScorer()
@@ -482,7 +484,9 @@ class TestCalculate:
         assert result.ema_score == 20
         assert result.volume_score == 10
         assert result.total_score == 70
-        assert result.max_possible == 70
+        assert result.max_possible == 90
+        assert result.rsi_score == 0
+        assert result.macd_score == 0
         assert result.trade_allowed is True
 
     def test_threshold_boundary_49_blocked(self):
@@ -612,3 +616,905 @@ class TestCalculateBatch:
         bad_entry = (None, _make_ema_result(True, True), _make_candle_sequence([100.0] * 21, [100000] * 21))
         results = scorer.calculate_batch([good_entry, bad_entry, good_entry])
         assert len(results) == 2  # 2 good, 1 skipped
+
+
+# ================================
+# RSI Scoring Tests
+# ================================
+
+def _make_rsi_result(rsi_value: float | None = 50.0):
+    from backend.core.indicators.rsi_engine import RSIResult
+    return RSIResult(symbol="RELIANCE", timeframe="5m", rsi_value=rsi_value, rsi_period=14)
+
+
+def _make_macd_result(histogram_increasing: bool = True):
+    from backend.core.indicators.macd_engine import MACDResult
+    return MACDResult(
+        symbol="RELIANCE", timeframe="5m",
+        macd_line=1.0, signal_line=0.5, histogram=0.5,
+        histogram_increasing=histogram_increasing,
+    )
+
+
+class TestScoreRSI:
+    def test_rsi_50_gets_10(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(_make_rsi_result(50.0)) == 10
+
+    def test_rsi_40_boundary_gets_10(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(_make_rsi_result(40.0)) == 10
+
+    def test_rsi_60_boundary_gets_10(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(_make_rsi_result(60.0)) == 10
+
+    def test_rsi_39_gets_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(_make_rsi_result(39.0)) == 0
+
+    def test_rsi_61_gets_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(_make_rsi_result(61.0)) == 0
+
+    def test_rsi_overbought_75_gets_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(_make_rsi_result(75.0)) == 0
+
+    def test_rsi_oversold_25_gets_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(_make_rsi_result(25.0)) == 0
+
+    def test_rsi_none_result_gets_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(None) == 0
+
+    def test_rsi_none_value_gets_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_rsi(_make_rsi_result(None)) == 0
+
+
+# ================================
+# MACD Scoring Tests
+# ================================
+
+class TestScoreMACD:
+    def test_histogram_increasing_gets_10(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_macd(_make_macd_result(histogram_increasing=True)) == 10
+
+    def test_histogram_decreasing_gets_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_macd(_make_macd_result(histogram_increasing=False)) == 0
+
+    def test_macd_none_gets_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.score_macd(None) == 0
+
+
+# ================================
+# Calculate with RSI/MACD Tests
+# ================================
+
+class TestCalculateWithRSIMACD:
+    def test_max_score_90(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        pattern = _make_pattern("Morning Star", confidence=75)  # triple=40
+        ema = _make_ema_result(True, True)  # both=20
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [200000],  # >150%=10
+        )
+        rsi = _make_rsi_result(50.0)  # neutral=10
+        macd = _make_macd_result(True)  # increasing=10
+        result = scorer.calculate(pattern, ema, candles, rsi, macd)
+        assert result.total_score == 90
+        assert result.max_possible == 90
+        assert result.rsi_score == 10
+        assert result.macd_score == 10
+
+    def test_rsi_only(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        pattern = _make_pattern("Hammer", confidence=55)  # single=20
+        ema = _make_ema_result(True, True)  # both=20
+        candles = _make_candle_sequence([100.0] * 21, [100000] * 21)
+        rsi = _make_rsi_result(50.0)  # neutral=10
+        result = scorer.calculate(pattern, ema, candles, rsi_result=rsi)
+        assert result.rsi_score == 10
+        assert result.macd_score == 0
+        assert result.total_score == 50  # 20+20+0+10+0
+
+    def test_macd_only(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        pattern = _make_pattern("Hammer", confidence=55)  # single=20
+        ema = _make_ema_result(True, True)  # both=20
+        candles = _make_candle_sequence([100.0] * 21, [100000] * 21)
+        macd = _make_macd_result(True)  # increasing=10
+        result = scorer.calculate(pattern, ema, candles, macd_result=macd)
+        assert result.rsi_score == 0
+        assert result.macd_score == 10
+        assert result.total_score == 50  # 20+20+0+0+10
+
+    def test_backward_compat_no_rsi_macd(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        pattern = _make_pattern("Hammer", confidence=55)  # single=20
+        ema = _make_ema_result(True, True)  # both=20
+        candles = _make_candle_sequence([100.0] * 21, [100000] * 21)
+        result = scorer.calculate(pattern, ema, candles)
+        assert result.rsi_score == 0
+        assert result.macd_score == 0
+        assert result.total_score == 40  # 20+20+0+0+0
+
+    def test_batch_with_rsi_macd_5_tuple(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        entries = [
+            (
+                _make_pattern("Morning Star", confidence=75),
+                _make_ema_result(True, True),
+                _make_candle_sequence([100.0] * 21, [100000] * 21),
+                _make_rsi_result(50.0),
+                _make_macd_result(True),
+            ),
+        ]
+        results = scorer.calculate_batch(entries)
+        assert len(results) == 1
+        assert results[0].rsi_score == 10
+        assert results[0].macd_score == 10
+
+    def test_batch_backward_compat_3_tuple(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        entries = [
+            (
+                _make_pattern("Hammer", confidence=55),
+                _make_ema_result(True, True),
+                _make_candle_sequence([100.0] * 21, [100000] * 21),
+            ),
+        ]
+        results = scorer.calculate_batch(entries)
+        assert len(results) == 1
+        assert results[0].rsi_score == 0
+        assert results[0].macd_score == 0
+
+
+# ================================
+# Confidence Threshold Enforcement Tests (Story 3.7)
+# ================================
+
+class TestConfidenceConfigThresholdFields:
+    """Test new ConfidenceConfig fields for threshold enforcement."""
+
+    def test_defaults_include_high_threshold(self):
+        from backend.core.confidence_engine import (
+            ConfidenceConfig,
+            DEFAULT_HIGH_CONFIDENCE,
+        )
+
+        config = ConfidenceConfig.defaults()
+        assert config.high_threshold == DEFAULT_HIGH_CONFIDENCE
+        assert config.high_threshold == 70
+
+    def test_defaults_include_position_size_bonus(self):
+        from backend.core.confidence_engine import (
+            ConfidenceConfig,
+            DEFAULT_POSITION_SIZE_BONUS,
+        )
+
+        config = ConfidenceConfig.defaults()
+        assert config.position_size_bonus == DEFAULT_POSITION_SIZE_BONUS
+        assert config.position_size_bonus == 0.20
+
+    def test_custom_high_threshold(self):
+        from backend.core.confidence_engine import ConfidenceConfig
+
+        config = ConfidenceConfig(high_threshold=80)
+        assert config.high_threshold == 80
+
+    def test_custom_position_size_bonus(self):
+        from backend.core.confidence_engine import ConfidenceConfig
+
+        config = ConfidenceConfig(position_size_bonus=0.30)
+        assert config.position_size_bonus == 0.30
+
+    def test_from_database_loads_new_params(self):
+        from backend.core.confidence_engine import ConfidenceConfig
+
+        mock_session = MagicMock()
+        mock_session.execute.return_value.fetchall.return_value = [
+            MagicMock(parameter_name="confidence_high_threshold", parameter_value="75", data_type="int"),
+            MagicMock(parameter_name="confidence_position_size_bonus", parameter_value="0.25", data_type="float"),
+            MagicMock(parameter_name="confidence_min_threshold", parameter_value="55", data_type="int"),
+        ]
+        config = ConfidenceConfig.from_database(mock_session)
+        assert config.high_threshold == 75
+        assert config.position_size_bonus == 0.25
+        assert config.min_confidence == 55
+
+    def test_from_database_partial_uses_defaults_for_new_fields(self):
+        from backend.core.confidence_engine import ConfidenceConfig
+
+        mock_session = MagicMock()
+        mock_session.execute.return_value.fetchall.return_value = [
+            MagicMock(parameter_name="confidence_min_threshold", parameter_value="60", data_type="int"),
+        ]
+        config = ConfidenceConfig.from_database(mock_session)
+        assert config.min_confidence == 60
+        assert config.high_threshold == 70  # default
+        assert config.position_size_bonus == 0.20  # default
+
+    def test_frozen_immutability_new_fields(self):
+        from backend.core.confidence_engine import ConfidenceConfig
+
+        config = ConfidenceConfig.defaults()
+        with pytest.raises(AttributeError):
+            config.high_threshold = 80
+        with pytest.raises(AttributeError):
+            config.position_size_bonus = 0.5
+
+
+class TestConfidenceResultThresholdFields:
+    """Test new ConfidenceResult fields for threshold enforcement."""
+
+    def test_default_confidence_level_is_normal(self):
+        from backend.core.confidence_engine import ConfidenceResult, MAX_BASE_SCORE
+
+        result = ConfidenceResult(
+            symbol="RELIANCE", timeframe="5m",
+            pattern_score=20, ema_score=20, volume_score=10,
+            total_score=50, max_possible=MAX_BASE_SCORE, trade_allowed=True,
+            pattern_name="Hammer", pattern_type="single",
+        )
+        assert result.confidence_level == "NORMAL"
+        assert result.block_reason == ""
+        assert result.position_size_modifier == 1.0
+
+    def test_blocked_result_fields(self):
+        from backend.core.confidence_engine import ConfidenceResult, MAX_BASE_SCORE
+
+        result = ConfidenceResult(
+            symbol="RELIANCE", timeframe="5m",
+            pattern_score=20, ema_score=10, volume_score=0,
+            total_score=30, max_possible=MAX_BASE_SCORE, trade_allowed=False,
+            pattern_name="Hammer", pattern_type="single",
+            confidence_level="BLOCKED",
+            block_reason="CONFIDENCE_TOO_LOW",
+            position_size_modifier=0.0,
+        )
+        assert result.confidence_level == "BLOCKED"
+        assert result.block_reason == "CONFIDENCE_TOO_LOW"
+        assert result.position_size_modifier == 0.0
+
+    def test_high_result_fields(self):
+        from backend.core.confidence_engine import ConfidenceResult, MAX_BASE_SCORE
+
+        result = ConfidenceResult(
+            symbol="RELIANCE", timeframe="5m",
+            pattern_score=40, ema_score=20, volume_score=10,
+            total_score=80, max_possible=MAX_BASE_SCORE, trade_allowed=True,
+            pattern_name="Morning Star", pattern_type="triple",
+            rsi_score=10,
+            confidence_level="HIGH",
+            position_size_modifier=1.2,
+        )
+        assert result.confidence_level == "HIGH"
+        assert result.block_reason == ""
+        assert result.position_size_modifier == 1.2
+
+    def test_frozen_immutability_new_fields(self):
+        from backend.core.confidence_engine import ConfidenceResult, MAX_BASE_SCORE
+
+        result = ConfidenceResult(
+            symbol="RELIANCE", timeframe="5m",
+            pattern_score=20, ema_score=20, volume_score=10,
+            total_score=50, max_possible=MAX_BASE_SCORE, trade_allowed=True,
+            pattern_name="Hammer", pattern_type="single",
+        )
+        with pytest.raises(AttributeError):
+            result.confidence_level = "HIGH"
+        with pytest.raises(AttributeError):
+            result.block_reason = "test"
+        with pytest.raises(AttributeError):
+            result.position_size_modifier = 0.5
+
+
+class TestClassifyConfidenceLevel:
+    """Test confidence level classification at boundary values."""
+
+    def test_score_0_blocked(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.classify_confidence_level(0) == "BLOCKED"
+
+    def test_score_49_blocked(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.classify_confidence_level(49) == "BLOCKED"
+
+    def test_score_50_normal(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.classify_confidence_level(50) == "NORMAL"
+
+    def test_score_60_normal(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.classify_confidence_level(60) == "NORMAL"
+
+    def test_score_70_normal(self):
+        """Score 70 is NORMAL — must be strictly >70 for HIGH."""
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.classify_confidence_level(70) == "NORMAL"
+
+    def test_score_71_high(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.classify_confidence_level(71) == "HIGH"
+
+    def test_score_90_high(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.classify_confidence_level(90) == "HIGH"
+
+    def test_custom_thresholds(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer, ConfidenceConfig
+
+        config = ConfidenceConfig(min_confidence=30, high_threshold=60)
+        scorer = BaseConfidenceScorer(config=config)
+        assert scorer.classify_confidence_level(29) == "BLOCKED"
+        assert scorer.classify_confidence_level(30) == "NORMAL"
+        assert scorer.classify_confidence_level(60) == "NORMAL"
+        assert scorer.classify_confidence_level(61) == "HIGH"
+
+
+class TestGetBlockReason:
+    def test_blocked_returns_confidence_too_low(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.get_block_reason("BLOCKED") == "CONFIDENCE_TOO_LOW"
+
+    def test_normal_returns_empty(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.get_block_reason("NORMAL") == ""
+
+    def test_high_returns_empty(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.get_block_reason("HIGH") == ""
+
+
+class TestGetPositionSizeModifier:
+    def test_blocked_returns_0(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.get_position_size_modifier("BLOCKED") == 0.0
+
+    def test_normal_returns_1(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.get_position_size_modifier("NORMAL") == 1.0
+
+    def test_high_returns_1_plus_bonus(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.get_position_size_modifier("HIGH") == 1.2
+
+    def test_custom_bonus(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer, ConfidenceConfig
+
+        config = ConfidenceConfig(position_size_bonus=0.30)
+        scorer = BaseConfidenceScorer(config=config)
+        assert scorer.get_position_size_modifier("HIGH") == 1.3
+
+
+class TestCalculateThresholdEnforcement:
+    """Test full calculate() with confidence tier classification."""
+
+    def test_blocked_score_40(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        # single=20 + mixed=10 + high=10 = 40 (<50)
+        pattern = _make_pattern("Hammer", confidence=55)
+        ema = _make_ema_result(True, False)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [200000],
+        )
+        result = scorer.calculate(pattern, ema, candles)
+        assert result.total_score == 40
+        assert result.trade_allowed is False
+        assert result.confidence_level == "BLOCKED"
+        assert result.block_reason == "CONFIDENCE_TOO_LOW"
+        assert result.position_size_modifier == 0.0
+
+    def test_normal_score_50(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        # dual=30 + both=20 + low=0 = 50 (>=50 and <=70)
+        pattern = _make_pattern("Bullish Engulfing", confidence=65)
+        ema = _make_ema_result(True, True)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [80000],
+        )
+        result = scorer.calculate(pattern, ema, candles)
+        assert result.total_score == 50
+        assert result.trade_allowed is True
+        assert result.confidence_level == "NORMAL"
+        assert result.block_reason == ""
+        assert result.position_size_modifier == 1.0
+
+    def test_normal_score_70(self):
+        """Score 70 is NORMAL, not HIGH (requires >70)."""
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        # triple=40 + both=20 + high=10 = 70
+        pattern = _make_pattern("Morning Star", confidence=75)
+        ema = _make_ema_result(True, True)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [200000],
+        )
+        result = scorer.calculate(pattern, ema, candles)
+        assert result.total_score == 70
+        assert result.trade_allowed is True
+        assert result.confidence_level == "NORMAL"
+        assert result.block_reason == ""
+        assert result.position_size_modifier == 1.0
+
+    def test_high_score_80(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        # triple=40 + both=20 + high=10 + rsi=10 = 80 (>70)
+        pattern = _make_pattern("Morning Star", confidence=75)
+        ema = _make_ema_result(True, True)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [200000],
+        )
+        rsi = _make_rsi_result(50.0)
+        result = scorer.calculate(pattern, ema, candles, rsi_result=rsi)
+        assert result.total_score == 80
+        assert result.trade_allowed is True
+        assert result.confidence_level == "HIGH"
+        assert result.block_reason == ""
+        assert result.position_size_modifier == 1.2
+
+    def test_high_score_90_max(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        # triple=40 + both=20 + high=10 + rsi=10 + macd=10 = 90 (>70)
+        pattern = _make_pattern("Morning Star", confidence=75)
+        ema = _make_ema_result(True, True)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [200000],
+        )
+        rsi = _make_rsi_result(50.0)
+        macd = _make_macd_result(True)
+        result = scorer.calculate(pattern, ema, candles, rsi, macd)
+        assert result.total_score == 90
+        assert result.confidence_level == "HIGH"
+        assert result.position_size_modifier == 1.2
+
+    def test_blocked_trade_logs_info(self, caplog):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        pattern = _make_pattern("Hammer", confidence=55)
+        ema = _make_ema_result(True, False)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [200000],
+        )
+        with caplog.at_level(logging.INFO, logger="backend.core.confidence_engine"):
+            result = scorer.calculate(pattern, ema, candles)
+
+        assert result.trade_allowed is False
+        assert any(
+            "Trade blocked for RELIANCE on 5m: CONFIDENCE_TOO_LOW (score=40, threshold=50)"
+            in record.message
+            for record in caplog.records
+        )
+
+    def test_normal_trade_does_not_log(self, caplog):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        pattern = _make_pattern("Bullish Engulfing", confidence=65)
+        ema = _make_ema_result(True, True)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [80000],
+        )
+        with caplog.at_level(logging.INFO, logger="backend.core.confidence_engine"):
+            scorer.calculate(pattern, ema, candles)
+
+        blocked_logs = [r for r in caplog.records if "Trade blocked" in r.message]
+        assert len(blocked_logs) == 0
+
+
+class TestCalculateThresholdCustomConfig:
+    """Test threshold enforcement with custom config values."""
+
+    def test_custom_high_threshold_80(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer, ConfidenceConfig
+
+        config = ConfidenceConfig(high_threshold=80)
+        scorer = BaseConfidenceScorer(config=config)
+        # triple=40 + both=20 + high=10 + rsi=10 = 80 — at threshold, not above
+        pattern = _make_pattern("Morning Star", confidence=75)
+        ema = _make_ema_result(True, True)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [200000],
+        )
+        rsi = _make_rsi_result(50.0)
+        result = scorer.calculate(pattern, ema, candles, rsi_result=rsi)
+        assert result.total_score == 80
+        assert result.confidence_level == "NORMAL"  # 80 is NOT > 80
+        assert result.position_size_modifier == 1.0
+
+    def test_custom_position_size_bonus_30(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer, ConfidenceConfig
+
+        config = ConfidenceConfig(position_size_bonus=0.30)
+        scorer = BaseConfidenceScorer(config=config)
+        # triple=40 + both=20 + high=10 + rsi=10 = 80 (>70)
+        pattern = _make_pattern("Morning Star", confidence=75)
+        ema = _make_ema_result(True, True)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [200000],
+        )
+        rsi = _make_rsi_result(50.0)
+        result = scorer.calculate(pattern, ema, candles, rsi_result=rsi)
+        assert result.total_score == 80
+        assert result.confidence_level == "HIGH"
+        assert result.position_size_modifier == 1.3  # 1.0 + 0.30
+
+
+class TestBatchThresholdEnforcement:
+    """Test batch calculation with mixed confidence levels."""
+
+    def test_mixed_levels_in_batch(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        candles_low = _make_candle_sequence([100.0] * 21, [100000] * 20 + [80000])
+        candles_high = _make_candle_sequence([100.0] * 21, [100000] * 20 + [200000])
+
+        entries = [
+            # single=20 + none=0 + low=0 = 20 → BLOCKED
+            (
+                _make_pattern("Hammer", confidence=55),
+                None,
+                candles_low,
+                None,
+                None,
+            ),
+            # dual=30 + both=20 + low=0 = 50 → NORMAL
+            (
+                _make_pattern("Bullish Engulfing", confidence=65),
+                _make_ema_result(True, True),
+                candles_low,
+                None,
+                None,
+            ),
+            # triple=40 + both=20 + high=10 + rsi=10 = 80 → HIGH
+            (
+                _make_pattern("Morning Star", confidence=75),
+                _make_ema_result(True, True),
+                candles_high,
+                _make_rsi_result(50.0),
+                None,
+            ),
+        ]
+        results = scorer.calculate_batch(entries)
+        assert len(results) == 3
+
+        # Blocked
+        assert results[0].confidence_level == "BLOCKED"
+        assert results[0].trade_allowed is False
+        assert results[0].block_reason == "CONFIDENCE_TOO_LOW"
+        assert results[0].position_size_modifier == 0.0
+
+        # Normal
+        assert results[1].confidence_level == "NORMAL"
+        assert results[1].trade_allowed is True
+        assert results[1].block_reason == ""
+        assert results[1].position_size_modifier == 1.0
+
+        # High
+        assert results[2].confidence_level == "HIGH"
+        assert results[2].trade_allowed is True
+        assert results[2].block_reason == ""
+        assert results[2].position_size_modifier == 1.2
+
+
+# ============================================================================
+# Event Adjustment Integration Tests (Story 5.2)
+# ============================================================================
+
+
+class TestEventAdjustmentIntegration:
+    """Test confidence engine integration with event-based threshold adjustments."""
+
+    def setup_method(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer, ConfidenceConfig
+        self.scorer = BaseConfidenceScorer(ConfidenceConfig.defaults())
+
+    def _make_event_adjustment(
+        self,
+        total_adjustment: int = 15,
+        trading_enabled: bool = True,
+        active_events: tuple[str, ...] = ("RBI_POLICY",),
+        details: tuple[tuple[str, int], ...] | None = None,
+    ):
+        from backend.services.event_adjustment_service import EventAdjustment
+        if details is None:
+            # Distribute total evenly across events for data consistency
+            n = len(active_events)
+            if n <= 1:
+                details = tuple((e, total_adjustment) for e in active_events)
+            else:
+                per_event = total_adjustment // n
+                remainder = total_adjustment - per_event * n
+                details = tuple(
+                    (e, per_event + (1 if i < remainder else 0))
+                    for i, e in enumerate(active_events)
+                )
+        return EventAdjustment(
+            total_confidence_adjustment=total_adjustment,
+            trading_enabled=trading_enabled,
+            active_events=active_events,
+            details=details,
+        )
+
+    def test_calculate_without_event_adjustment_unchanged(self):
+        """calculate() without event_adjustment works exactly as before (backward compat)."""
+        pattern = _make_pattern(confidence=55)  # single → 20
+        ema = _make_ema_result(price_above_fast=True, price_above_slow=True)  # both → 20
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # high vol → 10
+
+        result = self.scorer.calculate(pattern, ema, candles)
+        assert result.total_score == 50  # 20+20+10
+        assert result.trade_allowed is True
+        assert result.confidence_level == "NORMAL"
+        assert result.block_reason == ""
+        assert result.event_adjusted_threshold is None
+        assert result.event_active_events == ()
+
+    def test_event_adjustment_raises_threshold(self):
+        """Event adjustment raises threshold, blocking previously allowed scores (AC #1)."""
+        pattern = _make_pattern(confidence=55)  # single → 20
+        ema = _make_ema_result(price_above_fast=True, price_above_slow=True)  # → 20
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # → 10
+        # total = 50, base threshold = 50 → would be NORMAL
+        # With +15 adjustment → threshold = 65, score 50 < 65 → BLOCKED
+
+        adj = self._make_event_adjustment(total_adjustment=15)
+        result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
+        assert result.total_score == 50
+        assert result.trade_allowed is False
+        assert result.block_reason == "EVENT_CONFIDENCE_TOO_LOW"
+        assert result.event_adjusted_threshold == 65
+        assert "RBI_POLICY" in result.event_active_events
+
+    def test_event_adjustment_zero_no_effect(self):
+        """Zero adjustment has no effect on threshold."""
+        pattern = _make_pattern(confidence=55)
+        ema = _make_ema_result(price_above_fast=True, price_above_slow=True)
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])
+
+        adj = self._make_event_adjustment(total_adjustment=0, active_events=())
+        result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
+        assert result.trade_allowed is True
+        assert result.event_adjusted_threshold is None
+
+    def test_event_trading_disabled_blocks_all(self):
+        """trading_enabled=False blocks trades regardless of score (AC #4)."""
+        pattern = _make_chart_pattern(confidence=95)  # chart → 40
+        ema = _make_ema_result()  # → 20
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # → 10
+        rsi = MagicMock()
+        rsi.rsi_value = 50  # → 10
+        macd = MagicMock()
+        macd.histogram_increasing = True  # → 10
+        # total = 90 — normally HIGH
+
+        adj = self._make_event_adjustment(
+            total_adjustment=0,
+            trading_enabled=False,
+            active_events=("UNION_BUDGET",),
+        )
+        result = self.scorer.calculate(pattern, ema, candles, rsi, macd, event_adjustment=adj)
+        assert result.trade_allowed is False
+        assert result.block_reason == "EVENT_TRADING_DISABLED"
+        assert result.confidence_level == "BLOCKED"
+        assert result.position_size_modifier == 0.0
+        assert "UNION_BUDGET" in result.event_active_events
+
+    def test_event_adjustment_cumulative(self):
+        """Cumulative adjustment from multiple events (AC #2)."""
+        pattern = _make_pattern(confidence=70)  # triple → 40
+        ema = _make_ema_result()  # → 20
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # → 10
+        # total = 70, base threshold = 50
+
+        adj = self._make_event_adjustment(
+            total_adjustment=25,
+            active_events=("RBI_POLICY", "FO_EXPIRY"),
+            details=(("RBI_POLICY", 15), ("FO_EXPIRY", 10)),
+        )
+        result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
+        # threshold = 50 + 25 = 75, score 70 < 75 → BLOCKED
+        assert result.trade_allowed is False
+        assert result.block_reason == "EVENT_CONFIDENCE_TOO_LOW"
+        assert result.event_adjusted_threshold == 75
+
+    def test_event_adjustment_clamped_to_100(self):
+        """Threshold clamped to 100 when adjustment too large (AC #3)."""
+        pattern = _make_pattern(confidence=55)
+        ema = _make_ema_result()
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])
+
+        adj = self._make_event_adjustment(total_adjustment=60)
+        result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
+        # threshold = min(50 + 60, 100) = 100
+        assert result.event_adjusted_threshold == 100
+        assert result.trade_allowed is False
+
+    def test_event_adjustment_score_still_passes(self):
+        """High score still passes even with event adjustment."""
+        pattern = _make_chart_pattern(confidence=90)  # chart → 40
+        ema = _make_ema_result()  # → 20
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # → 10
+        rsi = MagicMock()
+        rsi.rsi_value = 50  # → 10
+        macd = MagicMock()
+        macd.histogram_increasing = True  # → 10
+        # total = 90
+
+        adj = self._make_event_adjustment(total_adjustment=10, active_events=("FO_EXPIRY",))
+        result = self.scorer.calculate(pattern, ema, candles, rsi, macd, event_adjustment=adj)
+        # threshold = 50 + 10 = 60, score 90 > 70 → HIGH
+        assert result.trade_allowed is True
+        assert result.confidence_level == "HIGH"
+        assert result.event_adjusted_threshold == 60
+
+    def test_event_active_events_in_result(self):
+        """ConfidenceResult includes active event types."""
+        pattern = _make_pattern(confidence=55)
+        ema = _make_ema_result()
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])
+
+        adj = self._make_event_adjustment(
+            total_adjustment=10,
+            active_events=("FO_EXPIRY", "US_FED_DECISION"),
+        )
+        result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
+        assert result.event_active_events == ("FO_EXPIRY", "US_FED_DECISION")
+
+    def test_batch_with_event_adjustment(self):
+        """calculate_batch() applies event_adjustment to all entries."""
+        pattern_low = _make_pattern(confidence=55)   # single → 20
+        pattern_high = _make_chart_pattern()          # chart → 40
+        ema = _make_ema_result()                      # → 20
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # → 10
+
+        adj = self._make_event_adjustment(total_adjustment=15, active_events=("RBI_POLICY",))
+        entries = [
+            (pattern_low, ema, candles),   # total 50, threshold 65 → BLOCKED
+            (pattern_high, ema, candles),  # total 70, threshold 65 → HIGH (>70)
+        ]
+        results = self.scorer.calculate_batch(entries, event_adjustment=adj)
+        assert len(results) == 2
+        assert results[0].trade_allowed is False
+        assert results[0].block_reason == "EVENT_CONFIDENCE_TOO_LOW"
+        assert results[1].trade_allowed is True
+        assert results[1].confidence_level == "NORMAL"  # 70 is NORMAL (HIGH requires >70)
+
+    def test_batch_without_event_adjustment_unchanged(self):
+        """calculate_batch() without event_adjustment works as before."""
+        pattern = _make_pattern(confidence=55)
+        ema = _make_ema_result()
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])
+
+        entries = [(pattern, ema, candles)]
+        results = self.scorer.calculate_batch(entries)
+        assert len(results) == 1
+        assert results[0].trade_allowed is True
+        assert results[0].event_adjusted_threshold is None
+
+    def test_classify_with_threshold_override(self):
+        """classify_confidence_level() accepts threshold_override."""
+        assert self.scorer.classify_confidence_level(55, threshold_override=60) == "BLOCKED"
+        assert self.scorer.classify_confidence_level(65, threshold_override=60) == "NORMAL"
+        assert self.scorer.classify_confidence_level(75, threshold_override=60) == "HIGH"
+
+    def test_get_block_reason_event_adjusted(self):
+        """get_block_reason() returns EVENT_CONFIDENCE_TOO_LOW when event_adjusted=True."""
+        assert self.scorer.get_block_reason("BLOCKED", event_adjusted=True) == "EVENT_CONFIDENCE_TOO_LOW"
+        assert self.scorer.get_block_reason("BLOCKED", event_adjusted=False) == "CONFIDENCE_TOO_LOW"
+        assert self.scorer.get_block_reason("NORMAL", event_adjusted=True) == ""
+
+    def test_event_adjustment_clamped_logs_warning(self, caplog):
+        """Warning is logged when threshold clamped to 100 (AC #3)."""
+        import logging
+
+        pattern = _make_pattern(confidence=55)
+        ema = _make_ema_result()
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])
+
+        adj = self._make_event_adjustment(total_adjustment=60)
+        with caplog.at_level(logging.WARNING, logger="backend.core.confidence_engine"):
+            self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
+        assert any("clamped to 100" in r.message for r in caplog.records)
+
+    def test_negative_event_adjustment_lowers_threshold(self):
+        """Negative adjustment lowers the effective threshold."""
+        pattern = _make_pattern(confidence=55)  # single → 20
+        ema = _make_ema_result(price_above_fast=False, price_above_slow=False)  # none → 0
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [80000])  # low vol → 0
+        # total = 20, base threshold = 50 → BLOCKED normally
+        # With -25 adjustment → threshold = max(0, 25), score 20 < 25 → still BLOCKED
+
+        adj = self._make_event_adjustment(total_adjustment=-25, active_events=("BENIGN_EVENT",))
+        result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
+        assert result.event_adjusted_threshold == 25
+        assert result.trade_allowed is False  # 20 < 25

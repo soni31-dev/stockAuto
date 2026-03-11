@@ -1,0 +1,46 @@
+"""Position ORM model for tracking open positions with SL orders."""
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, func
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from backend.models.base import Base
+
+
+class Position(Base):
+    __tablename__ = "positions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    symbol: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    timeframe: Mapped[str] = mapped_column(String(10), nullable=False)
+    direction: Mapped[str] = mapped_column(String(10), nullable=False)
+    entry_price: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    sl_price: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False)
+    sl_order_id: Mapped[str | None] = mapped_column(String(100), default=None)
+    status: Mapped[str] = mapped_column(String(20), default="OPEN")
+    opened_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    closed_at = mapped_column(DateTime(timezone=True), nullable=True)
+    trailing_sl_active: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false"
+    )
+    peak_profit: Mapped[float] = mapped_column(
+        Numeric(12, 4), default=0, server_default="0"
+    )
+    initial_sl_distance: Mapped[float | None] = mapped_column(
+        Numeric(12, 4), nullable=True
+    )
+    exit_price: Mapped[float | None] = mapped_column(
+        Numeric(12, 4), nullable=True
+    )
+    exit_reason: Mapped[str | None] = mapped_column(
+        String(50), nullable=True
+    )

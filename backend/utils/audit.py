@@ -24,6 +24,7 @@ async def audit_trade_decision(
     trade_executed: bool = False,
     symbol: Optional[str] = None,
     timeframe: Optional[str] = None,
+    account_id: Optional[str] = None,
 ) -> None:
     """
     Insert an audit trail record for a trading decision.
@@ -43,6 +44,7 @@ async def audit_trade_decision(
                 trade_executed=trade_executed,
                 symbol=symbol,
                 timeframe=timeframe,
+                account_id=account_id,
             )
             session.add(audit_entry)
             await session.commit()

@@ -296,7 +296,7 @@ Users should feel calm rather than anxious when the system is operating:
 **Navigation Patterns:**
 
 1. **Persistent Header Navigation (All 3):** Top navigation bar always visible across all screens
-   - **For stock_Automation:** Header contains: Logo, Main nav (Dashboard | Config | Trades | Backtest | Status), Kill Switch, Today's P&L, System Health indicators
+   - **For stock_Automation:** Header contains: Logo, Main nav (Dashboard | Accounts | Config | Trades | Backtest | Status), Account Status Dots (per-account health), Kill Switch (STOP ALL), Today's P&L (aggregated), System Health indicators
 
 2. **Tabbed Sub-Navigation (Thinkorswim):** Within Config Panel, use tabs for parameter categories (Risk | Patterns | Timeframes | Broker)
    - **For stock_Automation:** Reduces scrolling through 150+ parameters, clear visual grouping
@@ -605,25 +605,29 @@ Global Header (Persistent Across All Screens)
 ├── Logo / App Name (left)
 ├── Main Navigation (center-left)
 │   ├── Dashboard (default/home)
+│   ├── Accounts
 │   ├── Configuration
 │   ├── Trade History
 │   ├── Backtesting
 │   └── System Status
-├── Today's P&L (center-right, large, color-coded)
-├── Active Positions Count (center-right)
+├── Account Status Dots (center — one dot per active account, color = health)
+├── Today's P&L (center-right, large, color-coded — aggregated across all accounts)
+├── Active Positions Count (center-right — total across all accounts)
 ├── System Health Indicators (right)
-│   ├── WebSocket Status Badge
-│   ├── Broker API Status Badge
+│   ├── WebSocket Status Badge (shared market data)
+│   ├── Broker API Status Badge (per-account, worst-of)
 │   └── Market Status Badge
-└── Kill Switch Button (far right, red, prominent)
+└── Kill Switch Button (far right, red, prominent — STOP ALL)
 ```
 
 **Screen Hierarchy Priority:**
+0. **Login** (authentication gate) - shown when no active session, redirects to Dashboard after login
 1. **Dashboard** (90% of user time during market hours) - default screen, optimized for glanceable monitoring
-2. **Trade History** (post-market review) - analytical deep-dive into what happened
-3. **System Status** (troubleshooting) - detailed health metrics when something is wrong
-4. **Configuration** (pre-market setup) - rarely changed after initial setup
-5. **Backtesting** (strategy validation) - used during development, rarely during live trading
+2. **Accounts** (account management) - add/edit/remove FYERS accounts, per-account health and P&L
+3. **Trade History** (post-market review) - analytical deep-dive into what happened, filterable by account
+4. **System Status** (troubleshooting) - detailed health metrics when something is wrong, per-account connection status
+5. **Configuration** (pre-market setup) - rarely changed after initial setup, per-account overrides tab
+6. **Backtesting** (strategy validation) - used during development, rarely during live trading
 
 ### Defining Experience: The 3-Second Dashboard Glance
 
@@ -699,8 +703,10 @@ Users approach the dashboard like a **car instrument cluster** or **security cam
 
 3. **Kill Switch Prominence (Elevated from Trading Platforms):**
    - Always-visible emergency stop (not buried in menus like typical brokers)
-   - Single-click activation with confirmation modal
-   - Reflects autonomous nature requiring emergency control
+   - **STOP ALL** button in header halts all accounts with single click + confirmation
+   - Per-account stop/resume buttons on Accounts screen and Dashboard account panel
+   - Confirmation modal distinguishes "Stop Account X" vs "STOP ALL ACCOUNTS"
+   - Reflects autonomous nature requiring emergency control across multiple accounts
 
 ### Experience Mechanics: Dashboard Glance Flow
 
@@ -715,21 +721,23 @@ Users approach the dashboard like a **car instrument cluster** or **security cam
 **Eye Path (F-Pattern Reading):**
 ```
 ┌─────────────────────────────────────────────────────┐
-│ Logo  [Dashboard] Config Trades... ┃ +₹2,450 ┃ 🟢🟢🟢 ┃ 🛑 │ <- Header (first glance)
+│ Logo [Dashboard] Accounts Config.. ┃ 🟢🟢🔴 ┃ +₹2,450 ┃ 🟢🟢🟢 ┃ 🛑 │ <- Header
 ├─────────────────────────────────────────────────────┤
 │                                                     │
-│  System Health Panel (left)                         │ <- Second glance
+│  Account Health Panel (left)                        │ <- Second glance
 │  ┌─────────────────────┐                            │
-│  │ 🟢 All Systems OK   │                            │
-│  │ Trading: ACTIVE     │                            │
-│  │ Positions: 3/5      │                            │
+│  │ 🟢 All Accounts OK  │                            │
+│  │ Acct 1: ACTIVE 2/3  │                            │
+│  │ Acct 2: ACTIVE 1/3  │                            │
+│  │ Acct 3: PAUSED 0/3  │                            │
+│  │ Total P&L: +₹2,450  │                            │
 │  └─────────────────────┘                            │
 │                                                     │
 │  Active Positions Table (center, largest)           │ <- Third glance
 │  ┌──────────────────────────────────────────────┐   │
-│  │ RELIANCE │ +₹1,230 │ 85% │ SL: ₹2,456.78   │   │ (all green = good)
-│  │ INFY     │ -₹450   │ 78% │ SL: ₹1,543.21   │   │ (red but has SL = OK)
-│  │ TCS      │ +₹890   │ 82% │ SL: ₹3,654.32   │   │ (green = good)
+│  │ Acct1 │ RELIANCE │ +₹1,230 │ 85% │ SL: ₹2,456.78│   │ (all green = good)
+│  │ Acct2 │ INFY     │ -₹450   │ 78% │ SL: ₹1,543.21│   │ (red but has SL = OK)
+│  │ Acct1 │ TCS      │ +₹890   │ 82% │ SL: ₹3,654.32│   │ (green = good)
 │  └──────────────────────────────────────────────┘   │
 │                                                     │
 └─────────────────────────────────────────────────────┘
@@ -2314,6 +2322,69 @@ interface TradingStatusBannerProps {
   - "Critical Error: WebSocket disconnected. System attempting reconnection..."
   - Link to relevant health card: "[View WebSocket Status]"
 - **Multiple Errors:** Stack alerts vertically
+
+### Login Screen (/login)
+
+**Purpose:** Authentication gate — shown when no active session exists.
+
+**Layout:**
+- Centered card on dark background
+- App logo + name at top
+- JWT login form (username/password)
+- "Remember me" checkbox
+- On success: redirect to Dashboard
+
+**Behavior:**
+- If valid JWT token exists in local storage, auto-redirect to Dashboard
+- If token expired, show "Session expired, please log in again"
+- No access to any other screen without valid authentication
+
+### Accounts Screen (/accounts)
+
+**Purpose:** Manage up to 5 FYERS broker accounts with independent configuration and status.
+
+**Layout:**
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Accounts                                          [+ Add]   │
+├──────────────────────────────────────────────────────────────┤
+│ ┌────────────────────────────────────────────────────────┐   │
+│ │ Account 1: "Main Trading"          🟢 ACTIVE          │   │
+│ │ Capital: ₹5,00,000  │  Today P&L: +₹1,230  │  2/3 pos│   │
+│ │ Auth: Connected      │  Order WS: Connected           │   │
+│ │ [Configure] [Stop Trading] [Edit] [Remove]             │   │
+│ └────────────────────────────────────────────────────────┘   │
+│ ┌────────────────────────────────────────────────────────┐   │
+│ │ Account 2: "Swing Account"         🟢 ACTIVE          │   │
+│ │ Capital: ₹3,00,000  │  Today P&L: -₹450    │  1/3 pos│   │
+│ │ Auth: Connected      │  Order WS: Connected           │   │
+│ │ [Configure] [Stop Trading] [Edit] [Remove]             │   │
+│ └────────────────────────────────────────────────────────┘   │
+│ ┌────────────────────────────────────────────────────────┐   │
+│ │ Account 3: "Paper Trading"         🔴 PAUSED          │   │
+│ │ Capital: ₹1,00,000  │  Today P&L: ₹0       │  0/3 pos│   │
+│ │ Auth: Disconnected   │  Order WS: Disconnected        │   │
+│ │ [Configure] [Resume Trading] [Edit] [Remove]           │   │
+│ └────────────────────────────────────────────────────────┘   │
+│                                                              │
+│ ┌────────────────────────────────────────────────────────┐   │
+│ │ 🛑 STOP ALL ACCOUNTS          [Confirm Required]      │   │
+│ └────────────────────────────────────────────────────────┘   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Per-Account Actions:**
+- **Configure:** Opens Configuration screen filtered to this account's overrides
+- **Stop/Resume Trading:** Per-account kill switch (stops order placement, keeps existing positions)
+- **Edit:** Modify account name, capital amount, credentials
+- **Remove:** Requires confirmation, only allowed when no open positions
+
+**Add Account Flow:**
+1. Click [+ Add] → modal with account name, FYERS client ID, API key fields
+2. Validates credentials against FYERS API
+3. On success: account appears in list with "Connecting..." status
+4. Order WebSocket establishes connection
+5. Account becomes ACTIVE and ready for trading
 
 ---
 

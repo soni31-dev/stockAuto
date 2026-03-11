@@ -34,9 +34,9 @@ workflowType: 'prd'
 stock_Automation is a personal algorithmic trading system built exclusively for individual use by Amit, a retail trader in Indian equity markets. This is not a commercial product, SaaS platform, or multi-tenant system. It is a single-deployment application running on dedicated infrastructure to automate trading decisions based on multi-dimensional technical analysis.
 
 **Key Context:**
-- **Single User**: System serves only Amit - no user management, authentication, or multi-tenancy
+- **Single User**: System serves only Amit - no multi-tenancy. One admin user managing up to 5 FYERS broker accounts
 - **Non-Commercial**: Personal use only - not for sale, licensing, or third-party use
-- **Single Deployment**: One instance on one VPS with one FYERS broker account
+- **Single Deployment**: One instance on one VPS managing up to 5 FYERS broker accounts (multi-account, NOT multi-user)
 - **Architecture Philosophy**: Monolithic simplicity over distributed complexity
 
 ### Technical Characteristics
@@ -326,7 +326,7 @@ The following features are **explicitly excluded** from the MVP scope to maintai
 6. **Options Strategies (Covered Calls, Spreads, etc.)**: Complex derivatives trading excluded
 
 ### Multi-User / Commercial Exclusions
-7. **Multi-Tenancy**: Single user (Amit) only — no user management, no authentication system, no role-based access
+7. **Multi-Tenancy**: Single user (Amit) only — no role-based access, no multi-user management. Note: Multi-account broker support (up to 5 FYERS accounts) IS in scope — this is one user managing multiple demat accounts, NOT multi-tenancy
 8. **White-Label / SaaS Platform**: Not for commercial sale or licensing to other traders
 9. **Social Trading / Signal Sharing**: No public signal broadcasting, no follower system
 10. **Portfolio Management for Others**: Not a SEBI-registered investment advisor tool
@@ -341,7 +341,7 @@ The following features are **explicitly excluded** from the MVP scope to maintai
 ### Technical Exclusions
 16. **Mobile App**: Web dashboard only (responsive design, but not native iOS/Android app)
 17. **Automated Strategy Optimization (Genetic Algorithms)**: No auto-parameter tuning — Amit controls all configuration
-18. **Multi-Broker Simultaneous Execution**: FYERS primary, Zerodha failover — but not parallel execution across both
+18. ~~Multi-Broker Simultaneous Execution~~ [UPDATED]: System uses FYERS exclusively (Zerodha failover removed). Multi-account execution across up to 5 FYERS accounts IS in scope — same broker, multiple accounts
 19. **Real-Time Streaming to External Platforms**: No integration with TradingView, MetaTrader, or other platforms
 20. **Voice Commands / Alexa Integration**: Web UI and Telegram only
 
@@ -372,8 +372,7 @@ The following features are **explicitly excluded** from the MVP scope to maintai
 
 **Backend / Core Engine:**
 - **Language**: Python 3.11+ (chosen for TA-Lib compatibility, FYERS SDK support, rapid development)
-- **Primary Broker SDK**: fyers_apiv3 (latest PyPI version)
-- **Secondary Broker SDK**: kiteconnect v4.x (failover only)
+- **Broker SDK**: fyers_apiv3 (latest PyPI version) — sole broker for all accounts
 - **Technical Analysis**: TA-Lib 0.4.x + pandas 2.x (EMA, RSI, MACD, ATR, ADX calculations)
 - **Database**: PostgreSQL 15+ (ACID compliance for trade logging, audit trail, FII/DII data, market cap data)
 - **Task Scheduler**: APScheduler (pre-market jobs, daily scraping, regime detection)
@@ -604,40 +603,11 @@ Total: 15 phases over 14-16 weeks (including 2-week pre-foundation setup)
 
 ---
 
-#### FR-0.0.4: Zerodha Kite Connect Failover Authentication
-**Description**: Configure Zerodha Kite Connect as secondary broker for emergency position management, using similar OAuth + API key authentication, with explicit "failover only" mode.
+#### ~~FR-0.0.4: Zerodha Kite Connect Failover Authentication~~ [REMOVED]
 
-**Acceptance Criteria:**
-1. Zerodha app registered, API key and API secret obtained
-2. OAuth flow for Zerodha completed, request_token obtained daily (Zerodha requires daily reauth)
-3. Access token generated and stored in memory (valid for 1 day)
-4. Failover mode flag in system config: `ENABLE_ZERODHA_FAILOVER` (default: false)
-5. Zerodha used ONLY for: (a) emergency square-off if FYERS fails, (b) position verification, (c) backup data validation
-6. No simultaneous trading on both brokers — mutually exclusive operation
-7. Manual failover trigger via dashboard "Switch to Zerodha" button
-8. Automatic daily reauth flow: system alerts user at 8:00 AM if Zerodha token expired
-
-**Input Fields:**
-- `ZERODHA_API_KEY`: string, required, length: 32, validation: alphanumeric
-- `ZERODHA_API_SECRET`: string, required, length: 32, validation: alphanumeric
-- `ZERODHA_USER_ID`: string, required, format: "ABXXXX", validation: alphanumeric
-- `ENABLE_ZERODHA_FAILOVER`: boolean, default: false
-- `FAILOVER_TRIGGER_MODE`: enum, options: ["manual", "automatic"], default: "manual"
-- `AUTO_FAILOVER_THRESHOLD_SECONDS`: integer, default: 30, range: [10-300], description: "Seconds of FYERS API downtime before auto-failover"
-
-**API Endpoints:**
-- `POST https://kite.zerodha.com/connect/login` — Initial login page (manual user interaction)
-- `POST https://api.kite.trade/session/token` — Exchange request_token for access_token
-- `GET https://api.kite.trade/user/profile` — Validate token by fetching user profile
-- `DELETE https://api.kite.trade/session/token` — Logout (invalidate token)
-
-**Error Handling:**
-- Daily reauth failure: Alert user at 8:00 AM, system remains on FYERS (do not block)
-- Failover trigger with expired Zerodha token: Block failover, alert user to authenticate Zerodha first
-- Zerodha API downtime: Log error, do NOT attempt failover if backup is also down
-- Simultaneous broker operation detected: Emergency stop, alert user of configuration error
-
-**Dependencies**: FR-0.0.2 (database), FR-0.0.3 (primary broker established)
+> **REMOVED (2026-03-09):** Zerodha failover eliminated as part of multi-account sprint change. With up to 5 FYERS accounts, per-account Zerodha failover adds excessive complexity. FYERS is the sole broker. All Zerodha-related code, configuration, and dependencies can be archived.
+>
+> **Rationale:** FYERS provides TBT feeds, 50-level DOM, and the WebSocket infrastructure already built. Zerodha Kite Connect doesn't offer equivalent order flow data. Failover can be reconsidered as a separate epic if needed.
 
 ---
 
@@ -710,15 +680,15 @@ Total: 15 phases over 14-16 weeks (including 2-week pre-foundation setup)
 
 ---
 
-#### FR-0.0.7: WebSocket Connection Manager (Order Updates)
-**Description**: Establish third WebSocket connection for real-time order status, position P&L updates, and trade confirmations, enabling immediate response to execution events.
+#### FR-0.0.7: WebSocket Connection Manager (Order Updates — Per-Account)
+**Description**: Establish per-account WebSocket connections for real-time order status, position P&L updates, and trade confirmations, enabling independent tracking per FYERS account (up to 5 concurrent connections).
 
 **Acceptance Criteria:**
-1. Third WebSocket connection established to FYERS order_ws.FyersOrderSocket
+1. One WebSocket connection per authenticated FYERS account to order_ws.FyersOrderSocket (up to 5 concurrent)
 2. Subscribed to OnOrders, OnPositions, OnTrades callbacks
 3. Order status updates processed in real-time: PENDING → FILLED → COMPLETE or REJECTED
 4. Position P&L updated on every tick: unrealized P&L tracked for trailing stop-loss calculations
-5. Trade confirmations logged to PostgreSQL immediately upon receipt
+5. Trade confirmations logged to PostgreSQL with account_id immediately upon receipt
 6. Connection health monitoring: same as data WS (heartbeat, reconnect, alerts)
 7. Order update latency tracked: measure time from order placement to FILLED confirmation
 8. Fallback to REST API polling if WS fails: poll `/api/v2/orders` every 2 seconds
@@ -752,7 +722,7 @@ Total: 15 phases over 14-16 weeks (including 2-week pre-foundation setup)
 2. Structured JSON logging format: timestamp (ISO 8601), level, module, function, message, context (dict)
 3. Log rotation: daily files, max 7 days local, compress and archive to S3/equivalent
 4. Audit trail table in PostgreSQL: every trade logged with full reasoning (pattern detected, confidence score, all 6 dimension values, market regime, FII/DII bias, etc.)
-5. Separate log files: `system.log` (general), `trading.log` (trades only), `api.log` (FYERS/Zerodha calls), `websocket.log` (WS events), `error.log` (ERROR+ only)
+5. Separate log files: `system.log` (general), `trading.log` (trades only, includes account_id), `api.log` (FYERS calls), `websocket.log` (WS events), `error.log` (ERROR+ only)
 6. Log level configurable per module via system config (default: INFO for production, DEBUG for development)
 7. Log viewer in dashboard: last 1000 lines, filterable by level/module, real-time tail
 8. Audit trail export: CSV download of all trades for manual analysis
@@ -2254,10 +2224,10 @@ The document serves as the complete specification for building stock_Automation 
 - Total end-to-end: <5s (target 2-3s)
 
 **PR-2: WebSocket Throughput**
-- Market data: 20 symbols @ 1 tick/sec = 20 ticks/sec
-- Depth data: 20 symbols @ 5 updates/sec = 100 updates/sec
-- Order updates: 10 updates/sec
-- Memory usage: <1GB peak
+- Market data: 20 symbols @ 1 tick/sec = 20 ticks/sec (SHARED — single connection)
+- Depth data: 20 symbols @ 5 updates/sec = 100 updates/sec (SHARED — single connection)
+- Order updates: 10 updates/sec per account, 50 updates/sec total across 5 accounts (PER-ACCOUNT connections)
+- Memory usage: <1.5GB peak (accounts for up to 5 order WebSocket connections)
 
 **PR-3: Database Performance**
 - Position queries: <100ms
@@ -2387,8 +2357,30 @@ The document serves as the complete specification for building stock_Automation 
 
 ### Core Trading Tables
 
+**accounts** (Broker account management — NEW)
+- id UUID PRIMARY KEY
+- account_name VARCHAR(100) UNIQUE
+- broker VARCHAR(50) DEFAULT 'fyers'
+- fyers_app_id VARCHAR(100)
+- api_key_encrypted TEXT
+- api_secret_encrypted TEXT
+- capital_amount DECIMAL(12,2)
+- is_active BOOLEAN DEFAULT FALSE
+- auth_status VARCHAR(50) DEFAULT 'disconnected'
+- created_at TIMESTAMP
+- updated_at TIMESTAMP
+
+**account_config** (Per-account configuration overrides — NEW)
+- id SERIAL PRIMARY KEY
+- account_id UUID FK → accounts.id
+- parameter_name VARCHAR(100)
+- parameter_value TEXT
+- data_type VARCHAR(20)
+- UNIQUE(account_id, parameter_name)
+
 **trades** (Primary trade history)
 - id SERIAL PRIMARY KEY
+- account_id UUID FK → accounts.id
 - trade_date DATE
 - entry_time TIMESTAMP
 - exit_time TIMESTAMP
@@ -2408,6 +2400,7 @@ The document serves as the complete specification for building stock_Automation 
 
 **orders** (All order activity)
 - id SERIAL PRIMARY KEY
+- account_id UUID FK → accounts.id
 - order_id_broker VARCHAR(100)
 - trade_id INTEGER FK
 - symbol VARCHAR(50)
@@ -2422,6 +2415,7 @@ The document serves as the complete specification for building stock_Automation 
 
 **positions** (Current open positions)
 - id SERIAL PRIMARY KEY
+- account_id UUID FK → accounts.id
 - symbol VARCHAR(50)
 - timeframe ENUM(5M, 15M, 1H)
 - entry_price DECIMAL(10,2)
@@ -2577,11 +2571,8 @@ The document serves as the complete specification for building stock_Automation 
 - wss://api.fyers.in/tbt-ws/v2 (Tick-by-Tick for F&O)
 - wss://api.fyers.in/orders-ws/v2 (OnOrders, OnPositions, OnTrades)
 
-### Zerodha Kite Connect (Failover)
-- POST /session/token (auth)
-- POST/PUT/DELETE /orders/regular (trading)
-- GET /orders, /positions
-- Used only for emergency failover
+### ~~Zerodha Kite Connect (Failover)~~ [REMOVED]
+> Zerodha failover removed (2026-03-09). FYERS is the sole broker for all accounts.
 
 ### NSE Data Sources (Scraping)
 - FII/DII: nseindia.com/api/fiidiiTradeReact or CDSL
@@ -2595,8 +2586,7 @@ The document serves as the complete specification for building stock_Automation 
 **Backend:**
 - Python 3.11+
 - FastAPI (REST API for dashboard)
-- fyers_apiv3 (primary broker SDK)
-- kiteconnect v4.x (failover broker SDK)
+- fyers_apiv3 (sole broker SDK — all accounts)
 - TA-Lib 0.4.x, pandas 2.x (technical analysis)
 - APScheduler (cron jobs: FII/DII scraping, regime detection)
 - systemd + Supervisor (process management, auto-restart)

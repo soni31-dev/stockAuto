@@ -1,0 +1,275 @@
+"""Multi-account FYERS authentication orchestrator.
+
+Manages independent authentication for up to 5 FYERS broker accounts.
+Each account authenticates independently — one failure does NOT block others.
+"""
+
+import asyncio
+import logging
+from typing import Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.core.config import get_settings
+from backend.models.account import Account
+from backend.services.broker_api import (
+    AuthenticationError,
+    AuthResult,
+    BrokerName,
+    BrowserAuthRequired,
+)
+from backend.services.fyers_client import FyersAuthManager
+from backend.utils.encryption import CredentialManager
+
+logger = logging.getLogger(__name__)
+
+
+class AccountAuthManager:
+    """Manages FYERS authentication across multiple accounts."""
+
+    def __init__(self):
+        self._managers: dict[str, FyersAuthManager] = {}
+
+    @property
+    def authenticated_account_ids(self) -> list[str]:
+        """Return list of account IDs that have authenticated managers."""
+        return list(self._managers.keys())
+
+    async def authenticate_account(
+        self, account_id: str, db: AsyncSession
+    ) -> AuthResult:
+        """Authenticate a single account. Updates DB auth_status."""
+        result = await db.execute(
+            select(Account).where(Account.id == account_id)
+        )
+        account = result.scalar_one_or_none()
+        if not account:
+            return AuthResult(
+                success=False,
+                error_message=f"Account not found: {account_id}",
+                broker=BrokerName.FYERS,
+            )
+
+        settings = get_settings()
+        cm = CredentialManager(settings.fernet_key)
+
+        try:
+            manager = FyersAuthManager.from_account(
+                account, cm, redirect_url=settings.fyers_redirect_url
+            )
+        except Exception as e:
+            account.auth_status = "error"
+            await db.commit()
+            return AuthResult(
+                success=False,
+                error_message=f"Credential error: {e}",
+                broker=BrokerName.FYERS,
+            )
+
+        try:
+            auth_result = await manager.authenticate()
+
+            # Success — store manager
+            self._managers[account_id] = manager
+            account.auth_status = "connected"
+
+            # Persist refresh token if available
+            if manager._refresh_token:
+                account.refresh_token_encrypted = cm.encrypt_credential(
+                    manager._refresh_token
+                )
+
+            await db.commit()
+            logger.info(
+                "Account authenticated: %s (id=%s)",
+                account.account_name,
+                account_id,
+            )
+            return auth_result
+
+        except BrowserAuthRequired as e:
+            await db.commit()
+            return AuthResult(
+                success=False,
+                error_message="Browser authentication required",
+                auth_url=e.auth_url,
+                broker=BrokerName.FYERS,
+            )
+
+        except AuthenticationError as e:
+            account.auth_status = "error"
+            await db.commit()
+            logger.error(
+                "Auth failed for %s: %s", account.account_name, e
+            )
+            # Send Telegram alert for auth failure
+            await self._send_auth_failure_alert(
+                account.account_name, str(e)
+            )
+            return AuthResult(
+                success=False,
+                error_message=str(e),
+                broker=BrokerName.FYERS,
+            )
+
+    async def authenticate_all_active(
+        self, db: AsyncSession
+    ) -> dict[str, AuthResult]:
+        """Authenticate all active accounts in parallel."""
+        result = await db.execute(
+            select(Account).where(Account.is_active == True)
+        )
+        accounts = result.scalars().all()
+
+        if not accounts:
+            return {}
+
+        tasks = [self._safe_authenticate(a, db) for a in accounts]
+        results = await asyncio.gather(*tasks)
+
+        return dict(results)
+
+    async def _safe_authenticate(
+        self, account: Account, db: AsyncSession
+    ) -> tuple[str, AuthResult]:
+        """Wrapper that catches all exceptions per-account (error isolation)."""
+        try:
+            auth_result = await self.authenticate_account(str(account.id), db)
+            return (str(account.id), auth_result)
+        except Exception as e:
+            logger.error(
+                "Auth error for account %s: %s", account.account_name, e
+            )
+            account.auth_status = "error"
+            await db.commit()
+            return (
+                str(account.id),
+                AuthResult(
+                    success=False,
+                    error_message=str(e),
+                    broker=BrokerName.FYERS,
+                ),
+            )
+
+    def get_access_token(self, account_id: str) -> Optional[str]:
+        """Get access token for account. Returns None if not authenticated."""
+        manager = self._managers.get(account_id)
+        if manager and manager.is_authenticated():
+            return manager.get_access_token()
+        return None
+
+    async def _send_auth_failure_alert(
+        self, account_name: str, error_message: str
+    ) -> None:
+        """Send Telegram alert for auth failure. Silently fails if notification not configured."""
+        try:
+            settings = get_settings()
+            if not settings.telegram_bot_token or not settings.telegram_chat_id:
+                logger.debug("Telegram not configured, skipping auth failure alert")
+                return
+            from backend.services.notification import TelegramAlerter
+
+            alerter = TelegramAlerter(
+                settings.telegram_bot_token, settings.telegram_chat_id
+            )
+            await alerter.send_alert(
+                f"Auth failed for {account_name}: {error_message}"
+            )
+        except Exception as e:
+            logger.warning("Failed to send auth failure alert: %s", e)
+
+    def is_authenticated(self, account_id: str) -> bool:
+        """Check if account is currently authenticated."""
+        manager = self._managers.get(account_id)
+        return manager.is_authenticated() if manager else False
+
+    async def disconnect_account(
+        self, account_id: str, db: AsyncSession
+    ) -> None:
+        """Disconnect account: clear tokens, update DB status."""
+        self._managers.pop(account_id, None)
+
+        result = await db.execute(
+            select(Account).where(Account.id == account_id)
+        )
+        account = result.scalar_one_or_none()
+        if account:
+            account.auth_status = "disconnected"
+            account.refresh_token_encrypted = ""
+            await db.commit()
+            logger.info(
+                "Account disconnected: %s (id=%s)",
+                account.account_name,
+                account_id,
+            )
+
+    async def authenticate_with_auth_code(
+        self, account_id: str, auth_code: str, db: AsyncSession
+    ) -> AuthResult:
+        """Complete OAuth flow with auth code from browser redirect."""
+        result = await db.execute(
+            select(Account).where(Account.id == account_id)
+        )
+        account = result.scalar_one_or_none()
+        if not account:
+            return AuthResult(
+                success=False,
+                error_message=f"Account not found: {account_id}",
+                broker=BrokerName.FYERS,
+            )
+
+        settings = get_settings()
+        cm = CredentialManager(settings.fernet_key)
+
+        try:
+            manager = FyersAuthManager.from_account(
+                account, cm, redirect_url=settings.fyers_redirect_url
+            )
+        except Exception as e:
+            return AuthResult(
+                success=False,
+                error_message=f"Credential error: {e}",
+                broker=BrokerName.FYERS,
+            )
+
+        try:
+            auth_result = await manager.authenticate_with_auth_code(auth_code)
+
+            self._managers[account_id] = manager
+            account.auth_status = "connected"
+
+            # Store refresh token for future automated auth
+            if manager._refresh_token:
+                account.refresh_token_encrypted = cm.encrypt_credential(
+                    manager._refresh_token
+                )
+
+            await db.commit()
+            logger.info(
+                "Account authenticated via auth code: %s (id=%s)",
+                account.account_name,
+                account_id,
+            )
+            return auth_result
+
+        except AuthenticationError as e:
+            account.auth_status = "error"
+            await db.commit()
+            return AuthResult(
+                success=False,
+                error_message=str(e),
+                broker=BrokerName.FYERS,
+            )
+
+
+# Singleton instance
+_account_auth_manager: Optional[AccountAuthManager] = None
+
+
+def get_account_auth_manager() -> AccountAuthManager:
+    """Get or create the singleton AccountAuthManager instance."""
+    global _account_auth_manager
+    if _account_auth_manager is None:
+        _account_auth_manager = AccountAuthManager()
+    return _account_auth_manager

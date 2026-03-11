@@ -8,7 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.api.auth import verify_token
-from backend.api.routes import auth, config, positions, system, trades
+from backend.api.routes import account_auth, account_config, accounts, auth, config, events, positions, system, trades
+from backend.api.routes.system import trading_router
 from backend.database import close_engine
 from backend.utils.logging import setup_logging
 
@@ -41,6 +42,11 @@ app.include_router(system.router, prefix="/api/v1")
 app.include_router(positions.router, prefix="/api/v1")
 app.include_router(trades.router, prefix="/api/v1")
 app.include_router(config.router, prefix="/api/v1")
+app.include_router(accounts.router, prefix="/api/v1")
+app.include_router(account_auth.router, prefix="/api/v1")
+app.include_router(account_config.router, prefix="/api/v1")
+app.include_router(events.router, prefix="/api/v1")
+app.include_router(trading_router, prefix="/api/v1")
 
 
 @app.exception_handler(Exception)

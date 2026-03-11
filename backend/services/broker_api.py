@@ -21,6 +21,7 @@ class AuthResult:
     access_token: Optional[str] = None
     broker: Optional[BrokerName] = None
     error_message: Optional[str] = None
+    auth_url: Optional[str] = None
     attempts: int = 0
 
 
@@ -69,6 +70,16 @@ class AuthenticationError(Exception):
         self.broker = broker
         self.attempts = attempts
         super().__init__(f"[{broker.value}] Authentication failed after {attempts} attempts: {message}")
+
+
+@dataclass(frozen=True)
+class OrderResponse:
+    """Result of a broker order placement."""
+
+    order_id: str = ""
+    status: str = ""
+    message: str = ""
+    success: bool = False
 
 
 class BrowserAuthRequired(Exception):

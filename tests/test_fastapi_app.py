@@ -142,15 +142,16 @@ class TestStubRoutes:
         assert "config" in data
 
     @pytest.mark.asyncio
-    async def test_kill_switch_stub(self, client):
-        """POST /api/v1/system/kill-switch should return 501."""
+    async def test_kill_switch_endpoint(self, client):
+        """POST /api/v1/system/kill-switch should return 200 with working kill switch."""
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             response = await ac.post("/api/v1/system/kill-switch")
 
-        assert response.status_code == 501
+        assert response.status_code == 200
         data = response.json()
-        assert data["error_code"] == "NOT_IMPLEMENTED"
+        assert data["success"] is True
+        assert data["scope"] == "global"
 
 
 # --- WebSocket Tests (AC: #4) ---

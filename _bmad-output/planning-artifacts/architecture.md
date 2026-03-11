@@ -114,7 +114,7 @@ The system encompasses **100+ functional requirements** across 14 phases, implem
 
 **Broker API Constraints:**
 - **Primary**: FYERS API v3 (free, TBT feed for order flow, 50-level DOM, refresh token for auto-auth)
-- **Failover**: Zerodha Kite Connect (emergency position management only)
+- **Failover**: Removed — FYERS is sole broker for all accounts (up to 5)
 - **Rate Limits**: 100,000 requests/day (FYERS), SEBI <10 OPS hard limit
 - **WebSocket Subscriptions**: Max 5,000 symbols (FYERS), currently using 20
 - **Market Hours**: 9:15 AM - 3:30 PM IST (6.25 hours), no overnight positions
@@ -126,7 +126,7 @@ The system encompasses **100+ functional requirements** across 14 phases, implem
 - Personal use only: Single user (Amit), no commercial activity, no client management
 
 **Technology Stack Constraints:**
-- **Backend**: Python 3.11+, FastAPI, fyers_apiv3, kiteconnect, TA-Lib, pandas, APScheduler
+- **Backend**: Python 3.11+, FastAPI, fyers_apiv3, TA-Lib, pandas, APScheduler
 - **Database**: PostgreSQL 15+ (ACID transactions required for financial data)
 - **Frontend**: React 18+, shadcn/ui (Tailwind CSS), WebSocket client
 - **Infrastructure**: Ubuntu 22.04 LTS, Nginx reverse proxy, systemd + Supervisor for process management
@@ -164,7 +164,7 @@ The system encompasses **100+ functional requirements** across 14 phases, implem
 
 **3. Error Recovery & Resilience:**
 - **WebSocket failures**: Auto-reconnect with exponential backoff (<30s), pause new trades if disconnected >10s, alert on prolonged outage
-- **API failures**: Retry logic (3 attempts @ 2s intervals), broker failover (FYERS → Zerodha), graceful degradation if order flow unavailable
+- **API failures**: Retry logic (3 attempts @ 2s intervals per account), graceful degradation if order flow unavailable
 - **Database failures**: Connection pooling, reconnect attempts (3 max), halt trading if all fail, alert immediately
 - **Crash recovery**: systemd watchdog auto-restart, state recovery from database, position reconciliation with broker
 - **Network failures**: Detect via health checks, pause trading, alert user, resume when connectivity restored
@@ -244,7 +244,6 @@ Standard starter templates (Next.js, T3, Vite+React, etc.) are designed for typi
 **Backend (Python 3.11+):**
 - **FastAPI**: REST API framework for dashboard backend
 - **fyers_apiv3**: Primary broker SDK (FYERS API v3)
-- **kiteconnect v4.x**: Failover broker SDK (Zerodha)
 - **TA-Lib 0.4.x**: Technical analysis library for indicators (EMA, RSI, MACD, ADX, ATR)
 - **pandas 2.x**: Data manipulation and time-series analysis
 - **APScheduler**: Task scheduler for cron jobs (FII/DII scraping at 7 PM, regime updates every 15 min)
@@ -315,7 +314,7 @@ source venv/bin/activate  # On Linux/Mac
 # Install core dependencies
 pip install --upgrade pip
 pip install fastapi uvicorn[standard]
-pip install fyers-apiv3 kiteconnect
+pip install fyers-apiv3
 pip install ta-lib pandas numpy
 pip install apscheduler
 pip install psycopg2-binary  # or psycopg[binary]
@@ -379,9 +378,8 @@ FYERS_APP_ID=your_fyers_app_id
 FYERS_SECRET_KEY=your_fyers_secret_key
 FYERS_REDIRECT_URL=http://localhost:8000/api/auth/fyers/callback
 
-# Zerodha Configuration (Failover)
-ZERODHA_API_KEY=your_zerodha_api_key
-ZERODHA_API_SECRET=your_zerodha_api_secret
+# Note: FYERS credentials now stored per-account in accounts table (encrypted)
+# .env only holds shared infrastructure config, not broker credentials
 
 # Database Configuration
 DB_HOST=localhost
@@ -440,7 +438,7 @@ Since we're not using a pre-built starter, we need to explicitly decide the foll
 
 **6. Error Handling & Recovery:**
 - Retry logic patterns (exponential backoff, circuit breaker)
-- Broker failover mechanism (FYERS → Zerodha)
+- Per-account error isolation (one account failure does not affect others)
 - Crash recovery protocol (state reconstruction from database + broker API)
 
 **7. Testing Strategy:**
@@ -464,6 +462,54 @@ Since we're not using a pre-built starter, we need to explicitly decide the foll
 - Concurrent processing limits (max threads/tasks to avoid CPU overload)
 
 **These critical architectural decisions will be addressed in Step 4: Architectural Decisions.**
+
+---
+
+### Multi-Account Architecture
+
+**Decision: Account Isolation Model**
+- **Pattern**: Each FYERS account operates as an independent execution context
+- **Shared resources**: Market data WebSocket (SymbolUpdate), depth WebSocket (DepthUpdate), analysis engine (pattern detection, confidence scoring, regime detection, watchlist)
+- **Per-account resources**: FYERS auth token, order WebSocket connection, position state, risk state, daily P&L tracker
+- **Isolation guarantee**: One account's failure (auth error, daily loss limit, order rejection) NEVER affects other accounts
+- **Implementation**: `AccountManager` class holds a dict of `AccountContext` objects keyed by account_id
+
+**Decision: Account-Scoped Database Queries**
+- All position/trade/order queries MUST include `account_id` filter
+- Legacy queries (pre-multi-account) use default account_id for backward compatibility
+
+**Decision: Per-Account Order Execution**
+- Trading signals are generated ONCE by the shared analysis engine
+- Signals are distributed to all active accounts via `AccountManager.distribute_signal()`
+- Each account independently evaluates risk limits before executing
+- Order placement uses each account's FYERS auth token
+- Order WebSocket per account tracks fills/rejections independently
+
+**Decision: Configuration Hierarchy**
+- **Level 1 (Shared)**: `system_config` table — analysis params, pattern settings, indicators, timeframe config
+- **Level 2 (Per-Account)**: `account_config` table — capital, risk %, position limits, trading enabled/disabled
+- **Resolution**: account_config overrides system_config for per-account parameters
+- **API**: `/api/v1/config` (shared), `/api/v1/accounts/{id}/config` (per-account)
+
+**Decision: Per-Account API Endpoints**
+- Account CRUD: `/api/v1/accounts` (GET, POST), `/api/v1/accounts/{id}` (GET, PATCH, DELETE)
+- Account actions: `/api/v1/accounts/{id}/auth/connect`, `/api/v1/accounts/{id}/trading/kill`, `/api/v1/accounts/{id}/trading/resume`
+- Account-scoped data: `/api/v1/accounts/{id}/positions`, `/api/v1/accounts/{id}/trades`, `/api/v1/accounts/{id}/pnl`
+- Global actions: `/api/v1/trading/killall`, `/api/v1/trading/resumeall`
+- Backward compatibility: `/api/v1/positions` returns ALL accounts' positions (with account_id in response)
+
+**Decision: WebSocket Connection Strategy**
+- Market data WebSocket: 1 shared connection (SymbolUpdate mode, 20 symbols)
+- Market depth WebSocket: 1 shared connection (DepthUpdate mode, 20 symbols)
+- Order WebSocket: N connections (1 per authenticated account, max 5)
+- Each order WebSocket managed independently with its own reconnection logic
+- Total WebSocket connections: 2 + N (where N = active accounts, max 7 total)
+
+**Per-Account Concurrency:**
+- Each account's order execution runs in its own asyncio task
+- Account-level locks prevent race conditions on per-account state (position count, daily P&L)
+- Signal distribution uses asyncio.gather() to send to all accounts concurrently
+- Account lifecycle (connect/disconnect/pause/resume) managed by AccountManager
 
 ---
 
@@ -2061,9 +2107,6 @@ class Settings(BaseSettings):
     fyers_secret_key: str
     fyers_redirect_url: str = "http://localhost:8000/api/auth/fyers/callback"
 
-    # Zerodha (Failover)
-    zerodha_api_key: str
-    zerodha_api_secret: str
 
     # Database
     db_host: str = "localhost"
@@ -2112,9 +2155,6 @@ FYERS_APP_ID=your_fyers_app_id_here
 FYERS_SECRET_KEY=your_fyers_secret_key_here
 FYERS_REDIRECT_URL=http://localhost:8000/api/auth/fyers/callback
 
-# Zerodha Configuration (Failover)
-ZERODHA_API_KEY=your_zerodha_api_key_here
-ZERODHA_API_SECRET=your_zerodha_api_secret_here
 
 # Database Configuration
 DB_HOST=localhost
@@ -3464,7 +3504,7 @@ backend/
 │   ├── position.py            # Pydantic position schemas
 │   └── config.py              # Pydantic config schemas
 ├── services/
-│   ├── broker_api.py          # FYERS/Zerodha integration
+│   ├── broker_api.py          # FYERS integration (per-account)
 │   ├── websocket_manager.py   # WebSocket connections
 │   └── notification.py        # Telegram/Discord alerts
 ├── utils/
@@ -4047,10 +4087,10 @@ stock_Automation/
 │   │
 │   ├── services/                        # External integrations
 │   │   ├── __init__.py
-│   │   ├── broker_api.py                # FYERS/Zerodha API abstraction
-│   │   ├── fyers_client.py              # FYERS API v3 client
-│   │   ├── zerodha_client.py            # Zerodha Kite failover client
-│   │   ├── websocket_manager.py         # 3 concurrent WebSocket connections
+│   │   ├── broker_api.py                # FYERS API abstraction (per-account)
+│   │   ├── fyers_client.py              # FYERS API v3 client (multi-account)
+│   │   ├── account_manager.py           # Multi-account orchestration (auth, lifecycle, isolation)
+│   │   ├── websocket_manager.py         # Shared data WS + per-account order WS connections
 │   │   ├── notification.py              # Telegram + Discord alerts
 │   │   ├── fii_dii_scraper.py           # NSE FII/DII data scraper
 │   │   ├── watchlist_builder.py         # Daily stock selection engine
@@ -4292,7 +4332,7 @@ main.py (FastAPI app)
 - **Synchronous**: REST API calls between frontend and backend (Axios)
 - **Asynchronous**: WebSocket for real-time updates (positions, system status)
 - **Internal**: Direct Python imports (no HTTP within backend)
-- **External**: HTTP/WebSocket to broker APIs (FYERS, Zerodha)
+- **External**: HTTP/WebSocket to FYERS API (per-account connections for orders, shared for market data)
 
 ---
 
@@ -4329,7 +4369,8 @@ main.py (FastAPI app)
 #### Phase 0.0-0.4: Foundation
 **Location**: `backend/` root + `backend/models/` + `scripts/`
 - **Database Schema**: `models/*.py` (20+ SQLAlchemy models)
-- **Broker API Integration**: `services/broker_api.py`, `services/fyers_client.py`, `services/zerodha_client.py`
+- **Broker API Integration**: `services/broker_api.py`, `services/fyers_client.py`
+- **Account Management**: `services/account_manager.py` (multi-account orchestration)
 - **Configuration System**: `config.py` (Pydantic Settings), `models/system_config.py`, `scripts/seed_config.py`
 - **Logging**: `utils/logging.py` (structured JSON logging)
 - **Session Management**: `services/market_session.py` (APScheduler state machine)
@@ -4987,7 +5028,7 @@ alembic init migrations
 # Edit migrations/env.py to import models and set target_metadata
 
 # Step 6: Install Python Dependencies
-pip install fyers-apiv3 kiteconnect TA-Lib pandas numpy python-telegram-bot discord.py APScheduler cryptography
+pip install fyers-apiv3 TA-Lib pandas numpy python-telegram-bot discord.py APScheduler cryptography
 ```
 
 **First Epic to Implement**: Phase 0.0-0.4 (Foundation)

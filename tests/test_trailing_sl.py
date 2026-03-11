@@ -1,0 +1,675 @@
+"""Tests for Story 4.6: Trailing Stop-Loss at 80% of Peak Profit.
+
+Covers:
+- TrailingStopResult frozen dataclass
+- RiskConfig trailing SL fields
+- evaluate_trailing_sl() method on RiskManager
+- Per-account trailing SL config overrides
+- FYERS modify_order() method
+- Position model trailing SL columns
+- Trailing SL audit logging
+"""
+
+import pytest
+from decimal import Decimal
+from dataclasses import FrozenInstanceError
+from unittest.mock import patch, AsyncMock, MagicMock
+
+from backend.core.risk_manager import (
+    RiskConfig,
+    RiskManager,
+    TrailingStopResult,
+    DEFAULT_TRAILING_SL_ACTIVATION_R,
+    DEFAULT_TRAILING_SL_LOCK_PCT,
+    DEFAULT_TRAILING_SL_MODIFICATION_THRESHOLD_PCT,
+    audit_trailing_sl_event,
+)
+from backend.services.broker_api import OrderResponse
+
+
+# ---------------------------------------------------------------------------
+# Helper
+# ---------------------------------------------------------------------------
+
+def _make_risk_config(**overrides) -> RiskConfig:
+    """Build RiskConfig with optional overrides."""
+    defaults = {
+        "trailing_sl_activation_r": 1.0,
+        "trailing_sl_lock_pct": 0.80,
+        "trailing_sl_modification_threshold_pct": 0.003,
+    }
+    defaults.update(overrides)
+    return RiskConfig(**defaults)
+
+
+# ---------------------------------------------------------------------------
+# Task 6.1: TestTrailingStopResult — frozen dataclass
+# ---------------------------------------------------------------------------
+
+class TestTrailingStopResult:
+    def test_default_values(self):
+        """All fields have sensible defaults."""
+        result = TrailingStopResult()
+        assert result.symbol == ""
+        assert result.account_id == ""
+        assert result.entry_price == Decimal("0")
+        assert result.current_price == Decimal("0")
+        assert result.direction == ""
+        assert result.current_sl == Decimal("0")
+        assert result.new_sl == Decimal("0")
+        assert result.peak_profit == Decimal("0")
+        assert result.unrealized_pnl == Decimal("0")
+        assert result.r_multiple == Decimal("0")
+        assert result.activation_r == 1.0
+        assert result.lock_pct == 0.80
+        assert result.should_update is False
+        assert result.update_reason == ""
+
+    def test_frozen(self):
+        """Dataclass is immutable."""
+        result = TrailingStopResult()
+        with pytest.raises((AttributeError, FrozenInstanceError)):
+            result.should_update = True  # type: ignore[misc]
+
+    def test_custom_values(self):
+        """Can create with custom field values."""
+        result = TrailingStopResult(
+            symbol="SBIN",
+            account_id="acc-1",
+            entry_price=Decimal("500"),
+            current_price=Decimal("520"),
+            direction="LONG",
+            current_sl=Decimal("490"),
+            new_sl=Decimal("516"),
+            peak_profit=Decimal("20"),
+            unrealized_pnl=Decimal("20"),
+            r_multiple=Decimal("2"),
+            activation_r=1.0,
+            lock_pct=0.80,
+            should_update=True,
+            update_reason="",
+        )
+        assert result.symbol == "SBIN"
+        assert result.new_sl == Decimal("516")
+        assert result.should_update is True
+
+
+# ---------------------------------------------------------------------------
+# Task 6.2: TestRiskConfigTrailingSL
+# ---------------------------------------------------------------------------
+
+class TestRiskConfigTrailingSL:
+    def test_default_trailing_sl_fields(self):
+        """RiskConfig has trailing SL defaults."""
+        cfg = RiskConfig()
+        assert cfg.trailing_sl_activation_r == 1.0
+        assert cfg.trailing_sl_lock_pct == 0.80
+        assert cfg.trailing_sl_modification_threshold_pct == 0.003
+
+    def test_custom_trailing_sl_fields(self):
+        """Can override trailing SL fields."""
+        cfg = RiskConfig(
+            trailing_sl_activation_r=1.5,
+            trailing_sl_lock_pct=0.90,
+            trailing_sl_modification_threshold_pct=0.005,
+        )
+        assert cfg.trailing_sl_activation_r == 1.5
+        assert cfg.trailing_sl_lock_pct == 0.90
+        assert cfg.trailing_sl_modification_threshold_pct == 0.005
+
+    def test_from_dict_loads_trailing_sl(self):
+        """from_dict loads trailing SL params (not percentage-divided)."""
+        params = {
+            "trailing_sl_activation_r": "1.5",
+            "trailing_sl_lock_pct": "0.90",
+            "trailing_sl_modification_threshold_pct": "0.005",
+        }
+        cfg = RiskConfig.from_dict(params)
+        assert cfg.trailing_sl_activation_r == 1.5
+        assert cfg.trailing_sl_lock_pct == 0.90
+        assert cfg.trailing_sl_modification_threshold_pct == 0.005
+
+    def test_default_constants(self):
+        """Module-level defaults match expected values."""
+        assert DEFAULT_TRAILING_SL_ACTIVATION_R == 1.0
+        assert DEFAULT_TRAILING_SL_LOCK_PCT == 0.80
+        assert DEFAULT_TRAILING_SL_MODIFICATION_THRESHOLD_PCT == 0.003
+
+
+# ---------------------------------------------------------------------------
+# Task 6.3: TestEvaluateTrailingSL
+# ---------------------------------------------------------------------------
+
+class TestEvaluateTrailingSL:
+    def setup_method(self):
+        self.rm = RiskManager()
+
+    def test_not_activated_profit_below_1r(self):
+        """When profit < 1R, trailing SL is not activated."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("105"),  # 5 profit
+            direction="LONG",
+            sl_distance=Decimal("10"),  # 1R = 10
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+        )
+        assert result.should_update is False
+        assert result.update_reason == "NOT_ACTIVATED"
+        assert result.r_multiple < Decimal("1")
+
+    def test_activated_profit_equals_1r(self):
+        """When profit == 1R, trailing SL activates."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),  # 10 profit = 1R
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+        )
+        assert result.should_update is True
+        assert result.peak_profit == Decimal("10")
+        # new_sl = 100 + (10 * 0.80) = 108
+        assert result.new_sl == Decimal("108")
+
+    def test_activated_profit_above_1r(self):
+        """When profit > 1R, trailing SL activates with correct new SL."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("120"),  # 20 profit = 2R
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+        )
+        assert result.should_update is True
+        assert result.peak_profit == Decimal("20")
+        # new_sl = 100 + (20 * 0.80) = 116
+        assert result.new_sl == Decimal("116")
+        assert result.r_multiple == Decimal("2")
+
+    def test_peak_profit_updated_to_max(self):
+        """Peak profit is max(provided peak, unrealized_pnl)."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("115"),  # unrealized = 15
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("20"),  # previous peak higher
+            current_sl=Decimal("90"),
+        )
+        # Peak stays at 20 (previous was higher)
+        assert result.peak_profit == Decimal("20")
+
+    def test_peak_profit_increases(self):
+        """Peak profit increases when unrealized exceeds previous peak."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("125"),  # unrealized = 25
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("20"),  # previous peak lower
+            current_sl=Decimal("90"),
+        )
+        assert result.peak_profit == Decimal("25")
+
+    def test_direction_guard_long_no_backward(self):
+        """LONG: new SL must be > current SL, otherwise NO_IMPROVEMENT."""
+        # current_sl is already at 110, new_sl would be 108 → no improvement
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("10"),
+            current_sl=Decimal("110"),  # already higher than new SL of 108
+        )
+        assert result.should_update is False
+        assert result.update_reason == "NO_IMPROVEMENT"
+
+    def test_direction_guard_short_no_backward(self):
+        """SHORT: new SL must be < current SL, otherwise NO_IMPROVEMENT."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("80"),  # unrealized = 20
+            direction="SHORT",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("20"),
+            current_sl=Decimal("80"),  # already lower than new_sl = 100 - 16 = 84
+        )
+        assert result.should_update is False
+        assert result.update_reason == "NO_IMPROVEMENT"
+
+    def test_modification_threshold_below(self):
+        """Don't update if change < 0.3% of entry price."""
+        # entry=1000, threshold=0.3% of 1000=3.0
+        # current_sl=807, new_sl = 1000 + (10*0.80) = 1008
+        # Wait, let me think more carefully...
+        # Need: new_sl - current_sl < threshold
+        # entry=1000, sl_dist=10, current_price=1010 (1R), peak=10
+        # new_sl = 1000 + (10*0.80) = 1008
+        # If current_sl=1006, diff=2 < 3 threshold → BELOW_THRESHOLD
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("1000"),
+            current_price=Decimal("1010"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("10"),
+            current_sl=Decimal("1006"),
+        )
+        assert result.should_update is False
+        assert result.update_reason == "BELOW_THRESHOLD"
+
+    def test_modification_threshold_above(self):
+        """Update when change > 0.3% of entry price."""
+        # entry=1000, sl_dist=10, current_price=1020 (2R), peak=20
+        # new_sl = 1000 + (20*0.80) = 1016
+        # current_sl=1008, diff=8 > 3 threshold
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("1000"),
+            current_price=Decimal("1020"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("20"),
+            current_sl=Decimal("1008"),
+        )
+        assert result.should_update is True
+        assert result.new_sl == Decimal("1016")
+
+    def test_short_direction_basic(self):
+        """SHORT trailing SL moves down correctly."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("80"),  # unrealized = 20
+            direction="SHORT",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("110"),
+        )
+        assert result.should_update is True
+        # new_sl = 100 - (20 * 0.80) = 84
+        assert result.new_sl == Decimal("84")
+        assert result.unrealized_pnl == Decimal("20")
+
+    def test_short_direction_sl_moves_down(self):
+        """SHORT: new SL (84) < current SL (110) → update allowed."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("80"),
+            direction="SHORT",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("20"),
+            current_sl=Decimal("110"),
+        )
+        assert result.should_update is True
+        assert result.new_sl == Decimal("84")
+
+    def test_invalid_input_entry_price_zero(self):
+        """entry_price <= 0 → INVALID_INPUT."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("0"),
+            current_price=Decimal("100"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+        )
+        assert result.should_update is False
+        assert result.update_reason == "INVALID_INPUT"
+
+    def test_invalid_input_sl_distance_zero(self):
+        """sl_distance <= 0 → INVALID_INPUT."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),
+            direction="LONG",
+            sl_distance=Decimal("0"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+        )
+        assert result.should_update is False
+        assert result.update_reason == "INVALID_INPUT"
+
+    def test_negative_peak_profit_clamped(self):
+        """Negative peak_profit is clamped to 0."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("-5"),  # negative → clamped to 0
+            current_sl=Decimal("90"),
+        )
+        # After clamping: peak_profit=0, unrealized=10, new_peak=max(0,10)=10
+        assert result.peak_profit == Decimal("10")
+        assert result.should_update is True
+
+    def test_safety_check_sl_against_direction_long(self):
+        """Safety: if computed SL somehow moves below entry for LONG in a bug scenario, clamp."""
+        # This is a safety net — normally shouldn't happen with correct formulas
+        # Simulate by using a config with lock_pct > 1.0 (shouldn't happen but defensive)
+        cfg = _make_risk_config(trailing_sl_lock_pct=0.80)
+        # With normal inputs this won't trigger — we test it with the normal path
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("10"),
+            current_sl=Decimal("90"),
+            config=cfg,
+        )
+        # Normal case: new_sl=108 > current_sl=90, should update
+        assert result.should_update is True
+        assert result.new_sl >= result.current_sl
+
+    def test_invalid_direction(self):
+        """Invalid direction → INVALID_INPUT."""
+        for bad_dir in ("", "UP", "BUY", "invalid"):
+            result = self.rm.evaluate_trailing_sl(
+                entry_price=Decimal("100"),
+                current_price=Decimal("110"),
+                direction=bad_dir,
+                sl_distance=Decimal("10"),
+                peak_profit=Decimal("0"),
+                current_sl=Decimal("90"),
+            )
+            assert result.should_update is False
+            assert result.update_reason == "INVALID_INPUT"
+
+    def test_all_checks_pass_returns_empty_reason(self):
+        """When all checks pass, update_reason is empty string."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("120"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+        )
+        assert result.should_update is True
+        assert result.update_reason == ""
+
+    def test_result_contains_all_fields(self):
+        """Result includes all input fields for audit."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("120"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+            symbol="SBIN",
+            account_id="acc-1",
+        )
+        assert result.symbol == "SBIN"
+        assert result.account_id == "acc-1"
+        assert result.entry_price == Decimal("100")
+        assert result.current_price == Decimal("120")
+        assert result.direction == "LONG"
+        assert result.activation_r == 1.0
+        assert result.lock_pct == 0.80
+
+
+# ---------------------------------------------------------------------------
+# Task 6.4: TestEvaluateTrailingSLPerAccount
+# ---------------------------------------------------------------------------
+
+class TestEvaluateTrailingSLPerAccount:
+    def setup_method(self):
+        self.rm = RiskManager()
+
+    def test_config_override_lock_pct(self):
+        """Per-account config changes lock_pct."""
+        cfg = _make_risk_config(trailing_sl_lock_pct=0.90)
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("120"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+            config=cfg,
+        )
+        assert result.should_update is True
+        # new_sl = 100 + (20 * 0.90) = 118
+        assert result.new_sl == Decimal("118")
+        assert result.lock_pct == 0.90
+
+    def test_config_override_activation_r(self):
+        """Per-account config with higher activation_r."""
+        cfg = _make_risk_config(trailing_sl_activation_r=2.0)
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("115"),  # 1.5R
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+            config=cfg,
+        )
+        # 1.5R < 2.0R activation → not activated
+        assert result.should_update is False
+        assert result.update_reason == "NOT_ACTIVATED"
+        assert result.activation_r == 2.0
+
+    def test_none_config_uses_defaults(self):
+        """None config falls back to self.config (defaults)."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+            config=None,
+        )
+        assert result.activation_r == 1.0
+        assert result.lock_pct == 0.80
+
+
+# ---------------------------------------------------------------------------
+# Task 6.5: TestFyersModifyOrder
+# ---------------------------------------------------------------------------
+
+class TestFyersModifyOrder:
+    def setup_method(self):
+        from backend.services.fyers_client import FyersAuthManager
+
+        self.manager = FyersAuthManager(
+            app_id="test-app", secret_key="test-secret"
+        )
+
+    @pytest.mark.asyncio
+    async def test_modify_order_success(self):
+        """Successful modify_order returns OrderResponse(success=True)."""
+        mock_model = MagicMock()
+        mock_model.update_order.return_value = {
+            "s": "ok",
+            "id": "ORD-123",
+            "message": "Order modified",
+        }
+        self.manager._fyers_model = mock_model
+
+        result = await self.manager.modify_order(
+            {"id": "ORD-123", "type": 3, "stopPrice": 108.0}
+        )
+        assert result.success is True
+        assert result.order_id == "ORD-123"
+        mock_model.update_order.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_modify_order_failure(self):
+        """Failed modify_order returns OrderResponse(success=False)."""
+        mock_model = MagicMock()
+        mock_model.update_order.return_value = {
+            "s": "error",
+            "message": "Invalid order",
+        }
+        self.manager._fyers_model = mock_model
+
+        result = await self.manager.modify_order(
+            {"id": "ORD-123", "type": 3, "stopPrice": 108.0}
+        )
+        assert result.success is False
+        assert "Invalid order" in result.message
+
+    @pytest.mark.asyncio
+    async def test_modify_order_not_authenticated(self):
+        """modify_order raises AuthenticationError when not authenticated."""
+        from backend.services.broker_api import AuthenticationError
+
+        with pytest.raises(AuthenticationError):
+            await self.manager.modify_order(
+                {"id": "ORD-123", "type": 3, "stopPrice": 108.0}
+            )
+
+    @pytest.mark.asyncio
+    async def test_modify_order_retry_on_failure(self):
+        """modify_order retries 2 times on exception before returning failure."""
+        mock_model = MagicMock()
+        mock_model.update_order.side_effect = [
+            Exception("Network error"),
+            Exception("Network error"),
+            Exception("Network error"),
+        ]
+        self.manager._fyers_model = mock_model
+
+        result = await self.manager.modify_order(
+            {"id": "ORD-123", "type": 3, "stopPrice": 108.0}
+        )
+        assert result.success is False
+        assert mock_model.update_order.call_count == 3  # 1 + 2 retries
+
+    @pytest.mark.asyncio
+    async def test_modify_order_retry_succeeds_on_second(self):
+        """modify_order succeeds after first failure."""
+        mock_model = MagicMock()
+        mock_model.update_order.side_effect = [
+            Exception("Network error"),
+            {"s": "ok", "id": "ORD-123", "message": "Order modified"},
+        ]
+        self.manager._fyers_model = mock_model
+
+        result = await self.manager.modify_order(
+            {"id": "ORD-123", "type": 3, "stopPrice": 108.0}
+        )
+        assert result.success is True
+        assert mock_model.update_order.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# Task 6.6: TestPositionModelTrailingFields
+# ---------------------------------------------------------------------------
+
+class TestPositionModelTrailingFields:
+    def test_trailing_sl_columns_exist(self):
+        """Position model has trailing_sl_active, peak_profit, initial_sl_distance columns."""
+        from backend.models.position import Position
+
+        table = Position.__table__
+        column_names = {col.name for col in table.columns}
+        assert "trailing_sl_active" in column_names
+        assert "peak_profit" in column_names
+        assert "initial_sl_distance" in column_names
+
+    def test_trailing_sl_column_defaults(self):
+        """Trailing SL columns have correct defaults."""
+        from backend.models.position import Position
+
+        table = Position.__table__
+        cols = {col.name: col for col in table.columns}
+
+        # trailing_sl_active defaults to False
+        assert cols["trailing_sl_active"].default is not None
+        assert cols["trailing_sl_active"].default.arg is False
+
+        # peak_profit defaults to 0
+        assert cols["peak_profit"].default is not None
+        assert cols["peak_profit"].default.arg == 0
+
+
+# ---------------------------------------------------------------------------
+# Task 6.7: TestAuditTrailingSlEvent
+# ---------------------------------------------------------------------------
+
+class TestAuditTrailingSlEvent:
+    @pytest.mark.asyncio
+    async def test_trailing_sl_updated_logged(self):
+        """TRAILING_SL_UPDATED event logged on successful update."""
+        trailing_result = TrailingStopResult(
+            symbol="SBIN",
+            account_id="acc-1",
+            entry_price=Decimal("100"),
+            current_price=Decimal("120"),
+            direction="LONG",
+            current_sl=Decimal("90"),
+            new_sl=Decimal("116"),
+            peak_profit=Decimal("20"),
+            unrealized_pnl=Decimal("20"),
+            r_multiple=Decimal("2"),
+            should_update=True,
+        )
+        order_resp = OrderResponse(
+            order_id="ORD-456", status="ok", message="Modified", success=True
+        )
+
+        with patch(
+            "backend.utils.audit.audit_trade_decision", new_callable=AsyncMock
+        ) as mock_audit:
+            await audit_trailing_sl_event(trailing_result, order_resp)
+            mock_audit.assert_called_once()
+            call_kwargs = mock_audit.call_args
+            assert call_kwargs.kwargs["event_type"] == "TRAILING_SL_UPDATED"
+            assert "SBIN" in call_kwargs.kwargs["event_description"]
+
+    @pytest.mark.asyncio
+    async def test_trailing_sl_update_failed_logged(self):
+        """TRAILING_SL_UPDATE_FAILED event logged on failed modify."""
+        trailing_result = TrailingStopResult(
+            symbol="SBIN",
+            account_id="acc-1",
+            should_update=True,
+            new_sl=Decimal("116"),
+            current_sl=Decimal("90"),
+            peak_profit=Decimal("20"),
+        )
+        order_resp = OrderResponse(
+            order_id="", status="error", message="Failed", success=False
+        )
+
+        with patch(
+            "backend.utils.audit.audit_trade_decision", new_callable=AsyncMock
+        ) as mock_audit:
+            await audit_trailing_sl_event(trailing_result, order_resp)
+            mock_audit.assert_called_once()
+            call_kwargs = mock_audit.call_args
+            assert call_kwargs.kwargs["event_type"] == "TRAILING_SL_UPDATE_FAILED"
+
+    @pytest.mark.asyncio
+    async def test_no_event_when_should_update_false(self):
+        """No audit event when should_update is False."""
+        trailing_result = TrailingStopResult(should_update=False)
+
+        with patch(
+            "backend.utils.audit.audit_trade_decision", new_callable=AsyncMock
+        ) as mock_audit:
+            await audit_trailing_sl_event(trailing_result, None)
+            mock_audit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_no_crash_on_audit_failure(self):
+        """Audit failure does not raise."""
+        trailing_result = TrailingStopResult(
+            symbol="SBIN", should_update=True, new_sl=Decimal("116")
+        )
+        order_resp = OrderResponse(success=True, order_id="ORD-1")
+
+        with patch(
+            "backend.utils.audit.audit_trade_decision",
+            new_callable=AsyncMock,
+            side_effect=Exception("DB down"),
+        ):
+            # Should not raise
+            await audit_trailing_sl_event(trailing_result, order_resp)

@@ -1,4 +1,4 @@
-# generated: 2026-03-07
+# generated: 2026-03-10
 # project: stock_Automation
 # project_key: NOKEY
 # tracking_system: file-system
@@ -33,17 +33,17 @@
 # - SM typically creates next story after previous one is 'done' to incorporate learnings
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
-generated: 2026-03-07
+generated: 2026-03-10
 project: stock_Automation
 project_key: NOKEY
 tracking_system: file-system
 story_location: /Users/amit/Documents/stock_Automation/_bmad-output/implementation-artifacts
 
 development_status:
-  epic-1: in-progress
+  epic-1: done
   1-1-vps-environment-provisioning-postgresql-database-setup: done
   1-2-fyers-api-authentication-module: done
-  1-3-zerodha-kite-failover-authentication: done
+  1-3-zerodha-kite-failover-authentication: archived
   1-4-market-data-websocket-connection-manager: done
   1-5-market-depth-websocket-for-order-flow: done
   1-6-order-updates-websocket-connection: done
@@ -53,7 +53,7 @@ development_status:
   1-10-basic-jwt-authentication-for-api-endpoints: done
   epic-1-retrospective: optional
 
-  epic-2: in-progress
+  epic-2: done
   2-1-single-candlestick-pattern-detection: done
   2-2-dual-candlestick-pattern-detection: done
   2-3-triple-candlestick-pattern-detection: done
@@ -62,45 +62,54 @@ development_status:
   2-6-orb-setup-preparation: done
   epic-2-retrospective: optional
 
-  epic-3: in-progress
+  epic-3: done
   3-1-independent-timeframe-scanning-loops: done
   3-2-timeframe-priority-hierarchy-enforcement: done
   3-3-timeframe-specific-exit-windows: done
   3-4-timeframe-specific-ema-configuration: done
   3-5-base-confidence-score-calculation: done
-  3-6-rsi-and-macd-basic-scoring: backlog
-  3-7-confidence-threshold-enforcement: backlog
+  3-6-rsi-and-macd-basic-scoring: done
+  3-7-confidence-threshold-enforcement: done
   epic-3-retrospective: optional
 
-  epic-4: backlog
-  4-1-position-sizing-with-1-risk-per-trade: backlog
-  4-2-daily-loss-limit-enforcement-3-max: backlog
-  4-3-per-stock-allocation-limit-20-max: backlog
-  4-4-max-open-positions-limit-3-concurrent: backlog
-  4-5-stop-loss-calculation-and-order-placement: backlog
-  4-6-trailing-stop-loss-at-80-of-peak-profit: backlog
-  4-7-time-based-exit-and-auto-square-off: backlog
-  4-8-emergency-kill-switch-dashboard-telegram: backlog
+  epic-3a: done
+  3a-1-accounts-table-and-account-management-api: done
+  3a-2-multi-account-fyers-authentication: done
+  3a-3-per-account-order-websocket-connections: done
+  3a-4-account-scoped-database-schema-migration: done
+  3a-5-per-account-configuration-system: done
+  3a-6-login-page-and-account-management-dashboard: done
+  epic-3a-retrospective: optional
+
+  epic-4: done
+  4-1-position-sizing-with-1-risk-per-trade: done
+  4-2-daily-loss-limit-enforcement-3-max: done
+  4-3-per-stock-allocation-limit-20-max: done
+  4-4-max-open-positions-limit-3-concurrent: done
+  4-5-stop-loss-calculation-and-order-placement: done
+  4-6-trailing-stop-loss-at-80-of-peak-profit: done
+  4-7-time-based-exit-and-auto-square-off: done
+  4-8-emergency-kill-switch-dashboard-telegram: done
   epic-4-retrospective: optional
 
-  epic-5: backlog
-  5-1-event-calendar-database-and-management-api: backlog
-  5-2-event-based-confidence-threshold-increase: backlog
-  5-3-event-based-position-size-reduction: backlog
-  5-4-us-fed-decision-trading-block-first-30-minutes: backlog
+  epic-5: done
+  5-1-event-calendar-database-and-management-api: done
+  5-2-event-based-confidence-threshold-increase: done
+  5-3-event-based-position-size-reduction: done
+  5-4-us-fed-decision-trading-block-first-30-minutes: done
   epic-5-retrospective: optional
 
-  epic-6: backlog
-  6-1-adx-calculation-for-trend-strength: backlog
-  6-2-vwap-consistency-analysis-for-range-detection: backlog
-  6-3-atr-volatility-classification: backlog
-  6-4-market-regime-classification-and-storage: backlog
-  6-5-regime-based-pattern-filtering: backlog
+  epic-6: done
+  6-1-adx-calculation-for-trend-strength: done
+  6-2-vwap-consistency-analysis-for-range-detection: done
+  6-3-atr-volatility-classification: done
+  6-4-market-regime-classification-and-storage: done
+  6-5-regime-based-pattern-filtering: done
   epic-6-retrospective: optional
 
-  epic-7: backlog
-  7-1-relative-strength-calculation-vs-nifty-50: backlog
-  7-2-liquidity-filter-minimum-average-daily-volume: backlog
+  epic-7: in-progress
+  7-1-relative-strength-calculation-vs-nifty-50: done
+  7-2-liquidity-filter-minimum-average-daily-volume: done
   7-3-atr-volatility-filter-minimum-daily-range: backlog
   7-4-market-cap-classification-and-filter: backlog
   7-5-final-watchlist-scoring-and-daily-selection: backlog

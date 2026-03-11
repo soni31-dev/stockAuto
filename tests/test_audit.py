@@ -71,6 +71,52 @@ class TestAuditLogModel:
         assert issubclass(AuditLog, Base)
 
 
+class TestAuditLogAccountId:
+    """Tests for account_id field on AuditLog model (Story 3A.4)."""
+
+    def test_audit_log_has_account_id_column(self):
+        """AuditLog table should have an account_id column."""
+        table = AuditLog.__table__
+        assert "account_id" in table.columns, "audit_log must have account_id column"
+
+    def test_audit_log_account_id_is_uuid_fk(self):
+        """account_id should be a UUID foreign key to accounts.id."""
+        col = AuditLog.__table__.columns["account_id"]
+        fk_targets = [fk.target_fullname for fk in col.foreign_keys]
+        assert "accounts.id" in fk_targets, "account_id must FK to accounts.id"
+
+    def test_audit_log_account_id_nullable(self):
+        """account_id should be nullable for backward compatibility."""
+        col = AuditLog.__table__.columns["account_id"]
+        assert col.nullable is True, "account_id must be nullable for backward compat"
+
+    def test_audit_log_account_id_indexed(self):
+        """account_id should be indexed for query performance."""
+        table = AuditLog.__table__
+        index_columns = set()
+        for index in table.indexes:
+            for col in index.columns:
+                index_columns.add(col.name)
+        assert "account_id" in index_columns, "account_id should be indexed"
+
+    def test_audit_log_creation_with_account_id(self):
+        """AuditLog should accept account_id parameter."""
+        log_entry = AuditLog(
+            event_type="trade_decision",
+            event_description="Buy signal for RELIANCE",
+            account_id="test-account-uuid",
+        )
+        assert log_entry.account_id == "test-account-uuid"
+
+    def test_audit_log_creation_without_account_id(self):
+        """AuditLog should work without account_id (backward compat)."""
+        log_entry = AuditLog(
+            event_type="trade_decision",
+            event_description="Buy signal for RELIANCE",
+        )
+        assert log_entry.account_id is None
+
+
 class TestAuditTradeDecision:
     """Tests for audit_trade_decision() utility function."""
 
@@ -104,6 +150,46 @@ class TestAuditTradeDecision:
         assert isinstance(added_obj, AuditLog)
         assert added_obj.event_type == "trade_executed"
         assert added_obj.symbol == "RELIANCE"
+
+    @pytest.mark.asyncio
+    async def test_inserts_record_with_account_id(self):
+        """audit_trade_decision() should pass account_id to AuditLog."""
+        mock_session = AsyncMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+
+        mock_session_factory = MagicMock(return_value=mock_session)
+
+        with patch("backend.utils.audit.get_async_session", mock_session_factory):
+            await audit_trade_decision(
+                event_type="trade_executed",
+                event_description="Bought RELIANCE at 2500",
+                symbol="RELIANCE",
+                account_id="test-account-uuid",
+            )
+
+        added_obj = mock_session.add.call_args[0][0]
+        assert isinstance(added_obj, AuditLog)
+        assert added_obj.account_id == "test-account-uuid"
+
+    @pytest.mark.asyncio
+    async def test_inserts_record_without_account_id(self):
+        """audit_trade_decision() without account_id should default to None."""
+        mock_session = AsyncMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+
+        mock_session_factory = MagicMock(return_value=mock_session)
+
+        with patch("backend.utils.audit.get_async_session", mock_session_factory):
+            await audit_trade_decision(
+                event_type="trade_decision",
+                event_description="Test decision",
+            )
+
+        added_obj = mock_session.add.call_args[0][0]
+        assert isinstance(added_obj, AuditLog)
+        assert added_obj.account_id is None
 
     @pytest.mark.asyncio
     async def test_logs_warning_on_database_failure(self):

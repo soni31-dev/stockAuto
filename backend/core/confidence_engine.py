@@ -1,15 +1,28 @@
-"""Base confidence score calculation.
+"""Base confidence score calculation with threshold enforcement.
 
-Combines pattern strength (0-40), EMA alignment (0-20), and volume (0-10)
-into a base confidence score (max 70 in Phase 0.3). Does NOT implement
-RSI/MACD scoring (Story 3.6) or threshold enforcement logic (Story 3.7).
+Combines pattern strength (0-40), EMA alignment (0-20), volume (0-10),
+RSI neutral momentum (0-10), and MACD histogram direction (0-10)
+into a base confidence score (max 90). Classifies results into
+BLOCKED (<50), NORMAL (50-70), or HIGH (>70) confidence tiers.
+
+Supports event-based threshold adjustments (Story 5.2) via optional
+EventAdjustment parameter that raises the minimum confidence threshold
+during high-impact market events.
 """
+
+from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from backend.core.indicators.ema_engine import EMAResult
+from backend.core.indicators.macd_engine import MACDResult
+from backend.core.indicators.rsi_engine import RSIResult
 from backend.core.pattern_detector import ChartPatternResult, CandleData, PatternResult
+
+if TYPE_CHECKING:
+    from backend.services.event_adjustment_service import EventAdjustment
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +32,19 @@ DEFAULT_EMA_SCORES = (("both", 20), ("mixed", 10), ("none", 0))
 DEFAULT_VOLUME_THRESHOLDS = (("high_pct", 1.5), ("high_score", 10), ("normal_pct", 1.0), ("normal_score", 5))
 DEFAULT_VOLUME_AVG_PERIOD = 20
 DEFAULT_MIN_CONFIDENCE = 50
-MAX_BASE_SCORE = 70
+DEFAULT_HIGH_CONFIDENCE = 70
+DEFAULT_POSITION_SIZE_BONUS = 0.20
+MAX_BASE_SCORE = 90
+
+# Confidence level constants
+CONFIDENCE_BLOCKED = "BLOCKED"
+CONFIDENCE_NORMAL = "NORMAL"
+CONFIDENCE_HIGH = "HIGH"
+
+# Block reason constants
+BLOCK_CONFIDENCE_TOO_LOW = "CONFIDENCE_TOO_LOW"
+BLOCK_EVENT_CONFIDENCE_TOO_LOW = "EVENT_CONFIDENCE_TOO_LOW"
+BLOCK_EVENT_TRADING_DISABLED = "EVENT_TRADING_DISABLED"
 
 # DB parameter names → internal field mapping
 _DB_PARAM_MAP: dict[str, str] = {
@@ -36,6 +61,8 @@ _DB_PARAM_MAP: dict[str, str] = {
     "confidence_volume_normal_score": "volume_normal_score",
     "confidence_volume_avg_period": "volume_avg_period",
     "confidence_min_threshold": "min_confidence",
+    "confidence_high_threshold": "high_threshold",
+    "confidence_position_size_bonus": "position_size_bonus",
 }
 
 
@@ -48,6 +75,8 @@ class ConfidenceConfig:
     volume_thresholds: tuple[tuple[str, float | int], ...] = DEFAULT_VOLUME_THRESHOLDS
     volume_avg_period: int = DEFAULT_VOLUME_AVG_PERIOD
     min_confidence: int = DEFAULT_MIN_CONFIDENCE
+    high_threshold: int = DEFAULT_HIGH_CONFIDENCE
+    position_size_bonus: float = DEFAULT_POSITION_SIZE_BONUS
 
     @classmethod
     def defaults(cls) -> "ConfidenceConfig":
@@ -79,6 +108,8 @@ class ConfidenceConfig:
         volume_map = dict(DEFAULT_VOLUME_THRESHOLDS)
         vol_avg_period = DEFAULT_VOLUME_AVG_PERIOD
         min_conf = DEFAULT_MIN_CONFIDENCE
+        high_thresh = DEFAULT_HIGH_CONFIDENCE
+        pos_bonus = DEFAULT_POSITION_SIZE_BONUS
 
         for row in result:
             field = _DB_PARAM_MAP.get(row.parameter_name)
@@ -89,6 +120,10 @@ class ConfidenceConfig:
                 vol_avg_period = int(row.parameter_value)
             elif field == "min_confidence":
                 min_conf = int(row.parameter_value)
+            elif field == "high_threshold":
+                high_thresh = int(row.parameter_value)
+            elif field == "position_size_bonus":
+                pos_bonus = float(row.parameter_value)
             elif field.startswith("pattern_"):
                 key = field.replace("pattern_", "")
                 pattern_map[key] = int(row.parameter_value)
@@ -122,6 +157,8 @@ class ConfidenceConfig:
             volume_thresholds=volume_thresholds,
             volume_avg_period=vol_avg_period,
             min_confidence=min_conf,
+            high_threshold=high_thresh,
+            position_size_bonus=pos_bonus,
         )
 
     def get_pattern_score(self, pattern_type: str) -> int:
@@ -160,12 +197,20 @@ class ConfidenceResult:
     trade_allowed: bool
     pattern_name: str
     pattern_type: str
+    rsi_score: int = 0
+    macd_score: int = 0
+    confidence_level: str = CONFIDENCE_NORMAL
+    block_reason: str = ""
+    position_size_modifier: float = 1.0
+    event_adjusted_threshold: int | None = None
+    event_active_events: tuple[str, ...] = ()
 
 
 class BaseConfidenceScorer:
-    """Calculates base confidence score from pattern, EMA, and volume.
+    """Calculates base confidence score from pattern, EMA, volume, RSI, and MACD.
 
-    Phase 0.3: max 70 points (pattern 0-40 + EMA 0-20 + volume 0-10).
+    Max 90 points (pattern 0-40 + EMA 0-20 + volume 0-10 + RSI 0-10 + MACD 0-10).
+    Classifies into BLOCKED (<50), NORMAL (50-70), HIGH (>70) tiers.
     """
 
     def __init__(self, config: ConfidenceConfig | None = None) -> None:
@@ -250,23 +295,135 @@ class BaseConfidenceScorer:
         else:
             return 0
 
+    def classify_confidence_level(
+        self, total_score: int, threshold_override: int | None = None,
+    ) -> str:
+        """Classify confidence score into BLOCKED, NORMAL, or HIGH tier."""
+        threshold = threshold_override if threshold_override is not None else self.config.min_confidence
+        if total_score < threshold:
+            return CONFIDENCE_BLOCKED
+        elif total_score > self.config.high_threshold:
+            return CONFIDENCE_HIGH
+        else:
+            return CONFIDENCE_NORMAL
+
+    def get_block_reason(
+        self, confidence_level: str, event_adjusted: bool = False,
+    ) -> str:
+        """Get block reason for a confidence level. Empty string if not blocked."""
+        if confidence_level == CONFIDENCE_BLOCKED:
+            return BLOCK_EVENT_CONFIDENCE_TOO_LOW if event_adjusted else BLOCK_CONFIDENCE_TOO_LOW
+        return ""
+
+    def get_position_size_modifier(self, confidence_level: str) -> float:
+        """Get position size modifier. 0.0=blocked, 1.0=normal, 1.0+bonus=high."""
+        if confidence_level == CONFIDENCE_BLOCKED:
+            return 0.0
+        elif confidence_level == CONFIDENCE_HIGH:
+            return 1.0 + self.config.position_size_bonus
+        return 1.0
+
+    def score_rsi(self, rsi_result: RSIResult | None) -> int:
+        """Score RSI neutral momentum. 40-60 = 10 points, else 0."""
+        if rsi_result is None or rsi_result.rsi_value is None:
+            return 0
+        if 40 <= rsi_result.rsi_value <= 60:
+            return 10
+        return 0
+
+    def score_macd(self, macd_result: MACDResult | None) -> int:
+        """Score MACD histogram direction. Increasing = 10, else 0."""
+        if macd_result is None:
+            return 0
+        if macd_result.histogram_increasing:
+            return 10
+        return 0
+
     def calculate(
         self,
         pattern: PatternResult | ChartPatternResult,
         ema_result: EMAResult | None,
         candles: list[CandleData],
+        rsi_result: RSIResult | None = None,
+        macd_result: MACDResult | None = None,
+        event_adjustment: EventAdjustment | None = None,
     ) -> ConfidenceResult:
         """Calculate base confidence score for a pattern detection.
 
-        Combines pattern (0-40) + EMA (0-20) + volume (0-10) = max 70.
+        Combines pattern (0-40) + EMA (0-20) + volume (0-10) +
+        RSI (0-10) + MACD (0-10) = max 90.
+
+        If event_adjustment is provided, the confidence threshold is raised
+        and trading may be blocked entirely for disabled events.
         """
         pattern_type = self.classify_pattern(pattern)
         pattern_score = self.config.get_pattern_score(pattern_type)
         ema_score = self.score_ema_alignment(ema_result)
         volume_score = self.score_volume(candles)
+        rsi_score = self.score_rsi(rsi_result)
+        macd_score = self.score_macd(macd_result)
 
-        total = pattern_score + ema_score + volume_score
-        trade_allowed = total >= self.config.min_confidence
+        total = pattern_score + ema_score + volume_score + rsi_score + macd_score
+
+        # Event adjustment: check trading disabled first
+        event_adjusted_threshold: int | None = None
+        event_active_events: tuple[str, ...] = ()
+        effective_threshold = self.config.min_confidence
+
+        if event_adjustment is not None:
+            event_active_events = event_adjustment.active_events
+            if not event_adjustment.trading_enabled:
+                logger.info(
+                    "Trade blocked for %s on %s: %s (events=%s)",
+                    pattern.symbol,
+                    pattern.timeframe,
+                    BLOCK_EVENT_TRADING_DISABLED,
+                    event_active_events,
+                )
+                return ConfidenceResult(
+                    symbol=pattern.symbol,
+                    timeframe=pattern.timeframe,
+                    pattern_score=pattern_score,
+                    ema_score=ema_score,
+                    volume_score=volume_score,
+                    total_score=total,
+                    max_possible=MAX_BASE_SCORE,
+                    trade_allowed=False,
+                    pattern_name=pattern.name,
+                    pattern_type=pattern_type,
+                    rsi_score=rsi_score,
+                    macd_score=macd_score,
+                    confidence_level=CONFIDENCE_BLOCKED,
+                    block_reason=BLOCK_EVENT_TRADING_DISABLED,
+                    position_size_modifier=0.0,
+                    event_adjusted_threshold=None,
+                    event_active_events=event_active_events,
+                )
+
+            if event_adjustment.total_confidence_adjustment != 0:
+                adjusted = self.config.min_confidence + event_adjustment.total_confidence_adjustment
+                effective_threshold = max(0, min(adjusted, 100))
+                event_adjusted_threshold = effective_threshold
+                if adjusted > 100:
+                    logger.warning(
+                        "Confidence threshold clamped to 100 (was %d)", adjusted,
+                    )
+
+        has_event_adjustment = event_adjusted_threshold is not None
+        confidence_level = self.classify_confidence_level(total, effective_threshold if has_event_adjustment else None)
+        trade_allowed = confidence_level != CONFIDENCE_BLOCKED
+        block_reason = self.get_block_reason(confidence_level, event_adjusted=has_event_adjustment)
+        position_size_modifier = self.get_position_size_modifier(confidence_level)
+
+        if not trade_allowed:
+            logger.info(
+                "Trade blocked for %s on %s: %s (score=%d, threshold=%d)",
+                pattern.symbol,
+                pattern.timeframe,
+                block_reason,
+                total,
+                effective_threshold,
+            )
 
         return ConfidenceResult(
             symbol=pattern.symbol,
@@ -279,6 +436,13 @@ class BaseConfidenceScorer:
             trade_allowed=trade_allowed,
             pattern_name=pattern.name,
             pattern_type=pattern_type,
+            rsi_score=rsi_score,
+            macd_score=macd_score,
+            confidence_level=confidence_level,
+            block_reason=block_reason,
+            position_size_modifier=position_size_modifier,
+            event_adjusted_threshold=event_adjusted_threshold,
+            event_active_events=event_active_events,
         )
 
     def calculate_batch(
@@ -288,19 +452,37 @@ class BaseConfidenceScorer:
                 PatternResult | ChartPatternResult,
                 EMAResult | None,
                 list[CandleData],
+                RSIResult | None,
+                MACDResult | None,
+            ]
+            | tuple[
+                PatternResult | ChartPatternResult,
+                EMAResult | None,
+                list[CandleData],
             ]
         ],
+        event_adjustment: EventAdjustment | None = None,
     ) -> list[ConfidenceResult]:
         """Batch calculate confidence for multiple entries.
 
         Per-entry error handling: bad entries are skipped with a warning.
+        Accepts 3-tuples (backward compat) or 5-tuples (with RSI/MACD).
+        event_adjustment is applied uniformly to all entries in the batch.
         """
         results: list[ConfidenceResult] = []
 
         for entry in entries:
             try:
-                pattern, ema_result, candles = entry
-                result = self.calculate(pattern, ema_result, candles)
+                if len(entry) == 5:
+                    pattern, ema_result, candles, rsi_result, macd_result = entry
+                else:
+                    pattern, ema_result, candles = entry
+                    rsi_result = None
+                    macd_result = None
+                result = self.calculate(
+                    pattern, ema_result, candles, rsi_result, macd_result,
+                    event_adjustment=event_adjustment,
+                )
                 results.append(result)
             except Exception:
                 logger.warning(
