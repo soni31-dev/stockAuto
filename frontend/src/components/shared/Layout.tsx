@@ -1,10 +1,20 @@
 import { Outlet } from 'react-router-dom'
 import Header from './Header'
+import TradingStoppedBanner from './TradingStoppedBanner'
+import { useKillSwitch } from '@/hooks/useKillSwitch'
 
 export default function Layout() {
+  const { globalStop, isLoading, activateKillSwitch, resumeTrading } = useKillSwitch()
+
   return (
     <div className="min-h-screen bg-background">
-      <Header />
+      <Header
+        globalStop={globalStop}
+        killSwitchLoading={isLoading}
+        onActivateKillSwitch={activateKillSwitch}
+        onResumeTrading={resumeTrading}
+      />
+      <TradingStoppedBanner visible={globalStop} />
       <main>
         <Outlet />
       </main>

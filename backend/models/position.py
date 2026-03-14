@@ -44,3 +44,12 @@ class Position(Base):
     exit_reason: Mapped[str | None] = mapped_column(
         String(50), nullable=True
     )
+    partial_exit_qty: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    partial_exit_price: Mapped[float | None] = mapped_column(
+        Numeric(12, 4), nullable=True
+    )
+    partial_exit_time = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

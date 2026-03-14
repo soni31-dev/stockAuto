@@ -8,7 +8,7 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Union
 
 from backend.core.pattern_detector import (
@@ -164,7 +164,7 @@ class TimeframeScanner:
                 symbol=symbol,
                 patterns=tuple(patterns),
                 scan_duration_ms=duration_ms,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(timezone.utc),
             ))
 
         return results

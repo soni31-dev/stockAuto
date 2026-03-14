@@ -9,8 +9,21 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { APP_NAME } from '@/lib/constants'
+import KillSwitchButton from '@/components/shared/KillSwitchButton'
 
-export default function Header() {
+interface HeaderProps {
+  globalStop: boolean
+  killSwitchLoading: boolean
+  onActivateKillSwitch: () => Promise<boolean>
+  onResumeTrading: () => Promise<boolean>
+}
+
+export default function Header({
+  globalStop,
+  killSwitchLoading,
+  onActivateKillSwitch,
+  onResumeTrading,
+}: HeaderProps) {
   const { logout } = useAuthContext()
   const navigate = useNavigate()
 
@@ -33,24 +46,56 @@ export default function Header() {
           >
             Accounts
           </Link>
+          <Link
+            to="/config"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            Configuration
+          </Link>
+          <Link
+            to="/trades"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            Trade History
+          </Link>
+          <Link
+            to="/status"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            System Status
+          </Link>
+          <Link
+            to="/backtest"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            Backtesting
+          </Link>
         </nav>
       </div>
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          render={<Button variant="ghost" size="sm" className="text-muted-foreground" />}
-        >
-          Admin
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="bg-card border-border">
-          <DropdownMenuItem onClick={() => navigate('/accounts')}>
-            Account Management
-          </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={logout} className="text-loss">
-            Logout
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <div className="flex items-center gap-3">
+        <KillSwitchButton
+          globalStop={globalStop}
+          isLoading={killSwitchLoading}
+          onActivate={onActivateKillSwitch}
+          onResume={onResumeTrading}
+        />
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={<Button variant="ghost" size="sm" className="text-muted-foreground" />}
+          >
+            Admin
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="bg-card border-border">
+            <DropdownMenuItem onClick={() => navigate('/accounts')}>
+              Account Management
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={logout} className="text-loss">
+              Logout
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
     </header>
   )
 }

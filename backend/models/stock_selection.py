@@ -12,7 +12,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from backend.models.base import Base
 
 if TYPE_CHECKING:
-    from backend.core.stock_selector import LiquidityResult, RSResult
+    from backend.core.stock_selector import ATRVolatilityResult, LiquidityResult, MarketCapResult, RSResult
 
 
 class StockSelectionLog(Base):
@@ -26,6 +26,11 @@ class StockSelectionLog(Base):
     rs_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
     liquidity_turnover_cr: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
     liquidity_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    atr_pct: Mapped[Decimal | None] = mapped_column(Numeric(8, 4), nullable=True)
+    atr_volatility_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    market_cap_cr: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    market_cap_category: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    market_cap_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_excluded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     exclusion_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
     calculated_at = mapped_column(
@@ -75,14 +80,99 @@ def log_liquidity_results(
         if existing:
             existing.liquidity_turnover_cr = result.avg_daily_turnover_cr
             existing.liquidity_score = result.liquidity_score
-            existing.is_excluded = result.is_excluded
-            existing.exclusion_reason = result.exclusion_reason
+            existing.is_excluded = existing.is_excluded or result.is_excluded
+            if result.exclusion_reason:
+                existing.exclusion_reason = (existing.exclusion_reason + ", " + result.exclusion_reason) if existing.exclusion_reason else result.exclusion_reason
         else:
             record = StockSelectionLog(
                 symbol=result.symbol,
                 selection_date=selection_date,
                 liquidity_turnover_cr=result.avg_daily_turnover_cr,
                 liquidity_score=result.liquidity_score,
+                is_excluded=result.is_excluded,
+                exclusion_reason=result.exclusion_reason,
+            )
+            session.add(record)
+
+
+def log_atr_volatility_results(
+    session, results: list[ATRVolatilityResult], selection_date: date
+) -> None:
+    """Log ATR volatility results, updating existing rows or inserting new ones.
+
+    Updates existing stock_selection_log rows (matched by symbol + selection_date)
+    with ATR volatility data if RS/liquidity data was already logged. Inserts new rows otherwise.
+    """
+    symbols = [r.symbol for r in results]
+    existing_rows = (
+        session.query(StockSelectionLog)
+        .filter(
+            StockSelectionLog.selection_date == selection_date,
+            StockSelectionLog.symbol.in_(symbols),
+        )
+        .all()
+    ) if symbols else []
+    existing_map: dict[str, StockSelectionLog] = {
+        row.symbol: row for row in existing_rows
+    }
+
+    for result in results:
+        existing = existing_map.get(result.symbol)
+        if existing:
+            existing.atr_pct = result.atr_pct
+            existing.atr_volatility_score = result.atr_volatility_score
+            existing.is_excluded = existing.is_excluded or result.is_excluded
+            if result.exclusion_reason:
+                existing.exclusion_reason = (existing.exclusion_reason + ", " + result.exclusion_reason) if existing.exclusion_reason else result.exclusion_reason
+        else:
+            record = StockSelectionLog(
+                symbol=result.symbol,
+                selection_date=selection_date,
+                atr_pct=result.atr_pct,
+                atr_volatility_score=result.atr_volatility_score,
+                is_excluded=result.is_excluded,
+                exclusion_reason=result.exclusion_reason,
+            )
+            session.add(record)
+
+
+def log_market_cap_results(
+    session, results: list[MarketCapResult], selection_date: date
+) -> None:
+    """Log market cap results, updating existing rows or inserting new ones.
+
+    Updates existing stock_selection_log rows (matched by symbol + selection_date)
+    with market cap data if RS/liquidity/ATR data was already logged. Inserts new rows otherwise.
+    """
+    symbols = [r.symbol for r in results]
+    existing_rows = (
+        session.query(StockSelectionLog)
+        .filter(
+            StockSelectionLog.selection_date == selection_date,
+            StockSelectionLog.symbol.in_(symbols),
+        )
+        .all()
+    ) if symbols else []
+    existing_map: dict[str, StockSelectionLog] = {
+        row.symbol: row for row in existing_rows
+    }
+
+    for result in results:
+        existing = existing_map.get(result.symbol)
+        if existing:
+            existing.market_cap_cr = result.market_cap_cr
+            existing.market_cap_category = result.market_cap_category
+            existing.market_cap_score = result.market_cap_score
+            existing.is_excluded = existing.is_excluded or result.is_excluded
+            if result.exclusion_reason:
+                existing.exclusion_reason = (existing.exclusion_reason + ", " + result.exclusion_reason) if existing.exclusion_reason else result.exclusion_reason
+        else:
+            record = StockSelectionLog(
+                symbol=result.symbol,
+                selection_date=selection_date,
+                market_cap_cr=result.market_cap_cr,
+                market_cap_category=result.market_cap_category,
+                market_cap_score=result.market_cap_score,
                 is_excluded=result.is_excluded,
                 exclusion_reason=result.exclusion_reason,
             )

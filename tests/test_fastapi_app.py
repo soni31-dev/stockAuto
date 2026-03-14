@@ -119,8 +119,8 @@ class TestStubRoutes:
         assert "count" in data
 
     @pytest.mark.asyncio
-    async def test_trades_stub(self, client):
-        """GET /api/v1/trades should return valid stub response."""
+    async def test_trades_endpoint(self, client):
+        """GET /api/v1/trades should return paginated trade response."""
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             response = await ac.get("/api/v1/trades")
@@ -128,18 +128,18 @@ class TestStubRoutes:
         assert response.status_code == 200
         data = response.json()
         assert "trades" in data
-        assert "count" in data
+        assert "total_count" in data
 
     @pytest.mark.asyncio
-    async def test_config_stub(self, client):
-        """GET /api/v1/config should return valid stub response."""
+    async def test_config_endpoint(self, client):
+        """GET /api/v1/config should return categories grouped response."""
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             response = await ac.get("/api/v1/config")
 
         assert response.status_code == 200
         data = response.json()
-        assert "config" in data
+        assert "categories" in data
 
     @pytest.mark.asyncio
     async def test_kill_switch_endpoint(self, client):

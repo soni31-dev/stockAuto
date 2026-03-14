@@ -22,8 +22,8 @@ class TestMarketRegimeConfig:
         config = MarketRegimeConfig.defaults()
         assert config.adx_trending_threshold == 25
         assert config.adx_ranging_threshold == 20
-        assert config.vwap_trending_max == 50.0
-        assert config.vwap_ranging_min == 70.0
+        assert config.vwap_trending_max == 0.50
+        assert config.vwap_ranging_min == 0.70
         assert config.atr_trending_max_multiplier == 1.5
         assert config.volatile_multiplier == 2.0
         assert config.persistence_checks == 2
@@ -41,16 +41,16 @@ class TestMarketRegimeConfig:
         config = MarketRegimeConfig(
             adx_trending_threshold=30,
             adx_ranging_threshold=15,
-            vwap_trending_max=45.0,
-            vwap_ranging_min=75.0,
+            vwap_trending_max=0.45,
+            vwap_ranging_min=0.75,
             atr_trending_max_multiplier=1.8,
             volatile_multiplier=2.5,
             persistence_checks=3,
         )
         assert config.adx_trending_threshold == 30
         assert config.adx_ranging_threshold == 15
-        assert config.vwap_trending_max == 45.0
-        assert config.vwap_ranging_min == 75.0
+        assert config.vwap_trending_max == 0.45
+        assert config.vwap_ranging_min == 0.75
         assert config.atr_trending_max_multiplier == 1.8
         assert config.volatile_multiplier == 2.5
         assert config.persistence_checks == 3
@@ -62,8 +62,8 @@ class TestMarketRegimeConfig:
         mock_rows = [
             MagicMock(parameter_name="regime_adx_trending_threshold", parameter_value="30", data_type="int"),
             MagicMock(parameter_name="regime_adx_ranging_threshold", parameter_value="18", data_type="int"),
-            MagicMock(parameter_name="regime_vwap_trending_max", parameter_value="45.0", data_type="float"),
-            MagicMock(parameter_name="regime_vwap_ranging_min", parameter_value="75.0", data_type="float"),
+            MagicMock(parameter_name="regime_vwap_trending_max", parameter_value="0.45", data_type="float"),
+            MagicMock(parameter_name="regime_vwap_ranging_min", parameter_value="0.75", data_type="float"),
             MagicMock(parameter_name="regime_atr_trending_max_multiplier", parameter_value="1.8", data_type="float"),
             MagicMock(parameter_name="regime_volatile_multiplier", parameter_value="2.5", data_type="float"),
             MagicMock(parameter_name="regime_persistence_checks", parameter_value="3", data_type="int"),
@@ -73,8 +73,8 @@ class TestMarketRegimeConfig:
         config = MarketRegimeConfig.from_database(mock_session)
         assert config.adx_trending_threshold == 30
         assert config.adx_ranging_threshold == 18
-        assert config.vwap_trending_max == 45.0
-        assert config.vwap_ranging_min == 75.0
+        assert config.vwap_trending_max == 0.45
+        assert config.vwap_ranging_min == 0.75
         assert config.atr_trending_max_multiplier == 1.8
         assert config.volatile_multiplier == 2.5
         assert config.persistence_checks == 3
@@ -150,7 +150,7 @@ class TestMarketRegimeResult:
             symbol="NIFTY50",
             regime=MarketRegime.TRENDING,
             adx_value=30.0,
-            vwap_consistency_pct=40.0,
+            vwap_consistency_pct=0.40,
             atr_value=100.0,
             atr_avg=80.0,
             is_confirmed=True,
@@ -160,7 +160,7 @@ class TestMarketRegimeResult:
         assert result.symbol == "NIFTY50"
         assert result.regime == MarketRegime.TRENDING
         assert result.adx_value == 30.0
-        assert result.vwap_consistency_pct == 40.0
+        assert result.vwap_consistency_pct == 0.40
         assert result.atr_value == 100.0
         assert result.atr_avg == 80.0
         assert result.is_confirmed is True
@@ -219,7 +219,7 @@ class TestClassifyRaw:
         classifier = MarketRegimeClassifier()
         # ADX > 25 (trending) but ATR > 2.0x avg — VOLATILE wins
         result = classifier.classify_raw(
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=250.0, atr_avg=100.0,
         )
         assert result == MarketRegime.VOLATILE
@@ -230,7 +230,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=15.0, vwap_consistency_pct=80.0,
+            adx_value=15.0, vwap_consistency_pct=0.80,
             atr_value=200.0, atr_avg=100.0,
         )
         # ATR = 2.0 * avg exactly — not > 2.0x, should be RANGING (ADX<20, VWAP>70)
@@ -242,7 +242,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result == MarketRegime.TRENDING
@@ -254,7 +254,7 @@ class TestClassifyRaw:
         classifier = MarketRegimeClassifier()
         # ADX > 25, VWAP < 50, but ATR >= 1.5x avg — NOT trending
         result = classifier.classify_raw(
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=160.0, atr_avg=100.0,
         )
         assert result != MarketRegime.TRENDING
@@ -265,7 +265,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=25.0, vwap_consistency_pct=40.0,
+            adx_value=25.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result != MarketRegime.TRENDING
@@ -276,7 +276,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=15.0, vwap_consistency_pct=80.0,
+            adx_value=15.0, vwap_consistency_pct=0.80,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result == MarketRegime.RANGING
@@ -287,7 +287,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=20.0, vwap_consistency_pct=80.0,
+            adx_value=20.0, vwap_consistency_pct=0.80,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result != MarketRegime.RANGING
@@ -298,7 +298,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=15.0, vwap_consistency_pct=70.0,
+            adx_value=15.0, vwap_consistency_pct=0.70,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result != MarketRegime.RANGING
@@ -310,7 +310,7 @@ class TestClassifyRaw:
         classifier = MarketRegimeClassifier()
         # ADX=22 (not trending, not ranging), VWAP=60% (middle ground)
         result = classifier.classify_raw(
-            adx_value=22.0, vwap_consistency_pct=60.0,
+            adx_value=22.0, vwap_consistency_pct=0.60,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result == MarketRegime.NEUTRAL
@@ -321,7 +321,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=None, vwap_consistency_pct=80.0,
+            adx_value=None, vwap_consistency_pct=0.80,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result == MarketRegime.NEUTRAL
@@ -343,7 +343,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=None, atr_avg=80.0,
         )
         assert result == MarketRegime.NEUTRAL
@@ -354,7 +354,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=None,
         )
         assert result == MarketRegime.NEUTRAL
@@ -377,7 +377,7 @@ class TestClassifyRaw:
         classifier = MarketRegimeClassifier()
         # Trending conditions met BUT ATR > 2.0x avg
         result = classifier.classify_raw(
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=210.0, atr_avg=100.0,
         )
         assert result == MarketRegime.VOLATILE
@@ -389,7 +389,7 @@ class TestClassifyRaw:
         classifier = MarketRegimeClassifier()
         # Ranging conditions met BUT ATR > 2.0x avg
         result = classifier.classify_raw(
-            adx_value=15.0, vwap_consistency_pct=80.0,
+            adx_value=15.0, vwap_consistency_pct=0.80,
             atr_value=210.0, atr_avg=100.0,
         )
         assert result == MarketRegime.VOLATILE
@@ -400,7 +400,7 @@ class TestClassifyRaw:
 
         classifier = MarketRegimeClassifier()
         result = classifier.classify_raw(
-            adx_value=22.0, vwap_consistency_pct=60.0,
+            adx_value=22.0, vwap_consistency_pct=0.60,
             atr_value=0.0, atr_avg=0.0,
         )
         assert result == MarketRegime.NEUTRAL
@@ -412,7 +412,7 @@ class TestClassifyRaw:
         classifier = MarketRegimeClassifier()
         # ADX > 25, VWAP < 50, ATR = 1.5 * avg exactly — NOT trending
         result = classifier.classify_raw(
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=150.0, atr_avg=100.0,
         )
         assert result != MarketRegime.TRENDING
@@ -428,8 +428,8 @@ class TestClassifyRaw:
         config = MarketRegimeConfig(
             adx_trending_threshold=30,
             adx_ranging_threshold=15,
-            vwap_trending_max=45.0,
-            vwap_ranging_min=75.0,
+            vwap_trending_max=0.45,
+            vwap_ranging_min=0.75,
             atr_trending_max_multiplier=1.8,
             volatile_multiplier=2.5,
             persistence_checks=2,
@@ -437,7 +437,7 @@ class TestClassifyRaw:
         classifier = MarketRegimeClassifier(config)
         # ADX=28 would be trending with default 25, but not with threshold 30
         result = classifier.classify_raw(
-            adx_value=28.0, vwap_consistency_pct=40.0,
+            adx_value=28.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result == MarketRegime.NEUTRAL
@@ -456,7 +456,7 @@ class TestClassifyWithPersistence:
         classifier = MarketRegimeClassifier()
         result = classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result.regime == MarketRegime.TRENDING
@@ -471,7 +471,7 @@ class TestClassifyWithPersistence:
         # First check
         result1 = classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result1.consecutive_count == 1
@@ -480,7 +480,7 @@ class TestClassifyWithPersistence:
         # Second check — same regime, should confirm
         result2 = classifier.classify(
             symbol="NIFTY50",
-            adx_value=32.0, vwap_consistency_pct=45.0,
+            adx_value=32.0, vwap_consistency_pct=0.45,
             atr_value=105.0, atr_avg=82.0,
         )
         assert result2.regime == MarketRegime.TRENDING
@@ -495,19 +495,19 @@ class TestClassifyWithPersistence:
         # First: TRENDING
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         # Second: still TRENDING — confirmed
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         # Third: switch to RANGING — resets
         result = classifier.classify(
             symbol="NIFTY50",
-            adx_value=15.0, vwap_consistency_pct=80.0,
+            adx_value=15.0, vwap_consistency_pct=0.80,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result.regime == MarketRegime.RANGING
@@ -525,8 +525,8 @@ class TestClassifyWithPersistence:
         config = MarketRegimeConfig(
             adx_trending_threshold=25,
             adx_ranging_threshold=20,
-            vwap_trending_max=50.0,
-            vwap_ranging_min=70.0,
+            vwap_trending_max=0.50,
+            vwap_ranging_min=0.70,
             atr_trending_max_multiplier=1.5,
             volatile_multiplier=2.0,
             persistence_checks=1,
@@ -534,7 +534,7 @@ class TestClassifyWithPersistence:
         classifier = MarketRegimeClassifier(config)
         result = classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result.is_confirmed is True
@@ -548,19 +548,19 @@ class TestClassifyWithPersistence:
         # Symbol A: TRENDING
         classifier.classify(
             symbol="RELIANCE",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         # Symbol B: RANGING
         classifier.classify(
             symbol="TCS",
-            adx_value=15.0, vwap_consistency_pct=80.0,
+            adx_value=15.0, vwap_consistency_pct=0.80,
             atr_value=100.0, atr_avg=80.0,
         )
         # Symbol A: TRENDING again — should be count=2, confirmed
         result_a = classifier.classify(
             symbol="RELIANCE",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result_a.regime == MarketRegime.TRENDING
@@ -570,7 +570,7 @@ class TestClassifyWithPersistence:
         # Symbol B: RANGING again — should also be count=2, confirmed
         result_b = classifier.classify(
             symbol="TCS",
-            adx_value=15.0, vwap_consistency_pct=80.0,
+            adx_value=15.0, vwap_consistency_pct=0.80,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result_b.regime == MarketRegime.RANGING
@@ -584,12 +584,12 @@ class TestClassifyWithPersistence:
         classifier = MarketRegimeClassifier()
         result = classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.5, vwap_consistency_pct=42.3,
+            adx_value=30.5, vwap_consistency_pct=0.423,
             atr_value=105.7, atr_avg=82.1,
         )
         assert result.symbol == "NIFTY50"
         assert result.adx_value == 30.5
-        assert result.vwap_consistency_pct == 42.3
+        assert result.vwap_consistency_pct == 0.423
         assert result.atr_value == 105.7
         assert result.atr_avg == 82.1
         assert result.timestamp is not None
@@ -602,7 +602,7 @@ class TestClassifyWithPersistence:
         for i in range(5):
             result = classifier.classify(
                 symbol="NIFTY50",
-                adx_value=30.0, vwap_consistency_pct=40.0,
+                adx_value=30.0, vwap_consistency_pct=0.40,
                 atr_value=100.0, atr_avg=80.0,
             )
         assert result.consecutive_count == 5
@@ -625,12 +625,12 @@ class TestGetCurrentRegime:
         # Two trending checks → confirmed
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert classifier.get_current_regime("NIFTY50") == MarketRegime.TRENDING
@@ -642,7 +642,7 @@ class TestGetCurrentRegime:
         # One check only — not confirmed
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert classifier.get_current_regime("NIFTY50") == MarketRegime.NEUTRAL
@@ -655,12 +655,12 @@ class TestGetCurrentRegime:
         # Confirm TRENDING (2 checks)
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert classifier.get_current_regime("NIFTY50") == MarketRegime.TRENDING
@@ -668,7 +668,7 @@ class TestGetCurrentRegime:
         # One RANGING check — not yet confirmed
         result = classifier.classify(
             symbol="NIFTY50",
-            adx_value=15.0, vwap_consistency_pct=80.0,
+            adx_value=15.0, vwap_consistency_pct=0.80,
             atr_value=100.0, atr_avg=80.0,
         )
         assert result.regime == MarketRegime.RANGING
@@ -686,12 +686,12 @@ class TestResetPersistence:
         classifier = MarketRegimeClassifier()
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         classifier.classify(
             symbol="NIFTY50",
-            adx_value=30.0, vwap_consistency_pct=40.0,
+            adx_value=30.0, vwap_consistency_pct=0.40,
             atr_value=100.0, atr_avg=80.0,
         )
         assert classifier.get_current_regime("NIFTY50") == MarketRegime.TRENDING
@@ -706,12 +706,12 @@ class TestResetPersistence:
         for sym in ["A", "B"]:
             classifier.classify(
                 symbol=sym,
-                adx_value=30.0, vwap_consistency_pct=40.0,
+                adx_value=30.0, vwap_consistency_pct=0.40,
                 atr_value=100.0, atr_avg=80.0,
             )
             classifier.classify(
                 symbol=sym,
-                adx_value=30.0, vwap_consistency_pct=40.0,
+                adx_value=30.0, vwap_consistency_pct=0.40,
                 atr_value=100.0, atr_avg=80.0,
             )
 
@@ -740,14 +740,14 @@ class TestMarketRegimeLogModel:
             symbol="NIFTY50",
             regime="TRENDING",
             adx_value=30.0,
-            vwap_consistency_pct=40.0,
+            vwap_consistency_pct=0.40,
             atr_value=100.0,
             atr_avg=80.0,
         )
         assert log.symbol == "NIFTY50"
         assert log.regime == "TRENDING"
         assert log.adx_value == 30.0
-        assert log.vwap_consistency_pct == 40.0
+        assert log.vwap_consistency_pct == 0.40
         assert log.atr_value == 100.0
         assert log.atr_avg == 80.0
 
@@ -790,7 +790,7 @@ class TestLogRegimeChange:
             symbol="NIFTY50",
             regime=MarketRegime.TRENDING,
             adx_value=30.0,
-            vwap_consistency_pct=40.0,
+            vwap_consistency_pct=0.40,
             atr_value=100.0,
             atr_avg=80.0,
             is_confirmed=True,
@@ -803,7 +803,7 @@ class TestLogRegimeChange:
         assert added_obj.symbol == "NIFTY50"
         assert added_obj.regime == "TRENDING"
         assert added_obj.adx_value == 30.0
-        assert added_obj.vwap_consistency_pct == 40.0
+        assert added_obj.vwap_consistency_pct == 0.40
         assert added_obj.atr_value == 100.0
         assert added_obj.atr_avg == 80.0
 
@@ -848,7 +848,7 @@ class TestFormatRegimeAlert:
             symbol="NIFTY50",
             regime=MarketRegime.TRENDING,
             adx_value=30.5,
-            vwap_consistency_pct=42.3,
+            vwap_consistency_pct=0.423,
             atr_value=105.70,
             atr_avg=82.10,
             is_confirmed=True,

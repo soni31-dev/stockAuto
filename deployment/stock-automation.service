@@ -1,0 +1,42 @@
+# systemd service file for stock_Automation
+# Story 16.4: Deployment Automation
+#
+# Install: sudo cp deployment/stock-automation.service /etc/systemd/system/
+# Enable: sudo systemctl enable stock-automation
+# Start: sudo systemctl start stock-automation
+
+[Unit]
+Description=Stock Automation Trading System
+After=network.target postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=trading
+Group=trading
+WorkingDirectory=/opt/stock_automation
+Environment=PATH=/opt/stock_automation/venv/bin:/usr/local/bin:/usr/bin
+ExecStart=/opt/stock_automation/venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 2
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Auto-restart on crash (watchdog)
+Restart=always
+RestartSec=5
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+# Watchdog: restart if no response within 30s
+WatchdogSec=30
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=stock-automation
+
+# Security
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/stock_automation /tmp
+
+[Install]
+WantedBy=multi-user.target

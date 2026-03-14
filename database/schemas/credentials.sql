@@ -9,11 +9,11 @@ CREATE TABLE IF NOT EXISTS credentials (
     api_secret_encrypted TEXT NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    is_active BOOLEAN DEFAULT TRUE,
-
-    -- Ensure only one active credential per broker
-    CONSTRAINT unique_active_broker UNIQUE(broker_name, is_active)
+    is_active BOOLEAN DEFAULT TRUE
 );
+
+-- Ensure only one active credential per broker (partial unique index)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_broker ON credentials(broker_name) WHERE is_active = TRUE;
 
 -- Index for fast broker lookups
 CREATE INDEX IF NOT EXISTS idx_credentials_broker ON credentials(broker_name);

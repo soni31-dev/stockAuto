@@ -90,7 +90,9 @@ class RSICalculator:
 
         rsi_values: list[float] = []
 
-        if avg_loss == 0:
+        if avg_gain == 0 and avg_loss == 0:
+            rsi_values.append(50.0)
+        elif avg_loss == 0:
             rsi_values.append(100.0)
         else:
             rs = avg_gain / avg_loss
@@ -99,7 +101,10 @@ class RSICalculator:
         for i in range(period, len(changes)):
             avg_gain = (avg_gain * (period - 1) + gains[i]) / period
             avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-            if avg_loss == 0:
+            if avg_gain == 0 and avg_loss == 0:
+                rsi_values.append(50.0)
+                continue
+            elif avg_loss == 0:
                 rsi_values.append(100.0)
             else:
                 rs = avg_gain / avg_loss

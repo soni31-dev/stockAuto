@@ -6,9 +6,14 @@
 -- but these seed entries ensure the parameters exist in system_config with proper metadata
 -- for validation (data_type, min_value, max_value, default_value).
 --
--- NOTE: Some of these parameters may already exist from system_config.sql seeds
--- (e.g., risk_per_trade_pct, max_open_positions). The ON CONFLICT clause
--- ensures no duplicates and does not modify existing values.
+-- NOTE: Parameters below also exist in risk_config.sql with category='risk'.
+-- These per_account entries are inserted only if risk_config.sql has not already
+-- seeded them. The ON CONFLICT DO NOTHING ensures first-seeded values win.
+-- Overlapping parameters: risk_per_trade_pct, max_open_positions,
+-- daily_loss_limit_pct, max_symbol_allocation_pct, sl_atr_multiplier_5m,
+-- sl_atr_multiplier_15m, sl_atr_multiplier_1h, trailing_sl_activation_r,
+-- trailing_sl_lock_pct, trailing_sl_modification_threshold_pct,
+-- new_trade_cutoff_time, auto_squareoff_time, auto_squareoff_warning_minutes.
 
 INSERT INTO system_config (parameter_name, parameter_value, data_type, category, min_value, max_value, default_value, description, is_editable)
 VALUES

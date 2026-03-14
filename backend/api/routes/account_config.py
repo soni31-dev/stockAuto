@@ -107,11 +107,16 @@ async def update_account_config(
         )
 
     # Validate range
-    if numeric_val is not None and min_value is not None and max_value is not None:
-        if numeric_val < float(min_value) or numeric_val > float(max_value):
+    if numeric_val is not None:
+        if min_value is not None and numeric_val < float(min_value):
             raise HTTPException(
                 status_code=400,
-                detail=f"Value {numeric_val} out of range [{float(min_value)}, {float(max_value)}]",
+                detail=f"Value {numeric_val} below minimum {min_value}",
+            )
+        if max_value is not None and numeric_val > float(max_value):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Value {numeric_val} above maximum {max_value}",
             )
 
     # Upsert: check if override exists

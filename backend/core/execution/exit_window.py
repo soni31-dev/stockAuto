@@ -67,12 +67,12 @@ class ExitWindowConfig:
             windows=tuple(sorted(window_map.items(), key=lambda x: x[1]))
         )
 
-    def get_window_minutes(self, timeframe: str) -> int:
-        """Get max duration in minutes for a timeframe. Returns 0 for unknown."""
+    def get_window_minutes(self, timeframe: str) -> int | None:
+        """Get max duration in minutes for a timeframe. Returns None for unknown."""
         for tf, minutes in self.windows:
             if tf == timeframe:
                 return minutes
-        return 0
+        return None
 
 
 @dataclass(frozen=True)
@@ -110,6 +110,21 @@ class ExitWindowChecker:
         """
         window_minutes = self.config.get_window_minutes(timeframe)
         elapsed_minutes = (current_time - entry_time).total_seconds() / 60
+
+        if window_minutes is None:
+            logger.warning(
+                "Unknown timeframe '%s' for symbol %s — not eligible for exit",
+                timeframe,
+                symbol,
+            )
+            return ExitWindowResult(
+                symbol=symbol,
+                timeframe=timeframe,
+                eligible=False,
+                exit_reason="UNKNOWN_TIMEFRAME",
+                elapsed_minutes=elapsed_minutes,
+                window_minutes=0,
+            )
 
         if elapsed_minutes > window_minutes:
             return ExitWindowResult(

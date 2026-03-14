@@ -107,84 +107,84 @@ development_status:
   6-5-regime-based-pattern-filtering: done
   epic-6-retrospective: optional
 
-  epic-7: in-progress
+  epic-7: done
   7-1-relative-strength-calculation-vs-nifty-50: done
   7-2-liquidity-filter-minimum-average-daily-volume: done
-  7-3-atr-volatility-filter-minimum-daily-range: backlog
-  7-4-market-cap-classification-and-filter: backlog
-  7-5-final-watchlist-scoring-and-daily-selection: backlog
+  7-3-atr-volatility-filter-minimum-daily-range: done
+  7-4-market-cap-classification-and-filter: done
+  7-5-final-watchlist-scoring-and-daily-selection: done
   epic-7-retrospective: optional
 
-  epic-8: backlog
-  8-1-nse-fii-dii-data-scraper: backlog
-  8-2-fii-dii-bias-classification-consecutive-days-analysis: backlog
-  8-3-fii-dii-confidence-score-adjustment: backlog
+  epic-8: done
+  8-1-nse-fii-dii-data-scraper: done
+  8-2-fii-dii-bias-classification-consecutive-days-analysis: done
+  8-3-fii-dii-confidence-score-adjustment: done
   epic-8-retrospective: optional
 
-  epic-9: backlog
-  9-1-ema-gradient-scoring-25-pts-max: backlog
-  9-2-vwap-with-1sd-and-2sd-bands: backlog
-  9-3-vwap-pullback-detection-with-s-r-confluence-bonus: backlog
+  epic-9: done
+  9-1-ema-gradient-scoring-25-pts-max: done
+  9-2-vwap-with-1sd-and-2sd-bands: done
+  9-3-vwap-pullback-detection-with-s-r-confluence-bonus: done
   epic-9-retrospective: optional
 
-  epic-10: backlog
-  10-1-exit-priority-framework-implementation: backlog
-  10-2-1r-profit-detection-and-partial-exit: backlog
-  10-3-stop-loss-to-breakeven-after-partial-exit: backlog
-  10-4-atr-target-exit-timeframe-specific-multipliers: backlog
-  10-5-s-r-zone-exit-0-3-tolerance: backlog
-  10-6-dead-trade-exit-40-confidence-at-halfway-point: backlog
-  10-7-max-time-exit-with-2-candle-buffer: backlog
-  10-8-remaining-position-trailing-stop-after-partial-exit: backlog
+  epic-10: done
+  10-1-exit-priority-framework-implementation: done
+  10-2-1r-profit-detection-and-partial-exit: done
+  10-3-stop-loss-to-breakeven-after-partial-exit: done
+  10-4-atr-target-exit-timeframe-specific-multipliers: done
+  10-5-s-r-zone-exit-0-3-tolerance: done
+  10-6-dead-trade-exit-40-confidence-at-halfway-point: done
+  10-7-max-time-exit-with-2-candle-buffer: done
+  10-8-remaining-position-trailing-stop-after-partial-exit: done
   epic-10-retrospective: optional
 
-  epic-11: backlog
-  11-1-orb-range-capture-9-15-9-45-am-min-0-5-range: backlog
-  11-2-breakout-detection-with-volume-confirmation: backlog
-  11-3-orb-risk-management-sl-at-opposite-end-target-range-projected: backlog
+  epic-11: done
+  11-1-orb-range-capture-9-15-9-45-am-min-0-5-range: done
+  11-2-breakout-detection-with-volume-confirmation: done
+  11-3-orb-risk-management-sl-at-opposite-end-target-range-projected: done
   epic-11-retrospective: optional
 
-  epic-12: backlog
-  12-1-obi-calculation-from-5-level-depth: backlog
-  12-2-volume-delta-calculation-60-second-window: backlog
-  12-3-obi-gradient-scoring-0-3-15pts-max-30pts: backlog
-  12-4-large-order-detection-5-avg-size-5pts-bonus: backlog
-  12-5-momentum-death-exit-rsi-extreme-volume-delta-flip: backlog
+  epic-12: done
+  12-1-obi-calculation-from-5-level-depth: done
+  12-2-volume-delta-calculation-60-second-window: done
+  12-3-obi-gradient-scoring-0-3-15pts-max-30pts: done
+  12-4-large-order-detection-5-avg-size-5pts-bonus: done
+  12-5-momentum-death-exit-rsi-extreme-volume-delta-flip: done
   epic-12-retrospective: optional
 
-  epic-13: backlog
-  13-1-6-dimension-integration-with-final-weighting: backlog
-  13-2-rsi-gradient-scoring-50-60-optimal-15pts: backlog
-  13-3-macd-histogram-acceleration-scoring: backlog
-  13-4-s-r-vwap-combined-scoring-max-15pts-confluence-5: backlog
-  13-5-enhanced-volume-profile-with-recency-weighting: backlog
+  epic-13: done
+  13-1-6-dimension-integration-with-final-weighting: done
+  13-2-rsi-gradient-scoring-50-60-optimal-15pts: done
+  13-3-macd-histogram-acceleration-scoring: done
+  13-4-s-r-vwap-combined-scoring-max-15pts-confluence-5: done
+  13-5-enhanced-volume-profile-with-recency-weighting: done
   epic-13-retrospective: optional
 
-  epic-14: backlog
-  14-1-real-time-positions-table-with-websocket-updates-jwt-authentication: backlog
-  14-2-confidence-breakdown-visualization: backlog
-  14-3-configuration-panel-with-150-parameters: backlog
-  14-4-trade-history-with-pagination-and-filters-system-status-monitoring: backlog
-  14-5-emergency-kill-switch-prominence: backlog
-  14-6-event-calendar-dashboard-ui-integration: backlog
-  14-7-backtesting-ui-with-job-configuration-and-results: backlog
+  epic-14: done
+  14-1-real-time-positions-table-with-websocket-updates-jwt-authentication: done
+  14-2-confidence-breakdown-visualization: done
+  14-3-configuration-panel-with-150-parameters: done
+  14-4-trade-history-with-pagination-and-filters-system-status-monitoring: done
+  14-5-emergency-kill-switch-prominence: done
+  14-6-event-calendar-dashboard-ui-integration: done
+  14-7-backtesting-ui-with-job-configuration-and-results: done
   epic-14-retrospective: optional
 
-  epic-15: backlog
-  15-1-historical-data-loader-with-candle-reconstruction: backlog
-  15-2-frozen-logic-engine-with-zero-lookahead-bias: backlog
-  15-3-performance-metrics-and-per-pattern-analysis: backlog
+  epic-15: done
+  15-1-historical-data-loader-with-candle-reconstruction: done
+  15-2-frozen-logic-engine-with-zero-lookahead-bias: done
+  15-3-performance-metrics-and-per-pattern-analysis: done
   epic-15-retrospective: optional
 
-  epic-16: backlog
-  16-1-5-year-audit-trail-with-immutable-logs: backlog
-  16-2-production-error-handling-with-auto-recovery: backlog
-  16-3-security-hardening-encryption-ssh-firewall-ssl: backlog
-  16-4-deployment-automation-with-runbooks: backlog
+  epic-16: done
+  16-1-5-year-audit-trail-with-immutable-logs: done
+  16-2-production-error-handling-with-auto-recovery: done
+  16-3-security-hardening-encryption-ssh-firewall-ssl: done
+  16-4-deployment-automation-with-runbooks: done
   epic-16-retrospective: optional
 
-  epic-17: backlog
-  17-1-paper-trading-mode-with-realistic-fills-and-slippage: backlog
-  17-2-performance-tracking-against-5-success-criteria: backlog
-  17-3-gradual-capital-deployment-20-40-70-100: backlog
+  epic-17: done
+  17-1-paper-trading-mode-with-realistic-fills-and-slippage: done
+  17-2-performance-tracking-against-5-success-criteria: done
+  17-3-gradual-capital-deployment-20-40-70-100: done
   epic-17-retrospective: optional

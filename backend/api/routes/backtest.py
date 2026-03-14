@@ -1,0 +1,250 @@
+"""Backtest job CRUD endpoints.
+
+Story 14.7: Backtesting UI with Job Configuration and Results
+Story 15.1: Historical Data Loader integration
+"""
+
+import logging
+from datetime import date
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.api.dependencies import get_current_user, get_db
+from backend.database import get_async_session
+from backend.models.backtest_job import BacktestJob
+from backend.schemas.backtest import (
+    BacktestJobListResponse,
+    BacktestJobResponse,
+    BacktestRunRequest,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/backtest", tags=["backtest"])
+
+
+def _job_to_response(job: BacktestJob) -> BacktestJobResponse:
+    """Convert BacktestJob ORM instance to response schema."""
+    return BacktestJobResponse(
+        id=str(job.id),
+        name=job.name,
+        status=job.status,
+        config=job.config or {},
+        results=job.results,
+        error_message=job.error_message,
+        created_at=job.created_at.isoformat() if job.created_at else "",
+        completed_at=job.completed_at.isoformat() if job.completed_at else None,
+    )
+
+
+@router.post("/run", response_model=BacktestJobResponse, status_code=201)
+async def run_backtest(
+    payload: BacktestRunRequest,
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create a new backtest job with PENDING status.
+
+    The actual execution is handled by the backtesting engine (Epic 15).
+    """
+    config = {
+        "start_date": str(payload.start_date),
+        "end_date": str(payload.end_date),
+        "initial_capital": payload.initial_capital,
+        "symbols": payload.symbols,
+        "confidence_threshold": payload.confidence_threshold,
+        "max_positions": payload.max_positions,
+        "risk_per_trade": payload.risk_per_trade,
+        "pattern_filters": payload.pattern_filters,
+    }
+
+    job = BacktestJob(name=payload.name, config=config)
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+
+    logger.info("Backtest job created: %s (id=%s)", job.name, job.id)
+    return _job_to_response(job)
+
+
+@router.get("", response_model=BacktestJobListResponse)
+async def list_backtest_jobs(
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List all backtest jobs ordered by creation date (newest first)."""
+    query = select(BacktestJob).order_by(BacktestJob.created_at.desc())
+    result = await db.execute(query)
+    jobs = result.scalars().all()
+
+    return BacktestJobListResponse(
+        jobs=[_job_to_response(j) for j in jobs],
+        count=len(jobs),
+    )
+
+
+@router.get("/{job_id}", response_model=BacktestJobResponse)
+async def get_backtest_job(
+    job_id: str,
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get a single backtest job by ID."""
+    result = await db.execute(
+        select(BacktestJob).where(BacktestJob.id == job_id)
+    )
+    job = result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Backtest job not found")
+
+    return _job_to_response(job)
+
+
+@router.delete("/{job_id}", status_code=200)
+async def delete_backtest_job(
+    job_id: str,
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a backtest job."""
+    result = await db.execute(
+        select(BacktestJob).where(BacktestJob.id == job_id)
+    )
+    job = result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Backtest job not found")
+
+    await db.delete(job)
+    await db.commit()
+
+    logger.info("Backtest job deleted: %s (id=%s)", job.name, job.id)
+    return {"detail": "Backtest job deleted"}
+
+
+async def _run_backtest_task(job_id: str) -> None:
+    """Background task to load historical data and run backtest engine."""
+    from backend.core.backtest_engine import (
+        BacktestConfig,
+        FrozenBacktestEngine,
+        save_backtest_trades,
+    )
+    from backend.services.historical_data_loader import load_historical_data
+
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(BacktestJob).where(BacktestJob.id == job_id)
+        )
+        job = result.scalar_one_or_none()
+        if not job:
+            return
+
+        try:
+            job.status = "RUNNING"
+            await db.commit()
+
+            config = job.config or {}
+            symbols = config.get("symbols", [])
+            start_date = date.fromisoformat(config.get("start_date", "2024-01-01"))
+            end_date = date.fromisoformat(config.get("end_date", "2024-01-31"))
+
+            # Load historical data (Story 15.1)
+            historical_data = await load_historical_data(
+                db=db,
+                symbols=symbols,
+                start_date=start_date,
+                end_date=end_date,
+                fyers_client=None,
+            )
+
+            # Run frozen backtest engine (Story 15.2)
+            bt_config = BacktestConfig(
+                job_id=job_id,
+                initial_capital=config.get("initial_capital", 100000),
+                risk_per_trade=config.get("risk_per_trade", 1.0),
+                max_positions=config.get("max_positions", 3),
+                confidence_threshold=config.get("confidence_threshold", 65),
+                pattern_filters=config.get("pattern_filters", []),
+            )
+            engine = FrozenBacktestEngine(bt_config)
+            bt_result = await engine.run(historical_data)
+
+            # Save trades to database
+            await save_backtest_trades(db, job_id, bt_result.trades)
+
+            # Compute comprehensive metrics (Story 15.3)
+            from backend.core.backtest_metrics import compute_backtest_metrics
+            from datetime import datetime as dt, timezone as tz
+
+            metrics = compute_backtest_metrics(
+                trades=bt_result.trades,
+                equity_curve=engine.equity_curve,
+                initial_capital=config.get("initial_capital", 100000),
+            )
+
+            job.status = "COMPLETED"
+            job.completed_at = dt.now(tz.utc)
+            job.results = metrics
+            await db.commit()
+
+        except Exception as exc:
+            logger.exception("Backtest job %s failed", job_id)
+            job.status = "FAILED"
+            job.error_message = str(exc)
+            await db.commit()
+
+
+@router.post("/{job_id}/start", response_model=BacktestJobResponse)
+async def start_backtest(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Start execution of a PENDING backtest job."""
+    result = await db.execute(
+        select(BacktestJob).where(BacktestJob.id == job_id)
+    )
+    job = result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Backtest job not found")
+    if job.status != "PENDING":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Job is {job.status}, only PENDING jobs can be started",
+        )
+
+    background_tasks.add_task(_run_backtest_task, job_id)
+    logger.info("Backtest job started: %s (id=%s)", job.name, job.id)
+    return _job_to_response(job)
+
+
+@router.get("/{job_id}/results")
+async def get_backtest_results(
+    job_id: str,
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get detailed backtest results including per-pattern and per-timeframe stats.
+
+    Story 15.3: Performance Metrics and Per-Pattern Analysis
+    """
+    result = await db.execute(
+        select(BacktestJob).where(BacktestJob.id == job_id)
+    )
+    job = result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Backtest job not found")
+    if job.status != "COMPLETED":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Job is {job.status}, results only available for COMPLETED jobs",
+        )
+
+    return {
+        "job_id": str(job.id),
+        "name": job.name,
+        "config": job.config,
+        "results": job.results,
+    }

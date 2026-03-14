@@ -63,6 +63,10 @@ _DB_PARAM_MAP: dict[str, str] = {
     "confidence_min_threshold": "min_confidence",
     "confidence_high_threshold": "high_threshold",
     "confidence_position_size_bonus": "position_size_bonus",
+    "confidence_rsi_optimal_min": "rsi_optimal_min",
+    "confidence_rsi_optimal_max": "rsi_optimal_max",
+    "confidence_rsi_optimal_points": "rsi_optimal_points",
+    "confidence_macd_bullish_points": "macd_bullish_points",
 }
 
 
@@ -77,6 +81,10 @@ class ConfidenceConfig:
     min_confidence: int = DEFAULT_MIN_CONFIDENCE
     high_threshold: int = DEFAULT_HIGH_CONFIDENCE
     position_size_bonus: float = DEFAULT_POSITION_SIZE_BONUS
+    rsi_optimal_min: float = 40.0
+    rsi_optimal_max: float = 60.0
+    rsi_optimal_points: int = 10
+    macd_bullish_points: int = 10
 
     @classmethod
     def defaults(cls) -> "ConfidenceConfig":
@@ -110,6 +118,10 @@ class ConfidenceConfig:
         min_conf = DEFAULT_MIN_CONFIDENCE
         high_thresh = DEFAULT_HIGH_CONFIDENCE
         pos_bonus = DEFAULT_POSITION_SIZE_BONUS
+        rsi_optimal_min = 40.0
+        rsi_optimal_max = 60.0
+        rsi_optimal_points = 10
+        macd_bullish_points = 10
 
         for row in result:
             field = _DB_PARAM_MAP.get(row.parameter_name)
@@ -124,6 +136,14 @@ class ConfidenceConfig:
                 high_thresh = int(row.parameter_value)
             elif field == "position_size_bonus":
                 pos_bonus = float(row.parameter_value)
+            elif field == "rsi_optimal_min":
+                rsi_optimal_min = float(row.parameter_value)
+            elif field == "rsi_optimal_max":
+                rsi_optimal_max = float(row.parameter_value)
+            elif field == "rsi_optimal_points":
+                rsi_optimal_points = int(row.parameter_value)
+            elif field == "macd_bullish_points":
+                macd_bullish_points = int(row.parameter_value)
             elif field.startswith("pattern_"):
                 key = field.replace("pattern_", "")
                 pattern_map[key] = int(row.parameter_value)
@@ -159,6 +179,10 @@ class ConfidenceConfig:
             min_confidence=min_conf,
             high_threshold=high_thresh,
             position_size_bonus=pos_bonus,
+            rsi_optimal_min=rsi_optimal_min,
+            rsi_optimal_max=rsi_optimal_max,
+            rsi_optimal_points=rsi_optimal_points,
+            macd_bullish_points=macd_bullish_points,
         )
 
     def get_pattern_score(self, pattern_type: str) -> int:
@@ -324,19 +348,19 @@ class BaseConfidenceScorer:
         return 1.0
 
     def score_rsi(self, rsi_result: RSIResult | None) -> int:
-        """Score RSI neutral momentum. 40-60 = 10 points, else 0."""
+        """Score RSI neutral momentum. Optimal range = configured points, else 0."""
         if rsi_result is None or rsi_result.rsi_value is None:
             return 0
-        if 40 <= rsi_result.rsi_value <= 60:
-            return 10
+        if self.config.rsi_optimal_min <= rsi_result.rsi_value <= self.config.rsi_optimal_max:
+            return self.config.rsi_optimal_points
         return 0
 
     def score_macd(self, macd_result: MACDResult | None) -> int:
-        """Score MACD histogram direction. Increasing = 10, else 0."""
+        """Score MACD histogram direction. Increasing = configured points, else 0."""
         if macd_result is None:
             return 0
         if macd_result.histogram_increasing:
-            return 10
+            return self.config.macd_bullish_points
         return 0
 
     def calculate(

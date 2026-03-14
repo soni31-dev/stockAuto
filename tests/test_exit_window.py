@@ -53,12 +53,12 @@ class TestExitWindowConfig:
         assert config.get_window_minutes("15m") == 60
         assert config.get_window_minutes("1h") == 240
 
-    def test_get_window_minutes_unknown_timeframe_returns_zero(self):
+    def test_get_window_minutes_unknown_timeframe_returns_none(self):
         from backend.core.execution.exit_window import ExitWindowConfig
 
         config = ExitWindowConfig.defaults()
-        assert config.get_window_minutes("1m") == 0
-        assert config.get_window_minutes("unknown") == 0
+        assert config.get_window_minutes("1m") is None
+        assert config.get_window_minutes("unknown") is None
 
     def test_custom_config(self):
         from backend.core.execution.exit_window import ExitWindowConfig
@@ -272,16 +272,16 @@ class TestCheckExitWindow:
         assert result.eligible is False
         assert result.elapsed_minutes == 15.0
 
-    def test_unknown_timeframe_zero_window_immediately_eligible(self):
-        """Unknown timeframe returns window=0, so position is immediately eligible."""
+    def test_unknown_timeframe_not_eligible(self):
+        """Unknown timeframe returns eligible=False to prevent accidental exits."""
         from backend.core.execution.exit_window import ExitWindowChecker
 
         checker = ExitWindowChecker()
         entry = datetime(2026, 3, 8, 10, 0)
         current = datetime(2026, 3, 8, 10, 0, 1)  # 1 second later
         result = checker.check_exit_window("RELIANCE", "1m", entry, current)
-        assert result.eligible is True
-        assert result.exit_reason == "MAX_TIME_EXIT"
+        assert result.eligible is False
+        assert result.exit_reason == "UNKNOWN_TIMEFRAME"
         assert result.window_minutes == 0
 
     def test_negative_elapsed_time_not_eligible(self):

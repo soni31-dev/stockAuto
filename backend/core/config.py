@@ -4,8 +4,10 @@ Loads from config/.env file with type-safe validation.
 """
 
 import logging
+import secrets
 from functools import lru_cache
 from typing import Optional
+from urllib.parse import quote_plus
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings
@@ -82,15 +84,22 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"Required settings missing for production: {', '.join(missing)}"
                 )
+        # Auto-generate JWT secret in non-production if empty
+        if not self.jwt_secret_key:
+            self.jwt_secret_key = secrets.token_hex(32)
+            logger.warning(
+                "JWT_SECRET_KEY was empty; auto-generated a random dev secret. "
+                "Set JWT_SECRET_KEY explicitly in production."
+            )
         return self
 
     @property
     def database_url(self) -> str:
-        return f"postgresql+asyncpg://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}"
+        return f"postgresql+asyncpg://{self.db_user}:{quote_plus(self.db_password)}@{self.db_host}:{self.db_port}/{self.db_name}"
 
     @property
     def database_url_sync(self) -> str:
-        return f"postgresql://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}"
+        return f"postgresql://{self.db_user}:{quote_plus(self.db_password)}@{self.db_host}:{self.db_port}/{self.db_name}"
 
 
 @lru_cache

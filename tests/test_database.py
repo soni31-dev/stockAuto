@@ -18,7 +18,7 @@ async def db_connection() -> AsyncGenerator[asyncpg.Connection, None]:
         port=int(os.getenv("DB_PORT", "5432")),
         database=os.getenv("DB_NAME", "stock_automation"),
         user=os.getenv("DB_USER", "trading_user"),
-        password=os.getenv("DB_PASSWORD", "StockAuto2026!")
+        password=os.getenv("DB_PASSWORD", "test_password_only")
     )
     yield connection
     await connection.close()
@@ -32,7 +32,7 @@ async def test_database_connection():
         port=int(os.getenv("DB_PORT", "5432")),
         database=os.getenv("DB_NAME", "stock_automation"),
         user=os.getenv("DB_USER", "trading_user"),
-        password=os.getenv("DB_PASSWORD", "StockAuto2026!")
+        password=os.getenv("DB_PASSWORD", "test_password_only")
     )
     version = await conn.fetchval("SELECT version()")
     assert "PostgreSQL" in version

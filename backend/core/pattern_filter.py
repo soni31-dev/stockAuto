@@ -164,7 +164,30 @@ class RegimePatternFilter:
                 reason=None,
             )
 
-        # Unrecognized pattern — allow with warning
+        # VOLATILE — unrecognized patterns must be blocked
+        if pattern_type is None and regime == MarketRegime.VOLATILE:
+            reason = (
+                "Unrecognized pattern not allowed in VOLATILE regime: "
+                f"{pattern.name}"
+            )
+            logger.info(
+                "REGIME_PATTERN_MISMATCH: %s type=UNRECOGNIZED regime=%s — %s",
+                pattern.name,
+                regime_value,
+                reason,
+            )
+            self._filter_stats[regime_value] = (
+                self._filter_stats.get(regime_value, 0) + 1
+            )
+            return PatternFilterResult(
+                pattern_name=pattern.name,
+                pattern_type=None,
+                regime=regime_value,
+                allowed=False,
+                reason="UNRECOGNIZED_PATTERN_IN_VOLATILE",
+            )
+
+        # Unrecognized pattern in non-VOLATILE regime — allow with warning
         if pattern_type is None:
             logger.warning(
                 "Pattern not classified: %s, allowing by default", pattern.name

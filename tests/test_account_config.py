@@ -577,8 +577,8 @@ class TestAccountConfigPatchEndpoint:
 class TestSharedConfigEndpoint:
     """3.6: Test that existing shared config endpoint still works unchanged."""
 
-    def test_shared_config_endpoint_unchanged(self):
-        """GET /api/v1/config still returns the stub response."""
+    def test_shared_config_endpoint_returns_categories(self):
+        """GET /api/v1/config returns categories grouped response."""
         from fastapi.testclient import TestClient
         from backend.main import app
         from backend.api.auth import create_access_token
@@ -591,7 +591,8 @@ class TestSharedConfigEndpoint:
         )
         assert response.status_code == 200
         data = response.json()
-        assert data == {"config": {}, "editable": False}
+        assert "categories" in data
+        assert isinstance(data["categories"], dict)
 
 
 class TestAccountConfigSchemas:

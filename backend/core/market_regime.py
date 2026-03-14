@@ -14,8 +14,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ADX_TRENDING_THRESHOLD = 25
 DEFAULT_ADX_RANGING_THRESHOLD = 20
-DEFAULT_VWAP_TRENDING_MAX = 50.0
-DEFAULT_VWAP_RANGING_MIN = 70.0
+DEFAULT_VWAP_TRENDING_MAX = 0.50
+DEFAULT_VWAP_RANGING_MIN = 0.70
 DEFAULT_ATR_TRENDING_MAX_MULTIPLIER = 1.5
 DEFAULT_VOLATILE_MULTIPLIER = 2.0
 DEFAULT_PERSISTENCE_CHECKS = 2
@@ -251,7 +251,7 @@ def format_regime_alert(
 ) -> str:
     """Format a notification message for a regime change."""
     adx_str = f"{result.adx_value:.1f}" if result.adx_value is not None else "N/A"
-    vwap_str = f"{result.vwap_consistency_pct:.1f}%" if result.vwap_consistency_pct is not None else "N/A"
+    vwap_str = f"{result.vwap_consistency_pct * 100:.1f}%" if result.vwap_consistency_pct is not None else "N/A"
     atr_str = f"{result.atr_value:.2f}" if result.atr_value is not None else "N/A"
     atr_avg_str = f"{result.atr_avg:.2f}" if result.atr_avg is not None else "N/A"
 

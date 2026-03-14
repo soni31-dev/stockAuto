@@ -65,6 +65,18 @@
   --radius-2xl: calc(var(--radius) * 1.8);
 }
 
+/* P&L flash animations — Story 14.1 */
+@keyframes flash-green {
+  0%, 100% { background-color: transparent; }
+  50% { background-color: rgba(0, 200, 83, 0.3); }
+}
+@keyframes flash-red {
+  0%, 100% { background-color: transparent; }
+  50% { background-color: rgba(255, 23, 68, 0.3); }
+}
+.flash-profit { animation: flash-green 500ms ease-in-out; }
+.flash-loss { animation: flash-red 500ms ease-in-out; }
+
 @layer base {
   * {
     @apply border-border outline-ring/50;

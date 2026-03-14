@@ -22,7 +22,7 @@ def load_environment():
         os.environ.setdefault("DB_PORT", "5432")
         os.environ.setdefault("DB_NAME", "stock_automation")
         os.environ.setdefault("DB_USER", "trading_user")
-        os.environ.setdefault("DB_PASSWORD", "StockAuto2026!")
+        os.environ.setdefault("DB_PASSWORD", "test_password_only")
         os.environ.setdefault("ENVIRONMENT", "development")
 
 
@@ -51,7 +51,7 @@ async def db_connection():
         port=int(os.environ.get("DB_PORT", "5432")),
         database=os.environ.get("DB_NAME", "stock_automation"),
         user=os.environ.get("DB_USER", "trading_user"),
-        password=os.environ.get("DB_PASSWORD", "StockAuto2026!"),
+        password=os.environ.get("DB_PASSWORD", "test_password_only"),
     )
     yield conn
     await conn.close()

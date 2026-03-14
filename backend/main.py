@@ -8,7 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.api.auth import verify_token
-from backend.api.routes import account_auth, account_config, accounts, auth, config, events, positions, system, trades
+from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, paper_trading, positions, system, trades
+from backend.api.routes.positions import ws_router as positions_ws_router
 from backend.api.routes.system import trading_router
 from backend.database import close_engine
 from backend.utils.logging import setup_logging
@@ -46,7 +47,15 @@ app.include_router(accounts.router, prefix="/api/v1")
 app.include_router(account_auth.router, prefix="/api/v1")
 app.include_router(account_config.router, prefix="/api/v1")
 app.include_router(events.router, prefix="/api/v1")
+app.include_router(orb_ranges.router, prefix="/api/v1")
+app.include_router(backtest.router, prefix="/api/v1")
+app.include_router(audit.router, prefix="/api/v1")
+app.include_router(paper_trading.router, prefix="/api/v1")
+app.include_router(deployment.router, prefix="/api/v1")
 app.include_router(trading_router, prefix="/api/v1")
+
+# WebSocket routes (no /api/v1 prefix — WebSockets at root)
+app.include_router(positions_ws_router)
 
 
 @app.exception_handler(Exception)

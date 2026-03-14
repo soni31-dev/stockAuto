@@ -34,6 +34,8 @@ DEFAULT_SL_ATR_MULTIPLIER_1H = 2.0
 DEFAULT_TRAILING_SL_ACTIVATION_R = 1.0
 DEFAULT_TRAILING_SL_LOCK_PCT = 0.80
 DEFAULT_TRAILING_SL_MODIFICATION_THRESHOLD_PCT = 0.003
+DEFAULT_TRAILING_SL_TIGHTEN_R = 2.0
+DEFAULT_TRAILING_SL_TIGHTEN_LOCK_PCT = 0.90
 DEFAULT_NEW_TRADE_CUTOFF_TIME = "15:00"
 DEFAULT_AUTO_SQUAREOFF_TIME = "15:20"
 DEFAULT_AUTO_SQUAREOFF_WARNING_MINUTES = 10
@@ -71,6 +73,8 @@ _DB_PARAM_MAP: dict[str, tuple[str, bool]] = {
     "trailing_sl_activation_r": ("trailing_sl_activation_r", False),
     "trailing_sl_lock_pct": ("trailing_sl_lock_pct", False),
     "trailing_sl_modification_threshold_pct": ("trailing_sl_modification_threshold_pct", False),
+    "trailing_sl_tighten_r": ("trailing_sl_tighten_r", False),
+    "trailing_sl_tighten_lock_pct": ("trailing_sl_tighten_lock_pct", False),
     "new_trade_cutoff_time": ("new_trade_cutoff_time", False),
     "auto_squareoff_time": ("auto_squareoff_time", False),
     "auto_squareoff_warning_minutes": ("auto_squareoff_warning_minutes", False),
@@ -99,6 +103,8 @@ class RiskConfig:
     trailing_sl_activation_r: float = DEFAULT_TRAILING_SL_ACTIVATION_R
     trailing_sl_lock_pct: float = DEFAULT_TRAILING_SL_LOCK_PCT
     trailing_sl_modification_threshold_pct: float = DEFAULT_TRAILING_SL_MODIFICATION_THRESHOLD_PCT
+    trailing_sl_tighten_r: float = DEFAULT_TRAILING_SL_TIGHTEN_R
+    trailing_sl_tighten_lock_pct: float = DEFAULT_TRAILING_SL_TIGHTEN_LOCK_PCT
     new_trade_cutoff_time: str = DEFAULT_NEW_TRADE_CUTOFF_TIME
     auto_squareoff_time: str = DEFAULT_AUTO_SQUAREOFF_TIME
     auto_squareoff_warning_minutes: int = DEFAULT_AUTO_SQUAREOFF_WARNING_MINUTES
@@ -1107,8 +1113,17 @@ class RiskManager:
                 update_reason="NOT_ACTIVATED",
             )
 
+        # 2.4b Determine effective lock_pct (Story 10.8 tightening)
+        tighten_r = effective_config.trailing_sl_tighten_r
+        tightened = r_multiple >= Decimal(str(tighten_r))
+        if tightened:
+            effective_lock_pct = effective_config.trailing_sl_tighten_lock_pct
+        else:
+            effective_lock_pct = lock_pct
+        base_kwargs["lock_pct"] = effective_lock_pct
+
         # 2.6 Calculate new SL
-        lock = Decimal(str(lock_pct))
+        lock = Decimal(str(effective_lock_pct))
         if direction_upper == "LONG":
             new_sl = entry_price + (new_peak * lock)
         else:
@@ -1158,10 +1173,13 @@ class RiskManager:
             )
 
         # 2.9 All checks pass
+        update_reason = ""
+        if tightened:
+            update_reason = f"tightened at {r_multiple:.1f}R"
         return TrailingStopResult(
             **base_kwargs,
             should_update=True,
-            update_reason="",
+            update_reason=update_reason,
         )
 
     def evaluate_time_based_exit(
@@ -1210,7 +1228,8 @@ class RiskManager:
         current_t = current_time_ist.time()
 
         # Calculate warning time
-        squareoff_dt = datetime.combine(date.today(), squareoff_time)
+        today_date = current_time_ist.date()
+        squareoff_dt = datetime.combine(today_date, squareoff_time)
         warning_dt = squareoff_dt - timedelta(minutes=warning_min)
         warning_time = warning_dt.time()
 
@@ -1218,7 +1237,7 @@ class RiskManager:
         if current_t >= squareoff_time:
             minutes_to_squareoff = 0
         else:
-            current_dt = datetime.combine(date.today(), current_t)
+            current_dt = datetime.combine(today_date, current_t)
             diff = squareoff_dt - current_dt
             minutes_to_squareoff = int(diff.total_seconds() / 60)
 
@@ -1560,6 +1579,8 @@ async def audit_trailing_sl_event(
                 "peak_profit": str(trailing_result.peak_profit),
                 "r_multiple": str(trailing_result.r_multiple),
                 "unrealized_pnl": str(trailing_result.unrealized_pnl),
+                "lock_pct": str(trailing_result.lock_pct),
+                "tightened": str("tighten" in (trailing_result.update_reason or "").lower()),
                 "order_id": order_response.order_id,
                 "order_status": order_response.status,
             },

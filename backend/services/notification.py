@@ -132,25 +132,41 @@ class NotificationManager:
         self.discord = discord
 
     async def send_alert(self, message: str) -> None:
-        """Send critical alert to all channels."""
-        await self.telegram.send_alert(message)
+        """Send critical alert to all channels independently."""
+        tasks = [self.telegram.send_alert(message)]
         if self.discord:
-            await self.discord.send_alert(message)
+            tasks.append(self.discord.send_alert(message))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for i, result in enumerate(results):
+            if isinstance(result, Exception):
+                logger.warning("Notification channel %d failed in send_alert: %s", i, result)
 
     async def send_warning(self, message: str) -> None:
-        """Send warning to all channels."""
-        await self.telegram.send_warning(message)
+        """Send warning to all channels independently."""
+        tasks = [self.telegram.send_warning(message)]
         if self.discord:
-            await self.discord.send_warning(message)
+            tasks.append(self.discord.send_warning(message))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for i, result in enumerate(results):
+            if isinstance(result, Exception):
+                logger.warning("Notification channel %d failed in send_warning: %s", i, result)
 
     async def send_trade_alert(self, trade_data: dict) -> None:
-        """Send trade alert to all channels."""
-        await self.telegram.send_trade_alert(trade_data)
+        """Send trade alert to all channels independently."""
+        tasks = [self.telegram.send_trade_alert(trade_data)]
         if self.discord:
-            await self.discord.send_trade_alert(trade_data)
+            tasks.append(self.discord.send_trade_alert(trade_data))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for i, result in enumerate(results):
+            if isinstance(result, Exception):
+                logger.warning("Notification channel %d failed in send_trade_alert: %s", i, result)
 
     async def send_daily_summary(self, summary: dict) -> None:
-        """Send daily summary to all channels."""
-        await self.telegram.send_daily_summary(summary)
+        """Send daily summary to all channels independently."""
+        tasks = [self.telegram.send_daily_summary(summary)]
         if self.discord:
-            await self.discord.send_daily_summary(summary)
+            tasks.append(self.discord.send_daily_summary(summary))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for i, result in enumerate(results):
+            if isinstance(result, Exception):
+                logger.warning("Notification channel %d failed in send_daily_summary: %s", i, result)

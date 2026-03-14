@@ -90,7 +90,7 @@ class OrderWebSocketManager:
             return
 
         self._running = True
-        self._loop = asyncio.get_event_loop()
+        self._loop = asyncio.get_running_loop()
 
         self._ws_thread = threading.Thread(
             target=self._run_websocket,

@@ -8,6 +8,7 @@ Story 5.4: US Fed decision trading block (first 30 minutes).
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,7 +60,7 @@ class EventAdjustmentService:
         if a symbol is provided.
         """
         if today is None:
-            today = date.today()
+            today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
         query = (
             select(EventCalendar)
@@ -213,9 +214,9 @@ class EventAdjustmentService:
         datetime.now() assumes the server timezone matches IST.
         """
         if today is None:
-            today = date.today()
+            today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
         if current_time_ist is None:
-            current_time_ist = datetime.now()
+            current_time_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
 
         query = (
             select(EventCalendar)

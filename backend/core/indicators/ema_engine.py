@@ -142,6 +142,19 @@ class EMACalculator:
 
         Caches results by (symbol, timeframe, last_candle_timestamp).
         """
+        if not candles:
+            fast_period, slow_period = self.config.get_periods(timeframe)
+            return EMAResult(
+                symbol=symbol,
+                timeframe=timeframe,
+                fast_ema=None,
+                slow_ema=None,
+                fast_period=fast_period,
+                slow_period=slow_period,
+                price_above_fast=False,
+                price_above_slow=False,
+            )
+
         fast_period, slow_period = self.config.get_periods(timeframe)
         last_timestamp = candles[-1].timestamp
 

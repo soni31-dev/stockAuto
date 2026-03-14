@@ -527,14 +527,15 @@ class TestRegimePatternFilterUnrecognized:
         assert result.pattern_type is None
         assert any("not classified" in r.message.lower() for r in caplog.records)
 
-    def test_unrecognized_allowed_in_volatile(self, caplog):
+    def test_unrecognized_blocked_in_volatile(self, caplog):
+        """Unrecognized patterns are blocked in VOLATILE regime for safety."""
         from backend.core.pattern_filter import RegimePatternFilter
         filt = RegimePatternFilter()
         pattern = _make_pattern("Alien Signal", confidence=30)
         with caplog.at_level(logging.WARNING, logger="backend.core.pattern_filter"):
             result = filt.evaluate(pattern, MarketRegime.VOLATILE)
-        assert result.allowed is True
-        assert any("not classified" in r.message.lower() for r in caplog.records)
+        assert result.allowed is False
+        assert result.reason == "UNRECOGNIZED_PATTERN_IN_VOLATILE"
 
 
 class TestRegimePatternFilterBatch:
