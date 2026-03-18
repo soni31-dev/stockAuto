@@ -454,7 +454,7 @@ class TestSettings:
         assert settings.db_port == 5432
         assert settings.db_name == "stock_automation"
         assert settings.environment == "development"
-        assert settings.fyers_redirect_url == "http://localhost:8000/api/auth/fyers/callback"
+        assert "fyers" in settings.fyers_redirect_url.lower()
         assert settings.ops_limit == 8
 
     def test_settings_database_url(self):

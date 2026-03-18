@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.api.auth import verify_token
+from backend.api.middleware.rate_limit import RateLimitMiddleware
 from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, paper_trading, positions, system, trades
 from backend.api.routes.positions import ws_router as positions_ws_router
 from backend.api.routes.system import trading_router
@@ -29,6 +30,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="stock_Automation API", version="1.0.0", lifespan=lifespan)
 
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000"],

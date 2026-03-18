@@ -76,14 +76,17 @@ async def open_paper_position(
     confidence_score: float | None = None,
     pattern_name: str | None = None,
     is_liquid: bool = True,
+    simulate_latency: bool = True,
 ) -> PaperPosition:
     """Open a new paper trading position with simulated fill.
 
     The fill price includes realistic slippage and latency simulation.
+    Set simulate_latency=False for API/test contexts to avoid blocking.
     """
-    # Simulate fill latency
+    # Simulate fill latency (skippable for API calls)
     latency_ms = simulate_fill_latency()
-    await asyncio.sleep(latency_ms / 1000.0)
+    if simulate_latency:
+        await asyncio.sleep(latency_ms / 1000.0)
 
     # Calculate fill with slippage
     fill_price, slippage = calculate_slippage(price, direction, is_liquid)
@@ -121,6 +124,7 @@ async def close_paper_position(
     exit_price: float,
     exit_reason: str = "manual",
     is_liquid: bool = True,
+    simulate_latency: bool = True,
 ) -> PaperPosition | None:
     """Close a paper position with simulated exit fill."""
     result = await db.execute(
@@ -132,9 +136,10 @@ async def close_paper_position(
     if not position:
         return None
 
-    # Simulate exit fill
+    # Simulate exit fill (skippable for API calls)
     latency_ms = simulate_fill_latency()
-    await asyncio.sleep(latency_ms / 1000.0)
+    if simulate_latency:
+        await asyncio.sleep(latency_ms / 1000.0)
 
     # For exits, slippage works against us
     exit_direction = "SHORT" if position.direction == "LONG" else "LONG"

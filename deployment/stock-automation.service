@@ -25,8 +25,7 @@ RestartSec=5
 StartLimitBurst=5
 StartLimitIntervalSec=60
 
-# Watchdog: restart if no response within 30s
-WatchdogSec=30
+# Note: WatchdogSec removed — uvicorn does not support sd_notify
 
 # Logging
 StandardOutput=journal

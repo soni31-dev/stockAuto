@@ -81,7 +81,10 @@ class FrozenBacktestEngine:
 
         # Indicator buffers (per symbol) - only past data
         self._price_history: dict[str, list[float]] = {}
+        self._high_history: dict[str, list[float]] = {}
+        self._low_history: dict[str, list[float]] = {}
         self._volume_history: dict[str, list[int]] = {}
+        self._last_prices: dict[str, float] = {}  # Track last known price per symbol
 
     def _update_indicators(
         self, symbol: str, candle: dict[str, Any]
@@ -92,9 +95,13 @@ class FrozenBacktestEngine:
         Returns computed indicator values.
         """
         prices = self._price_history.setdefault(symbol, [])
+        highs = self._high_history.setdefault(symbol, [])
+        lows = self._low_history.setdefault(symbol, [])
         volumes = self._volume_history.setdefault(symbol, [])
 
         prices.append(candle["close"])
+        highs.append(candle["high"])
+        lows.append(candle["low"])
         volumes.append(candle["volume"])
 
         indicators: dict[str, Any] = {}
@@ -113,7 +120,7 @@ class FrozenBacktestEngine:
 
         # ATR (14-period)
         if len(prices) >= 15:
-            indicators["atr"] = self._atr(prices, 14)
+            indicators["atr"] = self._atr(prices, 14, highs=highs, lows=lows)
 
         # Volume average
         if len(volumes) >= 20:
@@ -155,13 +162,30 @@ class FrozenBacktestEngine:
         return 100.0 - (100.0 / (1.0 + rs))
 
     @staticmethod
-    def _atr(prices: list[float], period: int = 14) -> float:
-        """Calculate ATR approximation from close prices."""
+    def _atr(
+        prices: list[float],
+        period: int = 14,
+        highs: list[float] | None = None,
+        lows: list[float] | None = None,
+    ) -> float:
+        """Calculate Average True Range.
+
+        Uses true range (high-low, |high-prev_close|, |low-prev_close|)
+        when high/low data is available; falls back to close-to-close.
+        """
         if len(prices) < period + 1:
             return 0.0
         true_ranges = []
         for i in range(1, len(prices)):
-            true_ranges.append(abs(prices[i] - prices[i - 1]))
+            if highs and lows and len(highs) > i and len(lows) > i:
+                tr = max(
+                    highs[i] - lows[i],
+                    abs(highs[i] - prices[i - 1]),
+                    abs(lows[i] - prices[i - 1]),
+                )
+            else:
+                tr = abs(prices[i] - prices[i - 1])
+            true_ranges.append(tr)
         return sum(true_ranges[-period:]) / period
 
     def _evaluate_entry(
@@ -205,9 +229,15 @@ class FrozenBacktestEngine:
         elif vol_ratio >= 1.0:
             score += 5.0
 
-        # Price momentum (max 15)
-        if indicators["ema_9"] > indicators["ema_21"]:
-            score += 15.0
+        # EMA gradient steepness bonus (max 15) — different from alignment
+        ema_9 = indicators["ema_9"]
+        ema_21 = indicators["ema_21"]
+        if ema_21 > 0:
+            gradient = (ema_9 - ema_21) / ema_21 * 100
+            if gradient > 1.0:      # Strong upward gradient >1%
+                score += 15.0
+            elif gradient > 0.3:    # Moderate gradient
+                score += 8.0
 
         # Minimum confidence check
         if score < self.config.confidence_threshold:
@@ -263,7 +293,9 @@ class FrozenBacktestEngine:
 
             # Target: 3x ATR from entry
             atr = self._atr(
-                self._price_history.get(symbol, [current_price]), 14
+                self._price_history.get(symbol, [current_price]), 14,
+                highs=self._high_history.get(symbol),
+                lows=self._low_history.get(symbol),
             )
             target = pos.entry_price + (atr * 3)
             if current_price >= target and atr > 0:
@@ -323,11 +355,13 @@ class FrozenBacktestEngine:
         if new_pos:
             self.positions.append(new_pos)
 
-        # Track equity curve
+        # Update last known price for this symbol
+        self._last_prices[symbol] = candle["close"]
+
+        # Track equity curve — include ALL open positions using last known prices
         unrealized = sum(
-            (candle["close"] - p.entry_price) * p.quantity
+            (self._last_prices.get(p.symbol, p.entry_price) - p.entry_price) * p.quantity
             for p in self.positions
-            if p.symbol == symbol
         )
         current_equity = self.capital + unrealized
         if current_equity > self.peak_equity:

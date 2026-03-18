@@ -217,8 +217,11 @@ async def update_phase_pnl(
 
     await db.commit()
 
-    # Auto-revert check if phase becomes unprofitable and auto_revert is enabled
+    # Auto-revert if phase drawdown exceeds 5% of allocated capital
     if phase.auto_revert and not phase.is_profitable and phase.current_phase > 1:
-        # Only revert if significantly unprofitable (> -5% of phase P&L)
-        if phase.phase_pnl < -abs(phase.capital_pct * 100):  # rough threshold
+        # Revert threshold = 5% of the capital allocated to this phase
+        # e.g., Phase 1 (20% of 100K = 20K) → revert if P&L < -1000 (5% of 20K)
+        allocated_capital = 100000.0 * (phase.capital_pct / 100)  # approximate
+        revert_threshold = -(allocated_capital * 0.05)
+        if phase.phase_pnl < revert_threshold:
             await revert_phase(db, account_id, reason="auto_revert_unprofitable")

@@ -54,19 +54,36 @@ class RateLimiter:
     """In-memory sliding window rate limiter.
 
     Used for API endpoint protection (100 requests/minute default).
+    Evicts stale client entries to prevent unbounded memory growth.
     """
+
+    MAX_CLIENTS = 10000  # Max tracked clients before forced cleanup
 
     def __init__(self, max_requests: int = 100, window_seconds: int = 60):
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self._requests: dict[str, list[float]] = defaultdict(list)
 
+    def _cleanup_stale(self, now: float) -> None:
+        """Remove clients with no recent requests."""
+        cutoff = now - self.window_seconds
+        stale_keys = [
+            k for k, v in self._requests.items()
+            if not v or v[-1] < cutoff
+        ]
+        for k in stale_keys:
+            del self._requests[k]
+
     def is_allowed(self, client_id: str) -> bool:
         """Check if a request from client_id is within rate limits."""
         now = time.time()
         cutoff = now - self.window_seconds
 
-        # Clean old entries
+        # Periodic cleanup to prevent memory leak
+        if len(self._requests) > self.MAX_CLIENTS:
+            self._cleanup_stale(now)
+
+        # Clean old entries for this client
         self._requests[client_id] = [
             t for t in self._requests[client_id] if t > cutoff
         ]

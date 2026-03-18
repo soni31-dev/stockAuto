@@ -105,10 +105,13 @@ async def retry_with_backoff(
 class ErrorHandler:
     """Central error handling and recovery manager."""
 
+    MAX_ERROR_LOG = 1000  # Bounded error history
+
     def __init__(self, notification_func: Callable | None = None):
         self._notification_func = notification_func
-        self._error_log: list[ErrorContext] = []
-        self._account_errors: dict[int, list[ErrorContext]] = {}
+        from collections import deque
+        self._error_log: deque[ErrorContext] = deque(maxlen=self.MAX_ERROR_LOG)
+        self._account_errors: dict[int, deque[ErrorContext]] = {}
 
     async def handle_error(self, ctx: ErrorContext) -> None:
         """Handle an error based on its severity.
@@ -118,7 +121,10 @@ class ErrorHandler:
         """
         self._error_log.append(ctx)
         if ctx.account_id is not None:
-            self._account_errors.setdefault(ctx.account_id, []).append(ctx)
+            from collections import deque
+            if ctx.account_id not in self._account_errors:
+                self._account_errors[ctx.account_id] = deque(maxlen=self.MAX_ERROR_LOG)
+            self._account_errors[ctx.account_id].append(ctx)
 
         if ctx.severity == ErrorSeverity.CRITICAL:
             logger.critical(
@@ -155,7 +161,8 @@ class ErrorHandler:
             errors = self._account_errors.get(account_id, [])
         else:
             errors = self._error_log
-        return [e.to_dict() for e in errors[-limit:]]
+        recent = list(errors)[-limit:]
+        return [e.to_dict() for e in recent]
 
 
 @dataclass

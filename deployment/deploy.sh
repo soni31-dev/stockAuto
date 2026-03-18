@@ -32,7 +32,7 @@ ssh "$VPS_USER@$VPS_HOST" "cd $APP_DIR/frontend && npm install --silent && npm r
 
 # Step 4: Run database migrations
 echo "[4/6] Running database migrations..."
-ssh "$VPS_USER@$VPS_HOST" "cd $APP_DIR && for f in database/schemas/migrations/*.sql; do psql -U trading_user -d stock_automation -f \"\$f\" 2>/dev/null; done"
+ssh "$VPS_USER@$VPS_HOST" "cd $APP_DIR && for f in database/schemas/migrations/*.sql; do echo \"Running \$f...\" && psql -U trading_user -d stock_automation -f \"\$f\" 2>&1 | grep -v NOTICE || true; done"
 
 # Step 5: Restart service
 echo "[5/6] Restarting service..."

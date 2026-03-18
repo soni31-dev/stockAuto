@@ -132,7 +132,8 @@ async def _run_backtest_task(job_id: str) -> None:
     )
     from backend.services.historical_data_loader import load_historical_data
 
-    async with get_async_session() as db:
+    db = get_async_session()
+    try:
         result = await db.execute(
             select(BacktestJob).where(BacktestJob.id == job_id)
         )
@@ -193,6 +194,8 @@ async def _run_backtest_task(job_id: str) -> None:
             job.status = "FAILED"
             job.error_message = str(exc)
             await db.commit()
+    finally:
+        await db.close()
 
 
 @router.post("/{job_id}/start", response_model=BacktestJobResponse)

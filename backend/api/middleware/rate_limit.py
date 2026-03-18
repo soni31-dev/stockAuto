@@ -22,11 +22,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in ("/health", "/ws") or request.url.path.startswith("/ws"):
             return await call_next(request)
 
-        # Use client IP or forwarded header as client ID
+        # Use client IP — only trust X-Forwarded-For from localhost (nginx proxy)
         client_ip = request.client.host if request.client else "unknown"
-        forwarded = request.headers.get("X-Forwarded-For")
-        if forwarded:
-            client_ip = forwarded.split(",")[0].strip()
+        if client_ip in ("127.0.0.1", "::1"):
+            forwarded = request.headers.get("X-Forwarded-For")
+            if forwarded:
+                client_ip = forwarded.split(",")[0].strip()
 
         limiter = get_rate_limiter()
         if not limiter.is_allowed(client_ip):
