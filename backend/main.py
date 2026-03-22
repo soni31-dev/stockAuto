@@ -28,7 +28,7 @@ async def lifespan(app: FastAPI):
     await close_engine()
 
 
-app = FastAPI(title="stock_Automation API", version="1.0.1", lifespan=lifespan)
+app = FastAPI(title="stock_Automation API", version="1.0.2", lifespan=lifespan)
 
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
