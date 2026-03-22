@@ -3,16 +3,17 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from backend.api.auth import verify_token
 from backend.api.middleware.rate_limit import RateLimitMiddleware
 from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, paper_trading, positions, system, trades
 from backend.api.routes.positions import ws_router as positions_ws_router
 from backend.api.routes.system import trading_router
-from backend.database import close_engine
+from backend.database import close_engine, get_async_session
+from backend.services.account_auth_manager import get_account_auth_manager
 from backend.utils.logging import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,56 @@ app.include_router(trading_router, prefix="/api/v1")
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
+
+
+@app.get("/auth/fyers/callback", response_class=HTMLResponse)
+async def fyers_oauth_callback(request: Request):
+    """Handle FYERS OAuth redirect. Captures auth_code and completes authentication."""
+    auth_code = request.query_params.get("auth_code", "")
+    state = request.query_params.get("state", "")
+
+    if not auth_code:
+        return HTMLResponse(
+            "<h2>Error: No auth code received from FYERS</h2>",
+            status_code=400,
+        )
+
+    # Find the active account to authenticate
+    from sqlalchemy import select
+    from backend.models.account import Account
+
+    try:
+        db = get_async_session()
+        async with db as db:
+            result = await db.execute(
+                select(Account).where(Account.is_active == True)
+            )
+            account = result.scalars().first()
+            if not account:
+                return HTMLResponse("<h2>Error: No active account found</h2>", status_code=400)
+
+            mgr = get_account_auth_manager()
+            auth_result = await mgr.authenticate_with_auth_code(
+                str(account.id), auth_code, db
+            )
+
+            if auth_result.success:
+                return HTMLResponse("""
+                <html><body style="background:#0a0a0a;color:#00ff88;font-family:monospace;display:flex;justify-content:center;align-items:center;height:100vh;margin:0">
+                <div style="text-align:center">
+                <h1>FYERS Connected Successfully!</h1>
+                <p>You can close this window and return to the dashboard.</p>
+                <script>setTimeout(()=>window.close(),3000)</script>
+                </div></body></html>
+                """)
+            else:
+                return HTMLResponse(
+                    f"<h2>Authentication failed: {auth_result.error_message}</h2>",
+                    status_code=400,
+                )
+    except Exception as e:
+        logger.error("FYERS OAuth callback error: %s", e, exc_info=True)
+        return HTMLResponse(f"<h2>Error: {e}</h2>", status_code=500)
 
 
 # WebSocket routes (no /api/v1 prefix — WebSockets at root)
