@@ -56,6 +56,12 @@ app.include_router(paper_trading.router, prefix="/api/v1")
 app.include_router(deployment.router, prefix="/api/v1")
 app.include_router(trading_router, prefix="/api/v1")
 
+# Health check (root level, no prefix — used by Nginx and monitoring)
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}
+
+
 # WebSocket routes (no /api/v1 prefix — WebSockets at root)
 app.include_router(positions_ws_router)
 
