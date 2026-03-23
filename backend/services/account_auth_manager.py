@@ -68,7 +68,7 @@ class AccountAuthManager:
             )
 
         try:
-            auth_result = await manager.authenticate()
+            auth_result = await manager.authenticate(account_id=account_id)
 
             # Success — store manager
             self._managers[account_id] = manager

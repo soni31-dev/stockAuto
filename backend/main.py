@@ -75,23 +75,29 @@ async def fyers_oauth_callback(request: Request):
             status_code=400,
         )
 
-    # Find the active account to authenticate
+    # Use state parameter (account_id) to identify which account to authenticate
     from sqlalchemy import select
     from backend.models.account import Account
 
     try:
         db = get_async_session()
         async with db as db:
-            result = await db.execute(
-                select(Account).where(Account.is_active == True)
-            )
-            account = result.scalars().first()
-            if not account:
-                return HTMLResponse("<h2>Error: No active account found</h2>", status_code=400)
+            if state and state != "None":
+                # State contains account_id from OAuth flow
+                account_id = state
+            else:
+                # Fallback: use first active account
+                result = await db.execute(
+                    select(Account).where(Account.is_active == True)
+                )
+                account = result.scalars().first()
+                if not account:
+                    return HTMLResponse("<h2>Error: No active account found</h2>", status_code=400)
+                account_id = str(account.id)
 
             mgr = get_account_auth_manager()
             auth_result = await mgr.authenticate_with_auth_code(
-                str(account.id), auth_code, db
+                account_id, auth_code, db
             )
 
             if auth_result.success:

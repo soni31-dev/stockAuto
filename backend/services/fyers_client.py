@@ -139,16 +139,15 @@ class FyersAuthManager(BrokerAPI):
             credential_manager=credential_manager,
         )
 
-    async def authenticate(self) -> AuthResult:
+    async def authenticate(self, account_id: str = "") -> AuthResult:
         """
-        Authenticate with FYERS API v3 using a stored auth code.
+        Authenticate with FYERS API v3.
 
-        For first-time setup, use generate_auth_url() to get the OAuth URL,
-        then authenticate_with_auth_code() with the callback code.
-        For daily auto-auth, use authenticate_with_refresh_token() if a
-        refresh token was stored from a previous session.
+        For first-time setup, raises BrowserAuthRequired with OAuth URL.
+        For daily auto-auth, uses refresh token if available.
 
-        Retries 3 times with exponential backoff (2s, 4s, 8s) on transient errors.
+        Args:
+            account_id: Account ID passed as state in OAuth flow for callback routing
 
         Returns:
             AuthResult with access token on success
@@ -167,7 +166,7 @@ class FyersAuthManager(BrokerAPI):
             )
 
         if not self._refresh_token:
-            auth_url = self.generate_auth_url()
+            auth_url = self.generate_auth_url(state=account_id)
             raise BrowserAuthRequired(BrokerName.FYERS, auth_url)
 
         return await self._authenticate_with_refresh_token(fyersModel)
@@ -190,7 +189,7 @@ class FyersAuthManager(BrokerAPI):
                 secret_key=self._secret_key,
                 redirect_uri=self._redirect_url,
                 response_type="code",
-                grant_type="refresh_token",
+                grant_type="authorization_code",
             )
 
             session.set_token(self._refresh_token)
@@ -281,9 +280,12 @@ class FyersAuthManager(BrokerAPI):
             logger.warning("FYERS token validation failed: %s", str(e))
             return False
 
-    def generate_auth_url(self) -> str:
+    def generate_auth_url(self, state: str = "") -> str:
         """
         Generate the FYERS OAuth URL for first-time browser authentication.
+
+        Args:
+            state: Optional state parameter (e.g. account_id) passed through OAuth flow
 
         Returns:
             URL string for user to visit in browser
@@ -297,6 +299,7 @@ class FyersAuthManager(BrokerAPI):
                 redirect_uri=self._redirect_url,
                 response_type="code",
                 grant_type="authorization_code",
+                state=state or None,
             )
             return session.generate_authcode()
         except ImportError:

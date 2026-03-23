@@ -43,8 +43,41 @@ export function useAccounts() {
   }, [])
 
   const connectAccount = useCallback(async (id: string) => {
-    await api.post(`${API_BASE_URL}/accounts/${id}/auth/connect`)
-    await fetchAccounts()
+    const response = await api.post<{ status: string; auth_url?: string }>(
+      `${API_BASE_URL}/accounts/${id}/auth/connect`
+    )
+
+    if (response.data.status === 'connected') {
+      await fetchAccounts()
+      return
+    }
+
+    if (response.data.status === 'requires_auth' && response.data.auth_url) {
+      // Open FYERS login in a new window
+      const authWindow = window.open(response.data.auth_url, '_blank', 'width=600,height=700')
+
+      // Poll for connection status until connected or window closed
+      const poll = setInterval(async () => {
+        try {
+          const statusRes = await api.get<{ auth_status: string }>(
+            `${API_BASE_URL}/accounts/${id}/auth/status`
+          )
+          if (statusRes.data.auth_status === 'connected') {
+            clearInterval(poll)
+            if (authWindow && !authWindow.closed) authWindow.close()
+            await fetchAccounts()
+          }
+        } catch {
+          // ignore polling errors
+        }
+      }, 2000)
+
+      // Stop polling after 5 minutes
+      setTimeout(() => {
+        clearInterval(poll)
+        fetchAccounts()
+      }, 300000)
+    }
   }, [fetchAccounts])
 
   const disconnectAccount = useCallback(async (id: string) => {
