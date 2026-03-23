@@ -43,18 +43,27 @@ export function useAccounts() {
   }, [])
 
   const connectAccount = useCallback(async (id: string) => {
+    // Pre-open window on user click to avoid popup blocker
+    const authWindow = window.open('about:blank', '_blank', 'width=600,height=700')
+
     const response = await api.post<{ status: string; auth_url?: string }>(
       `${API_BASE_URL}/accounts/${id}/auth/connect`
     )
 
     if (response.data.status === 'connected') {
+      if (authWindow) authWindow.close()
       await fetchAccounts()
       return
     }
 
     if (response.data.status === 'requires_auth' && response.data.auth_url) {
-      // Open FYERS login in a new window
-      const authWindow = window.open(response.data.auth_url, '_blank', 'width=600,height=700')
+      // Navigate the pre-opened window to FYERS login
+      if (authWindow) {
+        authWindow.location.href = response.data.auth_url
+      } else {
+        // Fallback if popup was still blocked
+        window.open(response.data.auth_url, '_blank')
+      }
 
       // Poll for connection status until connected or window closed
       const poll = setInterval(async () => {
@@ -77,6 +86,9 @@ export function useAccounts() {
         clearInterval(poll)
         fetchAccounts()
       }, 300000)
+    } else {
+      // Not requires_auth and not connected — close the blank window
+      if (authWindow) authWindow.close()
     }
   }, [fetchAccounts])
 
