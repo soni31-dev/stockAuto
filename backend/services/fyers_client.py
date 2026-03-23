@@ -190,7 +190,7 @@ class FyersAuthManager(BrokerAPI):
                 secret_key=self._secret_key,
                 redirect_uri=self._redirect_url,
                 response_type="code",
-                grant_type="authorization_code",
+                grant_type="refresh_token",
             )
 
             session.set_token(self._refresh_token)
