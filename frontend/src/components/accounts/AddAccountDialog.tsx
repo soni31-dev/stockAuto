@@ -91,34 +91,26 @@ export default function AddAccountDialog({
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="add-app-id">FYERS App ID</Label>
+            <Label htmlFor="add-app-id">App ID</Label>
             <Input
               id="add-app-id"
               value={fyersAppId}
-              onChange={(e) => setFyersAppId(e.target.value)}
-              placeholder="e.g. ABC123"
+              onChange={(e) => {
+                setFyersAppId(e.target.value)
+                setApiKey(e.target.value)
+              }}
+              placeholder="e.g. 1HYMPWBQJV-100"
               required
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="add-api-key">API Key</Label>
-            <Input
-              id="add-api-key"
-              type="password"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="Enter API key"
-              required
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="add-api-secret">API Secret</Label>
+            <Label htmlFor="add-api-secret">Secret ID</Label>
             <Input
               id="add-api-secret"
               type="password"
               value={apiSecret}
               onChange={(e) => setApiSecret(e.target.value)}
-              placeholder="Enter API secret"
+              placeholder="Enter Secret ID from FYERS"
               required
             />
           </div>
