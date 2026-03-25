@@ -192,8 +192,20 @@ class FyersAuthManager(BrokerAPI):
                 grant_type="authorization_code",
             )
 
+            logger.info(
+                "Refresh token: length=%d, prefix=%s",
+                len(self._refresh_token),
+                self._refresh_token[:20],
+            )
             session.set_token(self._refresh_token)
             token_response = session.generate_token()
+
+            logger.info(
+                "FYERS refresh auth response: keys=%s, status=%s, message=%s",
+                list(token_response.keys()) if isinstance(token_response, dict) else "N/A",
+                token_response.get("s") if isinstance(token_response, dict) else "N/A",
+                token_response.get("message", "") if isinstance(token_response, dict) else str(token_response),
+            )
 
             if isinstance(token_response, dict) and token_response.get("s") == "ok":
                 self._access_token = token_response.get("access_token")
@@ -590,6 +602,19 @@ class FyersAuthManager(BrokerAPI):
             )
             session.set_token(auth_code)
             token_response = session.generate_token()
+
+            # Log full response to understand what FYERS returns
+            response_keys = list(token_response.keys()) if isinstance(token_response, dict) else []
+            has_refresh = "refresh_token" in response_keys
+            logger.info(
+                "FYERS generate_token response keys=%s, has_refresh_token=%s, status=%s",
+                response_keys,
+                has_refresh,
+                token_response.get("s") if isinstance(token_response, dict) else "N/A",
+            )
+            if has_refresh:
+                rt = token_response["refresh_token"]
+                logger.info("FYERS refresh_token received: length=%d, prefix=%s", len(rt), rt[:20])
 
             if isinstance(token_response, dict) and token_response.get("s") == "ok":
                 self._access_token = token_response.get("access_token")
