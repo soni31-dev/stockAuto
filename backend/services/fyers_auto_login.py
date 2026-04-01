@@ -57,13 +57,22 @@ def auto_login(
     Raises:
         FyersAutoLoginError: On any step failure
     """
+    def _safe_json(r):
+        try:
+            return r.json()
+        except Exception:
+            raise FyersAutoLoginError(
+                "json_parse",
+                f"Non-JSON response (status {r.status_code}): {r.text[:200]}"
+            )
+
     # Step 1: Send login OTP request
     logger.info("FYERS auto-login step 1: send_login_otp for %s", fyers_id)
     r1 = requests.post(
         f"{FYERS_LOGIN_API}/send_login_otp",
         json={"fy_id": fyers_id, "app_id": "2"},
     )
-    resp1 = r1.json()
+    resp1 = _safe_json(r1)
     if resp1.get("s") != "ok":
         raise FyersAutoLoginError("send_login_otp", resp1.get("message", str(resp1)))
     request_key = resp1["request_key"]
@@ -76,7 +85,7 @@ def auto_login(
         f"{FYERS_LOGIN_API}/verify_otp",
         json={"request_key": request_key, "otp": totp_code},
     )
-    resp2 = r2.json()
+    resp2 = _safe_json(r2)
     if resp2.get("s") != "ok":
         raise FyersAutoLoginError("verify_otp", resp2.get("message", str(resp2)))
     request_key = resp2["request_key"]
@@ -92,7 +101,7 @@ def auto_login(
             "identifier": pin,
         },
     )
-    resp3 = r3.json()
+    resp3 = _safe_json(r3)
     if resp3.get("s") != "ok":
         raise FyersAutoLoginError("verify_pin", resp3.get("message", str(resp3)))
     login_token = resp3["data"]["access_token"]
@@ -117,7 +126,7 @@ def auto_login(
         },
         headers={"authorization": f"Bearer {login_token}"},
     )
-    resp4 = r4.json()
+    resp4 = _safe_json(r4)
     if resp4.get("s") != "ok":
         raise FyersAutoLoginError("get_auth_code", resp4.get("message", str(resp4)))
 

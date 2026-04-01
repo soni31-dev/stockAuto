@@ -67,6 +67,64 @@ class AccountAuthManager:
                 broker=BrokerName.FYERS,
             )
 
+        # If TOTP is configured, skip refresh token and go straight to TOTP
+        has_totp = bool(account.fyers_id and account.totp_secret_encrypted and account.pin_encrypted)
+        if has_totp:
+            logger.info("TOTP configured for %s, using auto-login", account.account_name)
+            try:
+                from backend.services.fyers_auto_login import auto_login
+                from datetime import datetime as dt, timezone as tz
+
+                totp_secret = cm.decrypt_credential(account.totp_secret_encrypted)
+                pin = cm.decrypt_credential(account.pin_encrypted)
+                secret_key = cm.decrypt_credential(account.api_secret_encrypted)
+
+                token_response = auto_login(
+                    fyers_id=account.fyers_id,
+                    totp_secret=totp_secret,
+                    pin=pin,
+                    app_id=account.fyers_app_id,
+                    secret_key=secret_key,
+                    redirect_url=settings.fyers_redirect_url,
+                )
+
+                access_token = token_response.get("access_token")
+                refresh_token = token_response.get("refresh_token")
+
+                manager._access_token = access_token
+                manager._token_timestamp = dt.now(tz.utc)
+                if refresh_token:
+                    manager._refresh_token = refresh_token
+
+                from fyers_apiv3 import fyersModel as fm
+                manager._fyers_model = fm.FyersModel(
+                    client_id=account.fyers_app_id,
+                    is_async=False,
+                    token=access_token,
+                    log_path="",
+                )
+
+                self._managers[account_id] = manager
+                account.auth_status = "connected"
+                await db.commit()
+
+                logger.info("TOTP auto-login successful for %s", account.account_name)
+                return AuthResult(
+                    success=True,
+                    access_token=access_token,
+                    broker=BrokerName.FYERS,
+                    attempts=1,
+                )
+            except Exception as e:
+                logger.error("TOTP auto-login failed for %s: %s", account.account_name, e)
+                account.auth_status = "error"
+                await db.commit()
+                return AuthResult(
+                    success=False,
+                    error_message=f"TOTP auto-login failed: {e}",
+                    broker=BrokerName.FYERS,
+                )
+
         try:
             auth_result = await manager.authenticate(account_id=account_id)
 
