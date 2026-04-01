@@ -5,6 +5,8 @@ export interface Account {
   fyers_app_id: string
   api_key: string
   api_secret: string
+  fyers_id: string
+  has_totp: boolean
   capital_amount: string
   is_active: boolean
   auth_status: string
@@ -24,6 +26,9 @@ export interface AccountCreatePayload {
   fyers_app_id: string
   api_key: string
   api_secret: string
+  fyers_id: string
+  totp_secret: string
+  pin: string
   capital_amount: number
 }
 

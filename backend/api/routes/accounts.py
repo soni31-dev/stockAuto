@@ -75,6 +75,8 @@ def _account_to_response(account: Account, cm: Optional[CredentialManager] = Non
         fyers_app_id=account.fyers_app_id,
         api_key=masked_key,
         api_secret=masked_secret,
+        fyers_id=account.fyers_id or "",
+        has_totp=bool(account.totp_secret_encrypted),
         capital_amount=account.capital_amount,
         is_active=account.is_active,
         auth_status=account.auth_status,
@@ -145,6 +147,9 @@ async def create_account(
         fyers_app_id=payload.fyers_app_id,
         api_key_encrypted=encrypted_key,
         api_secret_encrypted=encrypted_secret,
+        fyers_id=payload.fyers_id or "",
+        totp_secret_encrypted=cm.encrypt_credential(payload.totp_secret) if payload.totp_secret else "",
+        pin_encrypted=cm.encrypt_credential(payload.pin) if payload.pin else "",
         capital_amount=payload.capital_amount,
         is_active=False,
         auth_status="disconnected",
@@ -228,6 +233,23 @@ async def update_account(
                 status_code=500, detail="Credential encryption unavailable"
             )
         account.api_secret_encrypted = cm.encrypt_credential(update_data["api_secret"])
+
+    if "fyers_id" in update_data and update_data["fyers_id"] is not None:
+        account.fyers_id = update_data["fyers_id"]
+
+    if "totp_secret" in update_data and update_data["totp_secret"] is not None:
+        if not cm:
+            raise HTTPException(
+                status_code=500, detail="Credential encryption unavailable"
+            )
+        account.totp_secret_encrypted = cm.encrypt_credential(update_data["totp_secret"])
+
+    if "pin" in update_data and update_data["pin"] is not None:
+        if not cm:
+            raise HTTPException(
+                status_code=500, detail="Credential encryption unavailable"
+            )
+        account.pin_encrypted = cm.encrypt_credential(update_data["pin"])
 
     if "refresh_token" in update_data and update_data["refresh_token"] is not None:
         if not cm:

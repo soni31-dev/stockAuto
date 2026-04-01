@@ -31,6 +31,15 @@ class Account(Base):
     refresh_token_encrypted: Mapped[str] = mapped_column(
         Text, nullable=False, default=""
     )
+    fyers_id: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=""
+    )
+    totp_secret_encrypted: Mapped[str] = mapped_column(
+        Text, nullable=False, default=""
+    )
+    pin_encrypted: Mapped[str] = mapped_column(
+        Text, nullable=False, default=""
+    )
     capital_amount: Mapped[Decimal] = mapped_column(
         Numeric(15, 2), nullable=False, default=Decimal("0")
     )
@@ -51,6 +60,9 @@ class Account(Base):
         kwargs.setdefault("api_key_encrypted", "")
         kwargs.setdefault("api_secret_encrypted", "")
         kwargs.setdefault("refresh_token_encrypted", "")
+        kwargs.setdefault("fyers_id", "")
+        kwargs.setdefault("totp_secret_encrypted", "")
+        kwargs.setdefault("pin_encrypted", "")
         kwargs.setdefault("capital_amount", Decimal("0"))
         kwargs.setdefault("is_active", False)
         kwargs.setdefault("auth_status", "disconnected")

@@ -172,8 +172,8 @@ class FyersAuthManager(BrokerAPI):
         return await self._authenticate_with_refresh_token(fyersModel)
 
     @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=2, min=2, max=8),
+        stop=stop_after_attempt(2),
+        wait=wait_exponential(multiplier=5, min=5, max=15),
         retry=retry_if_exception_type(AuthenticationError),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,

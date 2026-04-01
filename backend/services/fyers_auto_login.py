@@ -1,0 +1,161 @@
+"""
+FYERS TOTP-based automated login.
+
+Automates the full FYERS login flow without browser interaction:
+1. Send login OTP request → get request_key
+2. Verify TOTP code → get request_key
+3. Verify PIN → get access_token
+4. Use access_token to get auth_code via OAuth
+5. Exchange auth_code for session access_token
+
+Requires: FYERS client ID, TOTP secret, PIN, App ID, Secret Key
+"""
+
+import hashlib
+import logging
+import urllib.parse
+
+import pyotp
+import requests
+
+logger = logging.getLogger(__name__)
+
+FYERS_LOGIN_API = "https://api-t2.fyers.in/vagator/v2"
+FYERS_API = "https://api-t1.fyers.in/api/v3"
+
+
+class FyersAutoLoginError(Exception):
+    """Raised when automated FYERS login fails."""
+
+    def __init__(self, step: str, message: str):
+        self.step = step
+        super().__init__(f"Auto-login failed at {step}: {message}")
+
+
+def auto_login(
+    fyers_id: str,
+    totp_secret: str,
+    pin: str,
+    app_id: str,
+    secret_key: str,
+    redirect_url: str,
+) -> dict:
+    """
+    Perform fully automated FYERS login using TOTP.
+
+    Args:
+        fyers_id: FYERS client ID (e.g. FAI46281)
+        totp_secret: TOTP secret key for 2FA
+        pin: 4-digit FYERS PIN
+        app_id: FYERS App ID (e.g. 1HYMPWBQJV-100)
+        secret_key: FYERS Secret Key
+        redirect_url: OAuth redirect URL
+
+    Returns:
+        dict with access_token and refresh_token from FYERS
+
+    Raises:
+        FyersAutoLoginError: On any step failure
+    """
+    # Step 1: Send login OTP request
+    logger.info("FYERS auto-login step 1: send_login_otp for %s", fyers_id)
+    r1 = requests.post(
+        f"{FYERS_LOGIN_API}/send_login_otp",
+        json={"fy_id": fyers_id, "app_id": "2"},
+    )
+    resp1 = r1.json()
+    if resp1.get("s") != "ok":
+        raise FyersAutoLoginError("send_login_otp", resp1.get("message", str(resp1)))
+    request_key = resp1["request_key"]
+    logger.info("FYERS auto-login step 1: success, got request_key")
+
+    # Step 2: Verify TOTP
+    totp_code = pyotp.TOTP(totp_secret).now()
+    logger.info("FYERS auto-login step 2: verify_otp with TOTP code")
+    r2 = requests.post(
+        f"{FYERS_LOGIN_API}/verify_otp",
+        json={"request_key": request_key, "otp": totp_code},
+    )
+    resp2 = r2.json()
+    if resp2.get("s") != "ok":
+        raise FyersAutoLoginError("verify_otp", resp2.get("message", str(resp2)))
+    request_key = resp2["request_key"]
+    logger.info("FYERS auto-login step 2: TOTP verified")
+
+    # Step 3: Verify PIN
+    logger.info("FYERS auto-login step 3: verify_pin")
+    r3 = requests.post(
+        f"{FYERS_LOGIN_API}/verify_pin",
+        json={
+            "request_key": request_key,
+            "identity_type": "pin",
+            "identifier": pin,
+        },
+    )
+    resp3 = r3.json()
+    if resp3.get("s") != "ok":
+        raise FyersAutoLoginError("verify_pin", resp3.get("message", str(resp3)))
+    login_token = resp3["data"]["access_token"]
+    logger.info("FYERS auto-login step 3: PIN verified, got login token")
+
+    # Step 4: Get auth code via OAuth
+    logger.info("FYERS auto-login step 4: get auth_code")
+    app_id_hash = hashlib.sha256(f"{app_id}:{secret_key}".encode()).hexdigest()
+    r4 = requests.post(
+        f"{FYERS_API}/token",
+        json={
+            "fyers_id": fyers_id,
+            "app_id": app_id.split("-")[0],  # Just the app part without -100
+            "redirect_uri": redirect_url,
+            "appType": "100",
+            "code_challenge": "",
+            "state": "auto_login",
+            "scope": "",
+            "nonce": "",
+            "response_type": "code",
+            "create_cookie": True,
+        },
+        headers={"authorization": f"Bearer {login_token}"},
+    )
+    resp4 = r4.json()
+    if resp4.get("s") != "ok":
+        raise FyersAutoLoginError("get_auth_code", resp4.get("message", str(resp4)))
+
+    auth_code = resp4.get("Url", "")
+    if "auth_code=" in auth_code:
+        auth_code = urllib.parse.parse_qs(urllib.parse.urlparse(auth_code).query).get(
+            "auth_code", [""]
+        )[0]
+    elif resp4.get("data", {}).get("authorization_code"):
+        auth_code = resp4["data"]["authorization_code"]
+
+    if not auth_code:
+        raise FyersAutoLoginError(
+            "get_auth_code", f"No auth_code in response: {resp4}"
+        )
+    logger.info("FYERS auto-login step 4: got auth_code")
+
+    # Step 5: Exchange auth code for access token
+    logger.info("FYERS auto-login step 5: exchange auth_code for access_token")
+    from fyers_apiv3 import fyersModel
+
+    session = fyersModel.SessionModel(
+        client_id=app_id,
+        secret_key=secret_key,
+        redirect_uri=redirect_url,
+        response_type="code",
+        grant_type="authorization_code",
+    )
+    session.set_token(auth_code)
+    token_response = session.generate_token()
+
+    if not isinstance(token_response, dict) or token_response.get("s") != "ok":
+        error_msg = (
+            token_response.get("message", "Unknown error")
+            if isinstance(token_response, dict)
+            else str(token_response)
+        )
+        raise FyersAutoLoginError("generate_token", error_msg)
+
+    logger.info("FYERS auto-login complete: got access_token")
+    return token_response

@@ -24,6 +24,22 @@ async def lifespan(app: FastAPI):
     """Startup and shutdown lifecycle."""
     setup_logging()
     logger.info("stock_Automation API starting up")
+
+    # Auto-connect all active accounts with TOTP on startup
+    try:
+        db = get_async_session()
+        async with db as db:
+            mgr = get_account_auth_manager()
+            results = await mgr.authenticate_all_active(db)
+            connected = sum(1 for r in results.values() if r.success)
+            logger.info(
+                "Startup auto-connect: %d/%d accounts connected",
+                connected,
+                len(results),
+            )
+    except Exception as e:
+        logger.warning("Startup auto-connect failed: %s", e)
+
     yield
     logger.info("stock_Automation API shutting down")
     await close_engine()

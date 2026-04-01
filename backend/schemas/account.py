@@ -14,6 +14,9 @@ class AccountCreate(BaseModel):
     fyers_app_id: str = Field(..., min_length=1)
     api_key: str = Field(..., min_length=1)
     api_secret: str = Field(..., min_length=1)
+    fyers_id: str = Field(default="", description="FYERS Client ID for auto-login")
+    totp_secret: str = Field(default="", description="TOTP secret for auto-login")
+    pin: str = Field(default="", description="4-digit FYERS PIN for auto-login")
     capital_amount: Decimal = Field(..., gt=0)
 
     @field_validator("broker")
@@ -31,6 +34,9 @@ class AccountUpdate(BaseModel):
     fyers_app_id: Optional[str] = None
     api_key: Optional[str] = Field(None, min_length=1)
     api_secret: Optional[str] = Field(None, min_length=1)
+    fyers_id: Optional[str] = None
+    totp_secret: Optional[str] = None
+    pin: Optional[str] = None
     refresh_token: Optional[str] = Field(None, min_length=1)
     capital_amount: Optional[Decimal] = Field(None, gt=0)
     is_active: Optional[bool] = None
@@ -48,6 +54,8 @@ class AccountResponse(BaseModel):
     capital_amount: Decimal
     is_active: bool
     auth_status: str
+    fyers_id: str
+    has_totp: bool
     has_refresh_token: bool
     created_at: str
     updated_at: str

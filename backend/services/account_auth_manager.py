@@ -89,6 +89,68 @@ class AccountAuthManager:
             return auth_result
 
         except BrowserAuthRequired as e:
+            # Try TOTP auto-login if configured
+            if account.fyers_id and account.totp_secret_encrypted and account.pin_encrypted:
+                logger.info(
+                    "Attempting TOTP auto-login for %s", account.account_name
+                )
+                try:
+                    from backend.services.fyers_auto_login import auto_login
+
+                    totp_secret = cm.decrypt_credential(account.totp_secret_encrypted)
+                    pin = cm.decrypt_credential(account.pin_encrypted)
+                    secret_key = cm.decrypt_credential(account.api_secret_encrypted)
+
+                    token_response = auto_login(
+                        fyers_id=account.fyers_id,
+                        totp_secret=totp_secret,
+                        pin=pin,
+                        app_id=account.fyers_app_id,
+                        secret_key=secret_key,
+                        redirect_url=settings.fyers_redirect_url,
+                    )
+
+                    # Store tokens via the manager
+                    access_token = token_response.get("access_token")
+                    refresh_token = token_response.get("refresh_token")
+
+                    manager._access_token = access_token
+                    manager._token_timestamp = __import__("datetime").datetime.now(
+                        __import__("datetime").timezone.utc
+                    )
+                    if refresh_token:
+                        manager._refresh_token = refresh_token
+                        account.refresh_token_encrypted = cm.encrypt_credential(refresh_token)
+
+                    from fyers_apiv3 import fyersModel as fm
+                    manager._fyers_model = fm.FyersModel(
+                        client_id=account.fyers_app_id,
+                        is_async=False,
+                        token=access_token,
+                        log_path="",
+                    )
+
+                    self._managers[account_id] = manager
+                    account.auth_status = "connected"
+                    await db.commit()
+
+                    logger.info(
+                        "TOTP auto-login successful for %s", account.account_name
+                    )
+                    return AuthResult(
+                        success=True,
+                        access_token=access_token,
+                        broker=BrokerName.FYERS,
+                        attempts=1,
+                    )
+                except Exception as auto_err:
+                    logger.error(
+                        "TOTP auto-login failed for %s: %s",
+                        account.account_name,
+                        auto_err,
+                    )
+                    # Fall through to browser auth
+
             await db.commit()
             return AuthResult(
                 success=False,

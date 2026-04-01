@@ -63,3 +63,4 @@ isort==5.13.2                # Import sorter
 click==8.1.7                 # CLI framework
 python-dateutil==2.8.2       # Date utilities
 tenacity==8.2.3              # Retry logic
+pyotp>=2.9.0

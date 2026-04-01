@@ -29,6 +29,9 @@ export default function AddAccountDialog({
   const [fyersAppId, setFyersAppId] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [apiSecret, setApiSecret] = useState('')
+  const [fyersId, setFyersId] = useState('')
+  const [totpSecret, setTotpSecret] = useState('')
+  const [pin, setPin] = useState('')
   const [capitalAmount, setCapitalAmount] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -38,6 +41,9 @@ export default function AddAccountDialog({
     setFyersAppId('')
     setApiKey('')
     setApiSecret('')
+    setFyersId('')
+    setTotpSecret('')
+    setPin('')
     setCapitalAmount('')
     setError('')
   }
@@ -53,6 +59,9 @@ export default function AddAccountDialog({
         fyers_app_id: fyersAppId,
         api_key: apiKey,
         api_secret: apiSecret,
+        fyers_id: fyersId,
+        totp_secret: totpSecret,
+        pin: pin,
         capital_amount: parseFloat(capitalAmount),
       })
       resetForm()
@@ -75,7 +84,7 @@ export default function AddAccountDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="bg-card border-border">
+      <DialogContent className="bg-card border-border max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Add FYERS Account</DialogTitle>
         </DialogHeader>
@@ -114,6 +123,45 @@ export default function AddAccountDialog({
               required
             />
           </div>
+
+          <div className="border-t border-border pt-4 mt-4">
+            <p className="text-sm text-muted-foreground mb-3">
+              Auto-Login (optional — enables daily auto-connect without browser)
+            </p>
+            <div className="space-y-3">
+              <div className="space-y-2">
+                <Label htmlFor="add-fyers-id">FYERS Client ID</Label>
+                <Input
+                  id="add-fyers-id"
+                  value={fyersId}
+                  onChange={(e) => setFyersId(e.target.value)}
+                  placeholder="e.g. FAI46281"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="add-totp">TOTP Secret</Label>
+                <Input
+                  id="add-totp"
+                  type="password"
+                  value={totpSecret}
+                  onChange={(e) => setTotpSecret(e.target.value)}
+                  placeholder="From FYERS 2FA setup"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="add-pin">PIN</Label>
+                <Input
+                  id="add-pin"
+                  type="password"
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value)}
+                  placeholder="4-digit FYERS PIN"
+                  maxLength={4}
+                />
+              </div>
+            </div>
+          </div>
+
           <div className="space-y-2">
             <Label htmlFor="add-capital">Capital Amount (₹)</Label>
             <Input
