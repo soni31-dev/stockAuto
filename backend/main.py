@@ -26,17 +26,42 @@ async def lifespan(app: FastAPI):
     logger.info("stock_Automation API starting up")
 
     # Auto-connect all active accounts with TOTP on startup
+    # Use a lock file to ensure only one worker runs this
+    import os
+    import fcntl
+    lock_path = "/tmp/stock_automation_startup.lock"
     try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        from sqlalchemy import select
+        from backend.models.account import Account
+
+        mgr = get_account_auth_manager()
         db = get_async_session()
-        async with db as db:
-            mgr = get_account_auth_manager()
-            results = await mgr.authenticate_all_active(db)
-            connected = sum(1 for r in results.values() if r.success)
-            logger.info(
-                "Startup auto-connect: %d/%d accounts connected",
-                connected,
-                len(results),
+        async with db as session:
+            result = await session.execute(
+                select(Account).where(Account.is_active == True)
             )
+            accounts = result.scalars().all()
+
+        connected = 0
+        for acct in accounts:
+            try:
+                db2 = get_async_session()
+                async with db2 as session2:
+                    auth_result = await mgr.authenticate_account(str(acct.id), session2)
+                    if auth_result.success:
+                        connected += 1
+            except Exception as e:
+                logger.warning("Startup auth failed for %s: %s", acct.account_name, e)
+
+        logger.info("Startup auto-connect: %d/%d accounts connected", connected, len(accounts))
+
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    except BlockingIOError:
+        logger.info("Startup auto-connect: skipping (another worker handling it)")
     except Exception as e:
         logger.warning("Startup auto-connect failed: %s", e)
 
