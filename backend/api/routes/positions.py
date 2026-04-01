@@ -136,7 +136,7 @@ def _fetch_broker_positions() -> list[PositionResponse]:
     mgr = get_account_auth_manager()
     positions = []
 
-    for account_id in mgr.authenticated_account_ids:
+    for account_id in (mgr.authenticated_account_ids or []):
         fyers_model = mgr._managers.get(account_id)
         if not fyers_model or not fyers_model._fyers_model:
             continue
@@ -174,6 +174,8 @@ def _fetch_broker_positions() -> list[PositionResponse]:
                 ))
         except Exception as e:
             logger.error("Error fetching FYERS positions for %s: %s", account_id, e)
+
+    return positions
 
 
 # --- Confidence Breakdown Endpoint (Story 14.2) ---
