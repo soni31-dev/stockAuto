@@ -111,15 +111,69 @@ async def get_positions(
     db: AsyncSession = Depends(get_db),
     current_user: str = Depends(get_current_user),
 ):
-    """Return all active/partial-exit positions."""
+    """Return all active/partial-exit positions (DB + broker)."""
+    # DB positions
     result = await db.execute(
         select(Position).where(Position.status.in_(_OPEN_STATUSES))
     )
-    positions = result.scalars().all()
+    db_positions = result.scalars().all()
+    all_positions = [PositionResponse.model_validate(p) for p in db_positions]
+
+    # Fetch live broker positions
+    broker_positions = _fetch_broker_positions()
+    all_positions.extend(broker_positions)
+
     return PositionListResponse(
-        positions=[PositionResponse.model_validate(p) for p in positions],
-        count=len(positions),
+        positions=all_positions,
+        count=len(all_positions),
     )
+
+
+def _fetch_broker_positions() -> list[PositionResponse]:
+    """Fetch open positions from FYERS for all connected accounts."""
+    from backend.services.account_auth_manager import get_account_auth_manager
+
+    mgr = get_account_auth_manager()
+    positions = []
+
+    for account_id in mgr.authenticated_account_ids:
+        fyers_model = mgr._managers.get(account_id)
+        if not fyers_model or not fyers_model._fyers_model:
+            continue
+
+        try:
+            resp = fyers_model._fyers_model.positions()
+            if not isinstance(resp, dict) or resp.get("s") != "ok":
+                logger.warning("FYERS positions fetch failed for %s: %s", account_id, resp)
+                continue
+
+            net_positions = resp.get("netPositions", resp.get("data", []))
+            if not isinstance(net_positions, list):
+                continue
+
+            for p in net_positions:
+                net_qty = p.get("netQty", 0)
+                if net_qty == 0:
+                    continue  # Skip closed/flat positions
+
+                positions.append(PositionResponse(
+                    id=hash(f"{account_id}:{p.get('symbol', '')}") % 2147483647,
+                    symbol=p.get("symbol", ""),
+                    timeframe="BROKER",
+                    direction="LONG" if net_qty > 0 else "SHORT",
+                    entry_price=float(p.get("buyAvg", 0) if net_qty > 0 else p.get("sellAvg", 0)),
+                    current_price=float(p.get("ltp", 0)) if p.get("ltp") else None,
+                    quantity=abs(net_qty),
+                    unrealized_pnl=float(p.get("unrealizedProfit", 0)) if p.get("unrealizedProfit") is not None else None,
+                    realized_pnl=float(p.get("realizedProfit", 0)) if p.get("realizedProfit") is not None else None,
+                    sl_price=0.0,
+                    confidence_score=None,
+                    pattern_detected=p.get("productType", None),
+                    status="ACTIVE",
+                    account_id=account_id,
+                ))
+        except Exception as e:
+            logger.error("Error fetching FYERS positions for %s: %s", account_id, e)
 
 
 # --- Confidence Breakdown Endpoint (Story 14.2) ---
@@ -201,6 +255,14 @@ async def websocket_positions(
                     await session.close()
             except Exception:
                 logger.exception("Error querying positions for WebSocket")
+
+            # Add broker positions
+            try:
+                broker_pos = _fetch_broker_positions()
+                for bp in broker_pos:
+                    positions_data.append(bp.model_dump())
+            except Exception:
+                pass  # Don't break WebSocket if broker fetch fails
 
             await websocket.send_json({
                 "positions": positions_data,
