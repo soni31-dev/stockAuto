@@ -3,15 +3,15 @@ import api from '@/lib/api'
 
 interface MarketRegimeData {
   regime: 'TRENDING' | 'RANGING' | 'VOLATILE' | 'NEUTRAL'
-  direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL'
-  confirmed: boolean
-  adx_value: number
-  vwap_consistency: number
-  atr_value: number
+  direction?: 'BULLISH' | 'BEARISH' | 'NEUTRAL'
+  is_confirmed?: boolean
+  adx_value: number | null
+  vwap_consistency: number | null
+  atr_value: number | null
   ema_direction: string
-  allowed_patterns: string[]
-  blocked_patterns: string[]
-  last_updated: string
+  allowed_patterns?: string[]
+  blocked_patterns?: string[]
+  last_updated: string | null
 }
 
 const REGIME_STYLES: Record<string, string> = {
@@ -103,14 +103,14 @@ export default function MarketRegime() {
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-3">
             <span className="text-sm text-muted-foreground">Direction:</span>
-            <span className={`text-xl font-bold ${DIRECTION_STYLES[regime.direction] || ''}`}>
-              {regime.direction}
+            <span className={`text-xl font-bold ${DIRECTION_STYLES[regime.direction || regime.ema_direction || 'NEUTRAL'] || ''}`}>
+              {regime.direction || regime.ema_direction || 'NEUTRAL'}
             </span>
             <span className="text-sm text-muted-foreground">(EMA)</span>
           </div>
           <div className="flex items-center gap-2">
             <span className="text-sm text-muted-foreground">Confirmed:</span>
-            {regime.confirmed ? (
+            {regime.is_confirmed ? (
               <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-profit/20 text-profit">
                 YES
               </span>
@@ -127,19 +127,19 @@ export default function MarketRegime() {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <MetricCard
           label="ADX Value"
-          value={regime.adx_value.toFixed(1)}
-          hint={regime.adx_value >= 25 ? 'Trending' : 'Weak trend'}
-          color={regime.adx_value >= 25 ? 'text-profit' : 'text-yellow-400'}
+          value={regime.adx_value != null ? regime.adx_value.toFixed(1) : '—'}
+          hint={regime.adx_value != null && regime.adx_value >= 25 ? 'Trending' : 'Weak trend'}
+          color={regime.adx_value != null && regime.adx_value >= 25 ? 'text-profit' : 'text-yellow-400'}
         />
         <MetricCard
           label="VWAP Consistency"
-          value={`${(regime.vwap_consistency * 100).toFixed(1)}%`}
-          hint={regime.vwap_consistency >= 0.7 ? 'High' : 'Low'}
-          color={regime.vwap_consistency >= 0.7 ? 'text-profit' : 'text-muted-foreground'}
+          value={regime.vwap_consistency != null ? `${(regime.vwap_consistency * 100).toFixed(1)}%` : '—'}
+          hint={regime.vwap_consistency != null && regime.vwap_consistency >= 0.7 ? 'High' : 'Low'}
+          color={regime.vwap_consistency != null && regime.vwap_consistency >= 0.7 ? 'text-profit' : 'text-muted-foreground'}
         />
         <MetricCard
           label="ATR Value"
-          value={regime.atr_value.toFixed(2)}
+          value={regime.atr_value != null ? regime.atr_value.toFixed(2) : '—'}
           hint="Volatility measure"
           color="text-foreground"
         />

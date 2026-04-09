@@ -82,16 +82,16 @@ export default function PaperTrading() {
       {/* Summary Cards */}
       {summary && (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-          <SummaryCard label="Total Trades" value={summary.total_trades} />
-          <SummaryCard label="Win Rate" value={`${summary.win_rate.toFixed(1)}%`} />
+          <SummaryCard label="Total Trades" value={summary.total_trades ?? 0} />
+          <SummaryCard label="Win Rate" value={`${(summary.win_rate ?? 0).toFixed(1)}%`} />
           <SummaryCard
             label="Total P&L"
-            value={`₹${summary.total_pnl.toLocaleString('en-IN')}`}
-            color={summary.total_pnl >= 0 ? 'text-profit' : 'text-loss'}
+            value={`₹${(summary.total_pnl ?? 0).toLocaleString('en-IN')}`}
+            color={(summary.total_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}
           />
-          <SummaryCard label="Max Drawdown" value={`${summary.max_drawdown.toFixed(1)}%`} />
-          <SummaryCard label="Profit Factor" value={summary.profit_factor.toFixed(2)} />
-          <SummaryCard label="W/L" value={`${summary.winning_trades}/${summary.losing_trades}`} />
+          <SummaryCard label="Max Drawdown" value={`${(summary.max_drawdown ?? 0).toFixed(1)}%`} />
+          <SummaryCard label="Profit Factor" value={(summary.profit_factor ?? 0).toFixed(2)} />
+          <SummaryCard label="W/L" value={`${summary.winning_trades ?? 0}/${summary.losing_trades ?? 0}`} />
         </div>
       )}
 
