@@ -135,12 +135,39 @@ class MarketRegimeClassifier:
         # {symbol: confirmed_regime}
         self._confirmed: dict[str, MarketRegime] = {}
 
+    @staticmethod
+    def classify_ema_direction(
+        candle_closes: list[float],
+        ema7_period: int = 7,
+        ema20_period: int = 20,
+    ) -> str:
+        """Classify trend direction using EMA 7 vs EMA 20 alignment."""
+        if len(candle_closes) < ema20_period:
+            return "NEUTRAL"
+
+        def _ema(data: list[float], period: int) -> float:
+            multiplier = 2 / (period + 1)
+            ema = data[0]
+            for price in data[1:]:
+                ema = (price - ema) * multiplier + ema
+            return ema
+
+        ema7 = _ema(candle_closes[-ema7_period * 2:], ema7_period)
+        ema20 = _ema(candle_closes[-ema20_period * 2:], ema20_period)
+
+        if ema7 > ema20:
+            return "BULLISH"
+        elif ema7 < ema20:
+            return "BEARISH"
+        return "NEUTRAL"
+
     def classify_raw(
         self,
         adx_value: float | None,
         vwap_consistency_pct: float | None,
         atr_value: float | None,
         atr_avg: float | None,
+        ema_direction: str | None = None,
     ) -> MarketRegime:
         """Pure classification without persistence.
 
@@ -175,7 +202,17 @@ class MarketRegimeClassifier:
         ):
             return MarketRegime.RANGING
 
-        # 4. NEUTRAL: default
+        # 4. Borderline tie-break: ADX between 20-25, use EMA direction if provided
+        if (
+            ema_direction is not None
+            and self.config.adx_ranging_threshold <= adx_value <= self.config.adx_trending_threshold
+        ):
+            if ema_direction == "BULLISH":
+                return MarketRegime.TRENDING
+            elif ema_direction == "BEARISH":
+                return MarketRegime.RANGING
+
+        # 5. NEUTRAL: default
         return MarketRegime.NEUTRAL
 
     def classify(

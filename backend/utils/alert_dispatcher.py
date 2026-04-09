@@ -4,8 +4,15 @@ and dispatching them via the notification system.
 """
 
 import logging
+from enum import Enum
 
 logger = logging.getLogger(__name__)
+
+
+class AlertLevel(str, Enum):
+    RED = "RED"        # Critical: crash, SL failure, kill switch
+    YELLOW = "YELLOW"  # Warnings: trade events, entry, exit, SL hit
+    GREEN = "GREEN"    # Info: startup, daily report, config change
 
 
 async def dispatch_pending_alerts(
@@ -54,8 +61,10 @@ async def _dispatch_alert(notification_manager, alert: dict, event: str) -> None
     """Map alert event type to notification method and dispatch."""
     try:
         if event == "broker_failover":
+            alert["level"] = AlertLevel.RED
             message = (
-                f"Broker failover: {alert.get('from_broker', '?')} → "
+                f"[{AlertLevel.RED.value}] Broker failover: "
+                f"{alert.get('from_broker', '?')} → "
                 f"{alert.get('to_broker', '?')}\n"
                 f"Error: {alert.get('primary_error', 'Unknown')}\n"
                 f"Time: {alert.get('timestamp', '?')}"
@@ -63,9 +72,10 @@ async def _dispatch_alert(notification_manager, alert: dict, event: str) -> None
             await notification_manager.send_alert(message)
 
         elif event == "websocket_disconnect":
+            alert["level"] = AlertLevel.RED
             ws_name = alert.get("ws_name", "unknown")
             message = (
-                f"WebSocket disconnected: {ws_name}\n"
+                f"[{AlertLevel.RED.value}] WebSocket disconnected: {ws_name}\n"
                 f"Backoff: {alert.get('backoff_seconds', '?')}s\n"
                 f"Reconnect attempts: {alert.get('reconnect_attempts', '?')}\n"
                 f"Time: {alert.get('timestamp', '?')}"
@@ -73,7 +83,11 @@ async def _dispatch_alert(notification_manager, alert: dict, event: str) -> None
             await notification_manager.send_alert(message)
 
         else:
-            message = f"Unknown alert event: {event}\nPayload: {alert}"
+            alert["level"] = AlertLevel.YELLOW
+            message = (
+                f"[{AlertLevel.YELLOW.value}] Unknown alert event: {event}\n"
+                f"Payload: {alert}"
+            )
             await notification_manager.send_warning(message)
 
     except Exception as e:

@@ -1033,6 +1033,8 @@ class RiskManager:
         symbol: str = "",
         account_id: str = "",
         config: RiskConfig | None = None,
+        prev_candle_low: Decimal | None = None,
+        prev_candle_high: Decimal | None = None,
     ) -> TrailingStopResult:
         """Evaluate whether trailing stop-loss should be updated.
 
@@ -1124,10 +1126,32 @@ class RiskManager:
 
         # 2.6 Calculate new SL
         lock = Decimal(str(effective_lock_pct))
-        if direction_upper == "LONG":
-            new_sl = entry_price + (new_peak * lock)
+        # At exactly 1R: move to breakeven (entry price)
+        if r_multiple >= Decimal(str(activation_r)) and r_multiple < Decimal(str(tighten_r)):
+            if direction_upper == "LONG":
+                # Candle-structure trailing: use prev candle low if available
+                if prev_candle_low is not None and prev_candle_low > entry_price:
+                    new_sl = prev_candle_low
+                else:
+                    new_sl = entry_price  # breakeven
+            else:
+                if prev_candle_high is not None and prev_candle_high < entry_price:
+                    new_sl = prev_candle_high
+                else:
+                    new_sl = entry_price  # breakeven
         else:
-            new_sl = entry_price - (new_peak * lock)
+            # Beyond tighten_r: tight candle-structure trail
+            if direction_upper == "LONG":
+                if prev_candle_low is not None:
+                    new_sl = prev_candle_low
+                else:
+                    # Fallback to percentage if no candle data
+                    new_sl = entry_price + (new_peak * lock)
+            else:
+                if prev_candle_high is not None:
+                    new_sl = prev_candle_high
+                else:
+                    new_sl = entry_price - (new_peak * lock)
 
         # 2.11 Safety check: SL should never move against direction
         if direction_upper == "LONG" and new_sl < current_sl:
@@ -1272,6 +1296,49 @@ class RiskManager:
             block_reason=block_reason,
             minutes_to_squareoff=minutes_to_squareoff,
         )
+
+    def check_cooldown(
+        self,
+        account_id: str,
+        last_trade_pnl: float,
+        last_trade_closed_at: datetime,
+        cooldown_minutes: int = 15,
+    ) -> bool:
+        """Return True if account is in cooldown (should NOT trade).
+
+        Cooldown applies when the last trade was a loss AND less than
+        cooldown_minutes have elapsed since it closed.  Pure calculation
+        -- no DB access.
+        """
+        if last_trade_pnl >= 0:
+            return False
+        elapsed = (datetime.now(last_trade_closed_at.tzinfo) - last_trade_closed_at).total_seconds() / 60
+        return elapsed < cooldown_minutes
+
+    def check_daily_profit_target(
+        self,
+        daily_pnl: float,
+        capital: float,
+        target_pct: float = 0.02,
+    ) -> bool:
+        """Return True if daily profit target has been reached.
+
+        target_pct is a decimal fraction (0.02 = 2%).  Pure calculation.
+        """
+        if capital <= 0:
+            return False
+        return daily_pnl >= capital * target_pct
+
+    def check_max_trades_per_day(
+        self,
+        trade_count: int,
+        max_trades: int = 6,
+    ) -> bool:
+        """Return True if maximum daily trades reached.
+
+        Pure calculation -- no DB access.
+        """
+        return trade_count >= max_trades
 
     def check_daily_loss_limit(self, account_id: str) -> DailyLossResult:
         """Check if account has hit daily loss limit.

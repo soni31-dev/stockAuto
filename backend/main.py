@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from backend.api.auth import verify_token
 from backend.api.middleware.rate_limit import RateLimitMiddleware
-from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, paper_trading, positions, system, trades
+from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, paper_trading, positions, system, trades, watchlist
 from backend.api.routes.positions import ws_router as positions_ws_router
 from backend.api.routes.system import trading_router
 from backend.database import close_engine, get_async_session
@@ -58,6 +58,84 @@ async def lifespan(app: FastAPI):
 
         logger.info("Startup auto-connect: %d/%d accounts connected", connected, len(accounts))
 
+        # Seed config defaults if system_config is empty
+        try:
+            from backend.utils.seed_config import seed_config_if_empty
+            db_seed = get_async_session()
+            async with db_seed as seed_session:
+                seeded = await seed_config_if_empty(seed_session)
+                if seeded:
+                    logger.info("Seeded %d config defaults on first run", seeded)
+        except Exception as e:
+            logger.warning("Config seeding failed: %s", e)
+
+        # Run crash recovery — reconcile DB positions with broker
+        try:
+            from backend.core.crash_recovery import CrashRecoveryManager
+            recovery = CrashRecoveryManager()
+            # Build fyers_clients dict from authenticated accounts
+            fyers_clients = {}
+            for acct in accounts:
+                client = mgr.get_client(str(acct.id))
+                if client:
+                    fyers_clients[str(acct.id)] = client
+            if fyers_clients:
+                db_recovery = get_async_session()
+                async with db_recovery as recovery_session:
+                    await recovery.run_startup_recovery(
+                        accounts=list(fyers_clients.keys()),
+                        db_session=recovery_session,
+                        fyers_clients=fyers_clients,
+                    )
+                logger.info("Crash recovery completed for %d accounts", len(fyers_clients))
+        except Exception as e:
+            logger.warning("Crash recovery failed (non-fatal): %s", e)
+
+        # Initialize trading orchestrator
+        try:
+            import asyncio as _asyncio
+            from backend.core.trading_orchestrator import TradingOrchestrator
+            from backend.core.kill_switch import KillSwitchManager
+            from backend.core.risk_manager import RiskManager
+
+            kill_switch = KillSwitchManager()
+            risk_manager = RiskManager()
+
+            # Restore kill switch state from DB (survives restarts)
+            try:
+                from sqlalchemy import text as _text
+                db_ks = get_async_session()
+                async with db_ks as ks_session:
+                    row = await ks_session.execute(
+                        _text("SELECT parameter_value FROM system_config "
+                              "WHERE parameter_name = 'kill_switch_global_stop'")
+                    )
+                    ks_val = row.scalar()
+                    if ks_val and ks_val.lower() == "true":
+                        kill_switch.restore_from_db(global_stop=True, stopped_accounts=set())
+                        logger.warning("Kill switch restored from DB — trading halted")
+            except Exception as e:
+                logger.debug("Kill switch restore skipped: %s", e)
+
+            orchestrator = TradingOrchestrator(
+                kill_switch=kill_switch,
+                risk_manager=risk_manager,
+            )
+            orchestrator.set_active_accounts(accounts)
+
+            # Only start scheduler if kill switch is not active
+            if not kill_switch._global_stop:
+                orchestrator.start_scheduler()
+                _asyncio.create_task(orchestrator.start_exit_monitoring())
+                logger.info("Trading orchestrator started with exit monitoring")
+            else:
+                logger.warning("Trading orchestrator created but NOT started (kill switch active)")
+
+            app.state.orchestrator = orchestrator
+            app.state.kill_switch = kill_switch
+        except Exception as e:
+            logger.warning("Trading orchestrator startup failed: %s", e)
+
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
     except BlockingIOError:
@@ -67,6 +145,15 @@ async def lifespan(app: FastAPI):
 
     yield
     logger.info("stock_Automation API shutting down")
+
+    # Stop trading orchestrator
+    if hasattr(app, 'state') and hasattr(app.state, 'orchestrator'):
+        try:
+            app.state.orchestrator.stop()
+            logger.info("Trading orchestrator stopped")
+        except Exception as e:
+            logger.warning("Orchestrator shutdown error: %s", e)
+
     await close_engine()
 
 
@@ -96,6 +183,7 @@ app.include_router(backtest.router, prefix="/api/v1")
 app.include_router(audit.router, prefix="/api/v1")
 app.include_router(paper_trading.router, prefix="/api/v1")
 app.include_router(deployment.router, prefix="/api/v1")
+app.include_router(watchlist.router, prefix="/api/v1")
 app.include_router(trading_router, prefix="/api/v1")
 
 # Health check (root level, no prefix — used by Nginx and monitoring)

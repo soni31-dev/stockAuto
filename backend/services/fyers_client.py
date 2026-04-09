@@ -4,6 +4,7 @@ Handles authentication flow, token management, and retry logic.
 """
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -324,6 +325,10 @@ class FyersAuthManager(BrokerAPI):
     async def place_order(self, order_data: dict) -> OrderResponse:
         """Place an order via FYERS API.
 
+        Retries up to 2 times on exception (3 total attempts) with a 0.5 s
+        pause between retries.  API error responses (non-exception) are NOT
+        retried because they usually indicate a validation problem.
+
         Args:
             order_data: Dict with FYERS order parameters (symbol, qty, type, side, etc.)
 
@@ -340,37 +345,63 @@ class FyersAuthManager(BrokerAPI):
                 attempts=0,
             )
 
-        try:
-            response = self._fyers_model.place_order(data=order_data)
-            if isinstance(response, dict) and response.get("s") == "ok":
-                return OrderResponse(
-                    order_id=str(response.get("id", "")),
-                    status="ok",
-                    message=response.get("message", "Order placed"),
-                    success=True,
+        max_attempts = 3  # 1 initial + 2 retries
+        last_error = ""
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                logger.info(
+                    "FYERS place_order attempt %d: symbol=%s, qty=%s, side=%s",
+                    attempt,
+                    order_data.get("symbol", ""),
+                    order_data.get("qty", ""),
+                    order_data.get("side", ""),
                 )
-            else:
-                error_msg = (
-                    response.get("message", "Order failed")
-                    if isinstance(response, dict)
-                    else str(response)
+                response = self._fyers_model.place_order(data=order_data)
+                if isinstance(response, dict) and response.get("s") == "ok":
+                    return OrderResponse(
+                        order_id=str(response.get("id", "")),
+                        status="ok",
+                        message=response.get("message", "Order placed"),
+                        success=True,
+                    )
+                else:
+                    last_error = (
+                        response.get("message", "Order failed")
+                        if isinstance(response, dict)
+                        else str(response)
+                    )
+                    logger.warning(
+                        "FYERS place_order attempt %d failed: %s",
+                        attempt,
+                        last_error,
+                    )
+                    # API returned error (not exception) — don't retry
+                    return OrderResponse(
+                        order_id="",
+                        status="error",
+                        message=last_error,
+                        success=False,
+                    )
+            except AuthenticationError:
+                raise
+            except Exception as e:
+                last_error = str(e)
+                logger.warning(
+                    "FYERS place_order attempt %d exception: %s",
+                    attempt,
+                    last_error,
                 )
-                return OrderResponse(
-                    order_id="",
-                    status="error",
-                    message=error_msg,
-                    success=False,
-                )
-        except AuthenticationError:
-            raise
-        except Exception as e:
-            logger.error("FYERS place_order error: %s", str(e))
-            return OrderResponse(
-                order_id="",
-                status="error",
-                message=str(e),
-                success=False,
-            )
+                if attempt < max_attempts:
+                    time.sleep(0.5)
+                    continue
+
+        return OrderResponse(
+            order_id="",
+            status="error",
+            message=last_error,
+            success=False,
+        )
 
     async def modify_order(self, order_data: dict) -> OrderResponse:
         """Modify an existing order via FYERS API.
@@ -572,6 +603,66 @@ class FyersAuthManager(BrokerAPI):
                 message=str(e),
                 success=False,
             )
+
+    def ensure_sl_placed(
+        self,
+        account_access_token: str,
+        symbol: str,
+        expected_sl_type: str = "SL",
+    ) -> bool:
+        """Check whether a stop-loss order exists for *symbol* in the orderbook.
+
+        This is a post-placement safety check: after placing a trade + SL,
+        callers can verify the SL actually appeared in the orderbook.
+
+        Args:
+            account_access_token: FYERS access token (currently unused;
+                the method uses the already-initialised ``_fyers_model``).
+            symbol: Trading symbol to look for (e.g. ``NSE:RELIANCE-EQ``).
+            expected_sl_type: Order type string to match (default ``"SL"``).
+
+        Returns:
+            ``True`` if at least one open order for *symbol* has a type
+            matching *expected_sl_type*; ``False`` otherwise.
+        """
+        if self._fyers_model is None:
+            logger.warning("ensure_sl_placed: _fyers_model is None — not authenticated")
+            return False
+
+        try:
+            response = self._fyers_model.orderbook()
+            if not isinstance(response, dict) or response.get("s") != "ok":
+                logger.warning(
+                    "ensure_sl_placed: orderbook call failed: %s",
+                    response.get("message", response) if isinstance(response, dict) else response,
+                )
+                return False
+
+            orders = response.get("orderBook", [])
+            for order in orders:
+                if (
+                    order.get("symbol") == symbol
+                    and order.get("type") == expected_sl_type
+                    and order.get("status") in (None, 6, "6", "pending", "open")
+                ):
+                    logger.info(
+                        "ensure_sl_placed: SL order found for %s (order_id=%s)",
+                        symbol,
+                        order.get("id", ""),
+                    )
+                    return True
+
+            logger.warning(
+                "ensure_sl_placed: NO %s order found for %s in orderbook (%d orders checked)",
+                expected_sl_type,
+                symbol,
+                len(orders),
+            )
+            return False
+
+        except Exception as exc:
+            logger.warning("ensure_sl_placed error: %s", exc)
+            return False
 
     async def authenticate_with_auth_code(self, auth_code: str) -> AuthResult:
         """

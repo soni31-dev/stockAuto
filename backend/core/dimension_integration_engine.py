@@ -3,14 +3,18 @@
 Integrates all 6 confidence dimensions into a single 100-point score:
 Order Flow (30%), EMA (20%), RSI (15%), MACD (15%), S/R+VWAP (10%), FII/DII (10%).
 
+This is the SOLE trade gating engine. The old confidence_engine.py delegates here.
+
 Contains:
 - DimensionWeightConfig: Frozen dataclass for weight configuration
 - DimensionIntegrationResult: Frozen dataclass for integration output
 - DimensionIntegrationEngine: Pure engine combining dimension scores
+- ConfidenceLevel: Trade gating classification
 """
 
 import logging
 from dataclasses import dataclass
+from enum import Enum
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +59,17 @@ _NORMALIZERS: dict[str, dict] = {
 
 # Dimension names in canonical order
 _DIMENSION_NAMES = ("order_flow", "ema", "rsi", "macd", "sr_vwap", "fii_dii")
+
+# Trade gating thresholds (spec: >=70 HIGH, 60-69 MODERATE, <60 NO_TRADE)
+CONFIDENCE_HIGH_THRESHOLD = 70
+CONFIDENCE_MODERATE_THRESHOLD = 60
+
+
+class ConfidenceLevel(str, Enum):
+    """Trade gating classification from 6-dimension score."""
+    HIGH = "HIGH"            # score >= 70 — full trade
+    MODERATE = "MODERATE"    # score 60-69 — trade if structure supports
+    NO_TRADE = "NO_TRADE"   # score < 60 — blocked
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +158,8 @@ class DimensionIntegrationResult:
     dimensions_available: int
     dimensions_missing: tuple[str, ...]
     raw_scores: dict[str, object]
+    confidence_level: str = ConfidenceLevel.NO_TRADE
+    trade_allowed: bool = False
 
     def to_json(self) -> dict:
         """Return dict suitable for JSONB storage."""
@@ -250,6 +267,8 @@ class DimensionIntegrationEngine:
                 dimensions_available=0,
                 dimensions_missing=tuple(_DIMENSION_NAMES),
                 raw_scores={},
+                confidence_level=ConfidenceLevel.NO_TRADE,
+                trade_allowed=False,
             )
 
         # Redistribute weights among available dimensions
@@ -267,6 +286,9 @@ class DimensionIntegrationEngine:
 
         final = min(100, round(weighted_sum))
 
+        # Trade gating per spec: >=70 HIGH, 60-69 MODERATE, <60 NO_TRADE
+        level = self.classify_confidence(final)
+
         return DimensionIntegrationResult(
             symbol=symbol, timeframe=timeframe,
             final_score=final,
@@ -275,7 +297,22 @@ class DimensionIntegrationEngine:
             dimensions_available=len(available),
             dimensions_missing=tuple(missing),
             raw_scores=raw,
+            confidence_level=level,
+            trade_allowed=(level != ConfidenceLevel.NO_TRADE),
         )
+
+    @staticmethod
+    def classify_confidence(score: int) -> ConfidenceLevel:
+        """Classify a confidence score into a gating level.
+
+        Per spec: >=70 HIGH, 60-69 MODERATE, <60 NO_TRADE.
+        """
+        if score >= CONFIDENCE_HIGH_THRESHOLD:
+            return ConfidenceLevel.HIGH
+        elif score >= CONFIDENCE_MODERATE_THRESHOLD:
+            return ConfidenceLevel.MODERATE
+        else:
+            return ConfidenceLevel.NO_TRADE
 
     def integrate_from_results(
         self,

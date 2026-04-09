@@ -511,7 +511,7 @@ class LiquidityFilter:
 # Module-level defaults for ATR volatility filter
 DEFAULT_ATR_VOL_PERIOD_DAYS = 14
 DEFAULT_ATR_VOL_MIN_PCT = 0.5
-DEFAULT_ATR_VOL_MAX_PCT = 5.0
+DEFAULT_ATR_VOL_MAX_PCT = 3.0
 DEFAULT_ATR_VOL_SCORING_THRESHOLDS: tuple[tuple[str, float], ...] = (
     ("high", 1.5),
     ("medium", 1.0),
@@ -949,7 +949,7 @@ class MarketCapClassifier:
 
 # Module-level defaults for watchlist scoring
 DEFAULT_WS_FINAL_SIZE = 20
-DEFAULT_WS_MIN_SCORE = 25
+DEFAULT_WS_MIN_SCORE = 35
 
 # DB parameter names → processing keys for watchlist scoring
 _WS_DB_PARAM_MAP: dict[str, str] = {

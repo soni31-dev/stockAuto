@@ -78,11 +78,11 @@ class TestBullishEngulfingDetection:
         names = [r.name for r in results]
         assert "Bullish Engulfing" not in names
 
-    def test_no_bullish_engulfing_when_current_too_small(self):
-        """Current body must fully engulf prior body."""
-        # Prior: bearish body 90-100, Current: bullish body 91-99 (doesn't engulf)
+    def test_no_bullish_engulfing_when_range_too_small(self):
+        """Current range must fully engulf prior range (body+wick per spec)."""
+        # Prior: range 89-101, Current: range 90-100 (doesn't engulf prior range)
         prev = _candle("100", "101", "89", "90")
-        curr = _candle("91", "103", "87", "99")
+        curr = _candle("91", "100", "90", "99")
         detector = PatternDetector()
         results = detector.detect_dual_patterns(prev, curr)
         names = [r.name for r in results]
@@ -134,11 +134,11 @@ class TestBearishEngulfingDetection:
         names = [r.name for r in results]
         assert "Bearish Engulfing" not in names
 
-    def test_no_bearish_engulfing_when_current_too_small(self):
-        """Current body must fully engulf prior body."""
-        # Prior: bullish body 90-100, Current: bearish body 91-99 (doesn't engulf)
+    def test_no_bearish_engulfing_when_range_too_small(self):
+        """Current range must fully engulf prior range (body+wick per spec)."""
+        # Prior: range 89-101, Current: range 90-100 (doesn't engulf prior range)
         prev = _candle("90", "101", "89", "100")
-        curr = _candle("99", "103", "87", "91")
+        curr = _candle("99", "100", "90", "91")
         detector = PatternDetector()
         results = detector.detect_dual_patterns(prev, curr)
         names = [r.name for r in results]
@@ -361,9 +361,9 @@ class TestNoDualPatternDetected:
 
     def test_ordinary_candle_pair_returns_empty(self):
         """Two ordinary candles matching no dual pattern return empty list."""
-        # Two small-bodied candles with no engulfing or piercing relationship
+        # Two candles with overlapping but not contained ranges — not inside bar
         prev = _candle("95", "100", "90", "97")
-        curr = _candle("96", "99", "93", "98")
+        curr = _candle("96", "101", "91", "98")
         detector = PatternDetector()
         results = detector.detect_dual_patterns(prev, curr)
         assert isinstance(results, list)
@@ -414,11 +414,11 @@ class TestEngulfingBoundaryConditions:
         names = [r.name for r in results]
         assert "Bullish Engulfing" in names
 
-    def test_bullish_engulfing_current_slightly_smaller_rejected(self):
-        """Current body slightly smaller than prior body should NOT match."""
-        # Prior: bearish body 90-100, Current: bullish body 90.1-99.9
+    def test_bullish_engulfing_current_range_smaller_rejected(self):
+        """Current range smaller than prior range should NOT match (spec: full range engulf)."""
+        # Prior: range 89-101, Current: range 89.5-100.5 (doesn't fully contain prior)
         prev = _candle("100", "101", "89", "90")
-        curr = _candle("90.1", "101", "89", "99.9")
+        curr = _candle("90.1", "100.5", "89.5", "99.9")
         detector = PatternDetector()
         results = detector.detect_dual_patterns(prev, curr)
         names = [r.name for r in results]

@@ -12,6 +12,7 @@ import pytest
 
 from backend.core.pattern_detector import (
     CandleData,
+    Direction,
     PatternDetector,
     PatternResult,
 )
@@ -487,3 +488,99 @@ class TestScannerLifecycle:
         scanner.start()
         scanner.start()  # Should not raise, reuses or recreates
         scanner.stop()
+
+
+# ================================
+# Timeframe Priority Dedup Tests
+# ================================
+
+class TestTimeframePriority:
+    """Tests for 1H > 15M > 5M priority deduplication."""
+
+    def test_1h_overrides_5m_same_symbol(self):
+        """1H pattern takes priority over 5M for same symbol."""
+        scanner = TimeframeScanner(PatternDetector())
+        results = {
+            "5m": [ScanResult(
+                timeframe="5m", symbol="RELIANCE",
+                patterns=(PatternResult(
+                    name="Hammer", direction=Direction.LONG, confidence=55,
+                    symbol="RELIANCE", timeframe="5m",
+                    timestamp=datetime(2026, 3, 8, 10, 0),
+                ),),
+                scan_duration_ms=1.0,
+                timestamp=datetime(2026, 3, 8, 10, 0),
+            )],
+            "1h": [ScanResult(
+                timeframe="1h", symbol="RELIANCE",
+                patterns=(PatternResult(
+                    name="Morning Star", direction=Direction.LONG, confidence=75,
+                    symbol="RELIANCE", timeframe="1h",
+                    timestamp=datetime(2026, 3, 8, 10, 0),
+                ),),
+                scan_duration_ms=1.0,
+                timestamp=datetime(2026, 3, 8, 10, 0),
+            )],
+        }
+        prioritized = scanner.prioritize_results(results)
+        assert len(prioritized) == 1
+        assert prioritized[0].timeframe == "1h"
+
+    def test_different_symbols_both_kept(self):
+        """Different symbols on different timeframes are both kept."""
+        scanner = TimeframeScanner(PatternDetector())
+        results = {
+            "5m": [ScanResult(
+                timeframe="5m", symbol="RELIANCE",
+                patterns=(PatternResult(
+                    name="Hammer", direction=Direction.LONG, confidence=55,
+                    symbol="RELIANCE", timeframe="5m",
+                    timestamp=datetime(2026, 3, 8, 10, 0),
+                ),),
+                scan_duration_ms=1.0,
+                timestamp=datetime(2026, 3, 8, 10, 0),
+            )],
+            "15m": [ScanResult(
+                timeframe="15m", symbol="TCS",
+                patterns=(PatternResult(
+                    name="Marubozu", direction=Direction.LONG, confidence=60,
+                    symbol="TCS", timeframe="15m",
+                    timestamp=datetime(2026, 3, 8, 10, 0),
+                ),),
+                scan_duration_ms=1.0,
+                timestamp=datetime(2026, 3, 8, 10, 0),
+            )],
+        }
+        prioritized = scanner.prioritize_results(results)
+        assert len(prioritized) == 2
+        symbols = {sr.symbol for sr in prioritized}
+        assert symbols == {"RELIANCE", "TCS"}
+
+    def test_empty_patterns_skipped(self):
+        """ScanResults with no patterns are excluded."""
+        scanner = TimeframeScanner(PatternDetector())
+        results = {
+            "5m": [ScanResult(
+                timeframe="5m", symbol="RELIANCE", patterns=(),
+                scan_duration_ms=1.0, timestamp=datetime(2026, 3, 8, 10, 0),
+            )],
+        }
+        prioritized = scanner.prioritize_results(results)
+        assert len(prioritized) == 0
+
+    def test_15m_overrides_5m(self):
+        """15M takes priority over 5M."""
+        scanner = TimeframeScanner(PatternDetector())
+        p5 = PatternResult(name="Hammer", direction=Direction.LONG, confidence=55,
+                           symbol="INFY", timeframe="5m", timestamp=datetime(2026, 3, 8, 10, 0))
+        p15 = PatternResult(name="Engulfing", direction=Direction.LONG, confidence=65,
+                            symbol="INFY", timeframe="15m", timestamp=datetime(2026, 3, 8, 10, 0))
+        results = {
+            "5m": [ScanResult(timeframe="5m", symbol="INFY", patterns=(p5,),
+                              scan_duration_ms=1.0, timestamp=datetime(2026, 3, 8, 10, 0))],
+            "15m": [ScanResult(timeframe="15m", symbol="INFY", patterns=(p15,),
+                               scan_duration_ms=1.0, timestamp=datetime(2026, 3, 8, 10, 0))],
+        }
+        prioritized = scanner.prioritize_results(results)
+        assert len(prioritized) == 1
+        assert prioritized[0].timeframe == "15m"

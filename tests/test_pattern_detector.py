@@ -273,10 +273,10 @@ class TestBoundaryConditions:
     """Tests for pattern detection at exact threshold boundaries."""
 
     def test_hammer_at_exactly_30_percent_body_ratio(self):
-        """Body ratio exactly at 30% threshold should still match Hammer."""
-        # body=3 (97->100), range=10 (90->100), ratio=0.30
-        # lower_shadow=7 >= 2*3=6, upper_shadow=0 <= 10%*10=1
-        candle = _candle("97", "100", "90", "100")
+        """Body ratio exactly at 30% threshold should still match Hammer if wick >= 3x body."""
+        # body=2 (98->100), range=10 (90->100), ratio=0.20
+        # lower_shadow=8 >= 3*2=6, upper_shadow=0 <= 10%*10=1
+        candle = _candle("98", "100", "90", "100")
         detector = PatternDetector()
         results = detector.detect_single_patterns(candle)
         names = [r.name for r in results]

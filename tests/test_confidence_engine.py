@@ -504,11 +504,26 @@ class TestCalculate:
         assert result.total_score == 40
         assert result.trade_allowed is False
 
-    def test_threshold_boundary_50_allowed(self):
+    def test_threshold_boundary_60_allowed(self):
         from backend.core.confidence_engine import BaseConfidenceScorer
 
         scorer = BaseConfidenceScorer()
-        # dual=30 + both=20 + low=0 = 50 (>=50)
+        # triple=40 + both=20 + low=0 = 60 (>=60)
+        pattern = _make_pattern("Morning Star", confidence=75)
+        ema = _make_ema_result(True, True)
+        candles = _make_candle_sequence(
+            [100.0] * 21,
+            [100000] * 20 + [80000],
+        )
+        result = scorer.calculate(pattern, ema, candles)
+        assert result.total_score == 60
+        assert result.trade_allowed is True
+
+    def test_threshold_boundary_59_blocked(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        # dual=30 + both=20 + low=0 = 50 (<60)
         pattern = _make_pattern("Bullish Engulfing", confidence=65)
         ema = _make_ema_result(True, True)
         candles = _make_candle_sequence(
@@ -517,7 +532,7 @@ class TestCalculate:
         )
         result = scorer.calculate(pattern, ema, candles)
         assert result.total_score == 50
-        assert result.trade_allowed is True
+        assert result.trade_allowed is False
 
     def test_none_ema_still_works(self):
         from backend.core.confidence_engine import BaseConfidenceScorer
@@ -528,9 +543,10 @@ class TestCalculate:
             [100.0] * 21,
             [100000] * 20 + [200000],  # >150%=10
         )
-        result = scorer.calculate(pattern, None, candles)
+        rsi = _make_rsi_result(50.0)  # neutral=10
+        result = scorer.calculate(pattern, None, candles, rsi_result=rsi)
         assert result.ema_score == 0
-        assert result.total_score == 50  # 40 + 0 + 10
+        assert result.total_score == 60  # 40 + 0 + 10 + 10
         assert result.trade_allowed is True
 
     def test_result_has_pattern_info(self):
@@ -967,11 +983,17 @@ class TestClassifyConfidenceLevel:
         scorer = BaseConfidenceScorer()
         assert scorer.classify_confidence_level(49) == "BLOCKED"
 
-    def test_score_50_normal(self):
+    def test_score_50_blocked(self):
         from backend.core.confidence_engine import BaseConfidenceScorer
 
         scorer = BaseConfidenceScorer()
-        assert scorer.classify_confidence_level(50) == "NORMAL"
+        assert scorer.classify_confidence_level(50) == "BLOCKED"
+
+    def test_score_59_blocked(self):
+        from backend.core.confidence_engine import BaseConfidenceScorer
+
+        scorer = BaseConfidenceScorer()
+        assert scorer.classify_confidence_level(59) == "BLOCKED"
 
     def test_score_60_normal(self):
         from backend.core.confidence_engine import BaseConfidenceScorer
@@ -1077,19 +1099,19 @@ class TestCalculateThresholdEnforcement:
         assert result.block_reason == "CONFIDENCE_TOO_LOW"
         assert result.position_size_modifier == 0.0
 
-    def test_normal_score_50(self):
+    def test_normal_score_60(self):
         from backend.core.confidence_engine import BaseConfidenceScorer
 
         scorer = BaseConfidenceScorer()
-        # dual=30 + both=20 + low=0 = 50 (>=50 and <=70)
-        pattern = _make_pattern("Bullish Engulfing", confidence=65)
+        # triple=40 + both=20 + low=0 = 60 (>=60 and <=70)
+        pattern = _make_pattern("Morning Star", confidence=75)
         ema = _make_ema_result(True, True)
         candles = _make_candle_sequence(
             [100.0] * 21,
             [100000] * 20 + [80000],
         )
         result = scorer.calculate(pattern, ema, candles)
-        assert result.total_score == 50
+        assert result.total_score == 60
         assert result.trade_allowed is True
         assert result.confidence_level == "NORMAL"
         assert result.block_reason == ""
@@ -1166,7 +1188,7 @@ class TestCalculateThresholdEnforcement:
 
         assert result.trade_allowed is False
         assert any(
-            "Trade blocked for RELIANCE on 5m: CONFIDENCE_TOO_LOW (score=40, threshold=50)"
+            "Trade blocked for RELIANCE on 5m: CONFIDENCE_TOO_LOW (score=40, threshold=60)"
             in record.message
             for record in caplog.records
         )
@@ -1175,7 +1197,8 @@ class TestCalculateThresholdEnforcement:
         from backend.core.confidence_engine import BaseConfidenceScorer
 
         scorer = BaseConfidenceScorer()
-        pattern = _make_pattern("Bullish Engulfing", confidence=65)
+        # triple=40 + both=20 + low=0 = 60 (>=60, NORMAL)
+        pattern = _make_pattern("Morning Star", confidence=75)
         ema = _make_ema_result(True, True)
         candles = _make_candle_sequence(
             [100.0] * 21,
@@ -1247,9 +1270,9 @@ class TestBatchThresholdEnforcement:
                 None,
                 None,
             ),
-            # dual=30 + both=20 + low=0 = 50 → NORMAL
+            # triple=40 + both=20 + low=0 = 60 → NORMAL
             (
-                _make_pattern("Bullish Engulfing", confidence=65),
+                _make_pattern("Morning Star", confidence=75),
                 _make_ema_result(True, True),
                 candles_low,
                 None,
@@ -1327,12 +1350,12 @@ class TestEventAdjustmentIntegration:
 
     def test_calculate_without_event_adjustment_unchanged(self):
         """calculate() without event_adjustment works exactly as before (backward compat)."""
-        pattern = _make_pattern(confidence=55)  # single → 20
+        pattern = _make_pattern(confidence=75)  # triple → 40
         ema = _make_ema_result(price_above_fast=True, price_above_slow=True)  # both → 20
-        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # high vol → 10
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [80000])  # low vol → 0
 
         result = self.scorer.calculate(pattern, ema, candles)
-        assert result.total_score == 50  # 20+20+10
+        assert result.total_score == 60  # 40+20+0
         assert result.trade_allowed is True
         assert result.confidence_level == "NORMAL"
         assert result.block_reason == ""
@@ -1341,25 +1364,26 @@ class TestEventAdjustmentIntegration:
 
     def test_event_adjustment_raises_threshold(self):
         """Event adjustment raises threshold, blocking previously allowed scores (AC #1)."""
-        pattern = _make_pattern(confidence=55)  # single → 20
+        pattern = _make_pattern(confidence=75)  # triple → 40
         ema = _make_ema_result(price_above_fast=True, price_above_slow=True)  # → 20
-        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # → 10
-        # total = 50, base threshold = 50 → would be NORMAL
-        # With +15 adjustment → threshold = 65, score 50 < 65 → BLOCKED
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [80000])  # → 0
+        # total = 60, base threshold = 60 → would be NORMAL
+        # With +15 adjustment → threshold = 75, score 60 < 75 → BLOCKED
 
         adj = self._make_event_adjustment(total_adjustment=15)
         result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
-        assert result.total_score == 50
+        assert result.total_score == 60
         assert result.trade_allowed is False
         assert result.block_reason == "EVENT_CONFIDENCE_TOO_LOW"
-        assert result.event_adjusted_threshold == 65
+        assert result.event_adjusted_threshold == 75
         assert "RBI_POLICY" in result.event_active_events
 
     def test_event_adjustment_zero_no_effect(self):
         """Zero adjustment has no effect on threshold."""
-        pattern = _make_pattern(confidence=55)
-        ema = _make_ema_result(price_above_fast=True, price_above_slow=True)
-        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])
+        pattern = _make_pattern(confidence=75)  # triple → 40
+        ema = _make_ema_result(price_above_fast=True, price_above_slow=True)  # → 20
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [80000])  # → 0
+        # total = 60, threshold = 60 → NORMAL
 
         adj = self._make_event_adjustment(total_adjustment=0, active_events=())
         result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
@@ -1394,7 +1418,7 @@ class TestEventAdjustmentIntegration:
         pattern = _make_pattern(confidence=70)  # triple → 40
         ema = _make_ema_result()  # → 20
         candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])  # → 10
-        # total = 70, base threshold = 50
+        # total = 70, base threshold = 60
 
         adj = self._make_event_adjustment(
             total_adjustment=25,
@@ -1402,10 +1426,10 @@ class TestEventAdjustmentIntegration:
             details=(("RBI_POLICY", 15), ("FO_EXPIRY", 10)),
         )
         result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
-        # threshold = 50 + 25 = 75, score 70 < 75 → BLOCKED
+        # threshold = 60 + 25 = 85, score 70 < 85 → BLOCKED
         assert result.trade_allowed is False
         assert result.block_reason == "EVENT_CONFIDENCE_TOO_LOW"
-        assert result.event_adjusted_threshold == 75
+        assert result.event_adjusted_threshold == 85
 
     def test_event_adjustment_clamped_to_100(self):
         """Threshold clamped to 100 when adjustment too large (AC #3)."""
@@ -1415,7 +1439,7 @@ class TestEventAdjustmentIntegration:
 
         adj = self._make_event_adjustment(total_adjustment=60)
         result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
-        # threshold = min(50 + 60, 100) = 100
+        # threshold = min(60 + 60, 100) = 100
         assert result.event_adjusted_threshold == 100
         assert result.trade_allowed is False
 
@@ -1432,10 +1456,10 @@ class TestEventAdjustmentIntegration:
 
         adj = self._make_event_adjustment(total_adjustment=10, active_events=("FO_EXPIRY",))
         result = self.scorer.calculate(pattern, ema, candles, rsi, macd, event_adjustment=adj)
-        # threshold = 50 + 10 = 60, score 90 > 70 → HIGH
+        # threshold = 60 + 10 = 70, score 90 > 70 → HIGH
         assert result.trade_allowed is True
         assert result.confidence_level == "HIGH"
-        assert result.event_adjusted_threshold == 60
+        assert result.event_adjusted_threshold == 70
 
     def test_event_active_events_in_result(self):
         """ConfidenceResult includes active event types."""
@@ -1459,21 +1483,22 @@ class TestEventAdjustmentIntegration:
 
         adj = self._make_event_adjustment(total_adjustment=15, active_events=("RBI_POLICY",))
         entries = [
-            (pattern_low, ema, candles),   # total 50, threshold 65 → BLOCKED
-            (pattern_high, ema, candles),  # total 70, threshold 65 → HIGH (>70)
+            (pattern_low, ema, candles, None, None),   # total 50, threshold 75 → BLOCKED
+            (pattern_high, ema, candles, _make_rsi_result(50.0), None),  # total 80, threshold 75 → HIGH (>70)
         ]
         results = self.scorer.calculate_batch(entries, event_adjustment=adj)
         assert len(results) == 2
         assert results[0].trade_allowed is False
         assert results[0].block_reason == "EVENT_CONFIDENCE_TOO_LOW"
         assert results[1].trade_allowed is True
-        assert results[1].confidence_level == "NORMAL"  # 70 is NORMAL (HIGH requires >70)
+        assert results[1].confidence_level == "HIGH"  # 80 > 70
 
     def test_batch_without_event_adjustment_unchanged(self):
         """calculate_batch() without event_adjustment works as before."""
-        pattern = _make_pattern(confidence=55)
-        ema = _make_ema_result()
-        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [200000])
+        pattern = _make_pattern(confidence=75)  # triple → 40
+        ema = _make_ema_result()  # → 20
+        candles = _make_candle_sequence([100] * 21, [100000] * 20 + [80000])  # → 0
+        # total = 60, threshold = 60 → NORMAL
 
         entries = [(pattern, ema, candles)]
         results = self.scorer.calculate_batch(entries)
@@ -1511,10 +1536,10 @@ class TestEventAdjustmentIntegration:
         pattern = _make_pattern(confidence=55)  # single → 20
         ema = _make_ema_result(price_above_fast=False, price_above_slow=False)  # none → 0
         candles = _make_candle_sequence([100] * 21, [100000] * 20 + [80000])  # low vol → 0
-        # total = 20, base threshold = 50 → BLOCKED normally
-        # With -25 adjustment → threshold = max(0, 25), score 20 < 25 → still BLOCKED
+        # total = 20, base threshold = 60 → BLOCKED normally
+        # With -25 adjustment → threshold = max(0, 35), score 20 < 35 → still BLOCKED
 
         adj = self._make_event_adjustment(total_adjustment=-25, active_events=("BENIGN_EVENT",))
         result = self.scorer.calculate(pattern, ema, candles, event_adjustment=adj)
-        assert result.event_adjusted_threshold == 25
-        assert result.trade_allowed is False  # 20 < 25
+        assert result.event_adjusted_threshold == 35
+        assert result.trade_allowed is False  # 20 < 35

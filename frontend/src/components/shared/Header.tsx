@@ -70,6 +70,30 @@ export default function Header({
           >
             Backtesting
           </Link>
+          <Link
+            to="/paper-trading"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            Paper Trading
+          </Link>
+          <Link
+            to="/watchlist"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            Watchlist
+          </Link>
+          <Link
+            to="/market-regime"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            Regime
+          </Link>
+          <Link
+            to="/audit"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            Audit
+          </Link>
         </nav>
       </div>
       <div className="flex items-center gap-3">
@@ -88,6 +112,18 @@ export default function Header({
           <DropdownMenuContent align="end" className="bg-card border-border">
             <DropdownMenuItem onClick={() => navigate('/accounts')}>
               Account Management
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => navigate('/fii-dii')}>
+              FII/DII Data
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => navigate('/orb-ranges')}>
+              ORB Ranges
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => navigate('/capital-deployment')}>
+              Capital Deployment
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => navigate('/notifications')}>
+              Notifications
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem onClick={logout} className="text-loss">

@@ -159,8 +159,16 @@ class OBIGradientScorer:
             self._history[symbol] = deque()
         self._history[symbol].append((timestamp, obi_value))
 
-        # Base score
-        base_score = self.config.base_points
+        # Base score — graduated bands based on |OBI|
+        abs_obi = abs(obi_value)
+        if abs_obi >= 0.3:
+            base_score = self.config.base_points  # 15
+        elif abs_obi >= 0.15:
+            base_score = 10
+        elif abs_obi >= 0.05:
+            base_score = 5
+        else:
+            base_score = 0
 
         # Gradient
         gradient_value = 0.0

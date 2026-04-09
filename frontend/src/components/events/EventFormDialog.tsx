@@ -144,7 +144,7 @@ export default function EventFormDialog({
             <label className="text-xs text-muted-foreground">Event Type</label>
             <Select
               value={form.event_type}
-              onValueChange={(val) => setForm((f) => ({ ...f, event_type: val }))}
+              onValueChange={(val) => setForm((f) => ({ ...f, event_type: val ?? f.event_type }))}
             >
               <SelectTrigger className="w-full">
                 <SelectValue />
@@ -198,7 +198,7 @@ export default function EventFormDialog({
               <label className="text-xs text-muted-foreground">Risk Level</label>
               <Select
                 value={form.risk_level}
-                onValueChange={(val) => setForm((f) => ({ ...f, risk_level: val }))}
+                onValueChange={(val) => setForm((f) => ({ ...f, risk_level: val ?? f.risk_level }))}
               >
                 <SelectTrigger className="w-full">
                   <SelectValue />

@@ -3,7 +3,13 @@
 Combines pattern strength (0-40), EMA alignment (0-20), volume (0-10),
 RSI neutral momentum (0-10), and MACD histogram direction (0-10)
 into a base confidence score (max 90). Classifies results into
-BLOCKED (<50), NORMAL (50-70), or HIGH (>70) confidence tiers.
+BLOCKED (<60), NORMAL (60-70), or HIGH (>70) confidence tiers.
+
+NOTE: The canonical 6-dimension scoring engine is
+`dimension_integration_engine.DimensionIntegrationEngine`. This engine
+provides pattern-level base scoring. For full trade gating, use the
+6-dimension engine which integrates Order Flow, EMA, RSI, MACD,
+S/R+VWAP, and FII/DII with proper weights.
 
 Supports event-based threshold adjustments (Story 5.2) via optional
 EventAdjustment parameter that raises the minimum confidence threshold
@@ -31,7 +37,7 @@ DEFAULT_PATTERN_SCORES = (("single", 20), ("dual", 30), ("triple", 40), ("chart"
 DEFAULT_EMA_SCORES = (("both", 20), ("mixed", 10), ("none", 0))
 DEFAULT_VOLUME_THRESHOLDS = (("high_pct", 1.5), ("high_score", 10), ("normal_pct", 1.0), ("normal_score", 5))
 DEFAULT_VOLUME_AVG_PERIOD = 20
-DEFAULT_MIN_CONFIDENCE = 50
+DEFAULT_MIN_CONFIDENCE = 60
 DEFAULT_HIGH_CONFIDENCE = 70
 DEFAULT_POSITION_SIZE_BONUS = 0.20
 MAX_BASE_SCORE = 90

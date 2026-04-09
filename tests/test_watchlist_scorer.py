@@ -26,14 +26,14 @@ class TestWatchlistScoringConfigDefaults:
         from backend.core.stock_selector import WatchlistScoringConfig
 
         config = WatchlistScoringConfig()
-        assert config.min_score == 25
+        assert config.min_score == 35
 
     def test_defaults_classmethod(self):
         from backend.core.stock_selector import WatchlistScoringConfig
 
         config = WatchlistScoringConfig.defaults()
         assert config.final_size == 20
-        assert config.min_score == 25
+        assert config.min_score == 35
 
     def test_frozen(self):
         from backend.core.stock_selector import WatchlistScoringConfig
@@ -81,7 +81,7 @@ class TestWatchlistScoringConfigFromDatabase:
         ]
         config = WatchlistScoringConfig.from_database(session)
         assert config.final_size == 30
-        assert config.min_score == 25  # default
+        assert config.min_score == 35  # default
 
     def test_from_database_empty_result(self):
         from backend.core.stock_selector import WatchlistScoringConfig
@@ -90,7 +90,7 @@ class TestWatchlistScoringConfigFromDatabase:
         session.execute.return_value.fetchall.return_value = []
         config = WatchlistScoringConfig.from_database(session)
         assert config.final_size == 20
-        assert config.min_score == 25
+        assert config.min_score == 35
 
     def test_from_database_exception_returns_defaults(self):
         from backend.core.stock_selector import WatchlistScoringConfig
@@ -99,7 +99,7 @@ class TestWatchlistScoringConfigFromDatabase:
         session.execute.side_effect = Exception("DB error")
         config = WatchlistScoringConfig.from_database(session)
         assert config.final_size == 20
-        assert config.min_score == 25
+        assert config.min_score == 35
 
     def test_from_database_invalid_value_uses_default(self, caplog):
         from backend.core.stock_selector import WatchlistScoringConfig
@@ -124,7 +124,7 @@ class TestWatchlistScoringConfigFromDatabase:
         ]
         config = WatchlistScoringConfig.from_database(session)
         assert config.final_size == 20
-        assert config.min_score == 25
+        assert config.min_score == 35
 
     def test_module_defaults_exist(self):
         from backend.core.stock_selector import (
@@ -133,7 +133,7 @@ class TestWatchlistScoringConfigFromDatabase:
         )
 
         assert DEFAULT_WS_FINAL_SIZE == 20
-        assert DEFAULT_WS_MIN_SCORE == 25
+        assert DEFAULT_WS_MIN_SCORE == 35
 
     def test_db_param_map_exists(self):
         from backend.core.stock_selector import _WS_DB_PARAM_MAP
@@ -533,7 +533,7 @@ class TestWatchlistScorerEdgeCases:
 
         scorer = WatchlistScorer()
         assert scorer.config.final_size == 20
-        assert scorer.config.min_score == 25
+        assert scorer.config.min_score == 35
 
 
 # ════════════════════════════════════════════════════════════════════

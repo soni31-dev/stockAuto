@@ -180,3 +180,17 @@ class VolumeDeltaCalculator:
         """Purge all tracking state."""
         self._windows.clear()
         self._prev_volumes.clear()
+
+    @staticmethod
+    def score_volume_delta(delta: float, avg_volume: float) -> int:
+        """Score 0-15 based on volume delta strength relative to average volume."""
+        if avg_volume <= 0:
+            return 0
+        normalized = abs(delta) / avg_volume
+        if normalized >= 0.3:
+            return 15
+        elif normalized >= 0.15:
+            return 10
+        elif normalized >= 0.05:
+            return 5
+        return 0

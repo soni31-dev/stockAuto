@@ -29,7 +29,7 @@ class TestATRVolatilityConfigDefaults:
     def test_defaults_max_pct(self):
         from backend.core.stock_selector import ATRVolatilityConfig
         config = ATRVolatilityConfig.defaults()
-        assert config.max_pct == 5.0
+        assert config.max_pct == 3.0
 
     def test_defaults_scoring_thresholds(self):
         from backend.core.stock_selector import ATRVolatilityConfig
@@ -115,7 +115,7 @@ class TestATRVolatilityConfigFromDatabase:
         config = ATRVolatilityConfig.from_database(mock_session)
         assert config.period_days == 10
         assert config.min_pct == 0.5
-        assert config.max_pct == 5.0
+        assert config.max_pct == 3.0
         assert config.scoring_thresholds == (("high", 1.5), ("medium", 1.0), ("low", 0.5))
 
     def test_unknown_db_param_ignored(self):

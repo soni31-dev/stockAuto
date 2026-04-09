@@ -7,7 +7,7 @@ import { useConfidenceBreakdown } from '@/hooks/useConfidenceBreakdown'
 import ConfidenceChart from '@/components/positions/ConfidenceChart'
 import type { Position } from '@/lib/types'
 import type { ConnectionStatus } from '@/hooks/useWebSocket'
-import type { PnlFlash } from '@/hooks/usePositions'
+// PnlFlash type available from '@/hooks/usePositions' if needed
 import { AlertCircle, Wifi, WifiOff, Loader2, ChevronDown } from 'lucide-react'
 
 function formatPrice(value: number | null): string {
@@ -197,7 +197,7 @@ function PositionRow({ position: p, flash, isExpanded, onToggle, confidenceData 
 }
 
 export default function PositionsTable() {
-  const { positions, pnlFlashes, isLoading, connectionStatus, error } = usePositions()
+  const { positions, pnlFlashes, isLoading, connectionStatus, error: _posError } = usePositions()
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const { breakdown, isLoading: confidenceLoading, error: confidenceError, fetchBreakdown, clearBreakdown } = useConfidenceBreakdown()
 

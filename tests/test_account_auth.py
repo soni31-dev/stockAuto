@@ -48,6 +48,9 @@ class TestAccountAuthManager:
             api_key_encrypted=self.cm.encrypt_credential("test_api_key"),
             api_secret_encrypted=self.cm.encrypt_credential("test_secret"),
             refresh_token_encrypted="",
+            fyers_id="",
+            totp_secret_encrypted="",
+            pin_encrypted="",
             capital_amount=Decimal("100000"),
             is_active=True,
             auth_status="disconnected",
@@ -304,7 +307,7 @@ class TestAccountAuthManager:
 
         call_count = 0
 
-        async def auth_side_effect():
+        async def auth_side_effect(**kwargs):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
@@ -471,15 +474,15 @@ class TestRetryBehavior:
         # tenacity wraps the method with retry_with attribute
         assert hasattr(method, "retry")
 
-    def test_retry_stop_after_3_attempts(self):
-        """Retry stops after 3 attempts."""
+    def test_retry_stop_after_max_attempts(self):
+        """Retry stops after configured max attempts."""
         from backend.services.fyers_client import FyersAuthManager
         from tenacity import stop_after_attempt
 
         method = FyersAuthManager._authenticate_with_refresh_token
         stop_config = method.retry.stop
         assert isinstance(stop_config, stop_after_attempt)
-        assert stop_config.max_attempt_number == 3
+        assert stop_config.max_attempt_number == 2
 
     def test_retry_exponential_backoff(self):
         """Retry uses exponential backoff with multiplier=2."""
@@ -521,6 +524,9 @@ class TestTelegramAlerts:
             api_key_encrypted=self.cm.encrypt_credential("key"),
             api_secret_encrypted=self.cm.encrypt_credential("secret"),
             refresh_token_encrypted=self.cm.encrypt_credential("refresh"),
+            fyers_id="",
+            totp_secret_encrypted="",
+            pin_encrypted="",
             capital_amount=Decimal("100000"),
             is_active=True,
             auth_status="disconnected",
@@ -720,6 +726,9 @@ class TestAccountAuthAPICRUD:
             api_key_encrypted="",
             api_secret_encrypted="",
             refresh_token_encrypted="",
+            fyers_id="",
+            totp_secret_encrypted="",
+            pin_encrypted="",
             capital_amount=Decimal("100000"),
             is_active=True,
             auth_status="disconnected",

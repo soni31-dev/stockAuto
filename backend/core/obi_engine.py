@@ -131,3 +131,13 @@ class OBICalculator:
     def clear_cache(self) -> None:
         """Purge all cached OBI results."""
         self._cache.clear()
+
+    @staticmethod
+    def detect_large_orders(order_quantities: list[float], multiplier: float = 5.0) -> list[bool]:
+        """Flag orders exceeding multiplier x average size as institutional."""
+        if not order_quantities:
+            return []
+        avg = sum(order_quantities) / len(order_quantities)
+        if avg <= 0:
+            return [False] * len(order_quantities)
+        return [qty > multiplier * avg for qty in order_quantities]

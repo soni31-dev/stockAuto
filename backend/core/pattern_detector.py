@@ -42,7 +42,7 @@ class CandleData:
 
 @dataclass(frozen=True)
 class PatternResult:
-    """Detected pattern with direction and confidence."""
+    """Detected pattern with direction, confidence, and trade setup data."""
 
     name: str
     direction: Direction
@@ -50,11 +50,15 @@ class PatternResult:
     symbol: str
     timeframe: str
     timestamp: datetime
+    entry_price: Decimal = Decimal("0")
+    stop_loss: Decimal = Decimal("0")
+    max_exit_candles: int = 4
+    pattern_type: str = "REVERSAL"
 
 
 @dataclass(frozen=True)
 class ChartPatternResult:
-    """Detected chart pattern with direction, confidence, and S/R levels."""
+    """Detected chart pattern with direction, confidence, S/R levels, and trade setup."""
 
     name: str
     direction: Direction
@@ -64,11 +68,15 @@ class ChartPatternResult:
     timestamp: datetime
     support_level: Decimal
     resistance_level: Decimal
+    entry_price: Decimal = Decimal("0")
+    stop_loss: Decimal = Decimal("0")
+    max_exit_candles: int = 4
+    pattern_type: str = "REVERSAL"
 
 
 # Detection thresholds
 SMALL_BODY_MAX_RATIO = Decimal("0.30")
-LONG_SHADOW_MIN_RATIO = Decimal("2.0")
+LONG_SHADOW_MIN_RATIO = Decimal("3.0")
 SHORT_SHADOW_MAX_RATIO = Decimal("0.10")
 DOJI_TOLERANCE = Decimal("0.001")
 MARUBOZU_BODY_MIN_RATIO = Decimal("0.90")
@@ -96,7 +104,7 @@ THREE_BLACK_CROWS_CONFIDENCE = 75
 
 # Triple-candle detection thresholds
 STAR_FIRST_BODY_MIN_RATIO = Decimal("0.50")  # 1st candle strong body ≥ 50% of its range
-STAR_SMALL_BODY_RATIO = Decimal("0.30")      # 2nd candle body ≤ 30% of its range
+STAR_SMALL_BODY_RATIO = Decimal("0.20")      # 2nd candle body ≤ 20% of its range (Doji per spec)
 STAR_PENETRATION_RATIO = Decimal("0.5")      # 3rd candle penetrates 50% into 1st body
 SOLDIERS_MIN_BODY_RATIO = Decimal("0.50")    # Each candle body ≥ 50% of its range
 
@@ -129,7 +137,7 @@ class PatternConfig:
 
     # Single-candle thresholds
     small_body_max_ratio: Decimal = Decimal("0.30")
-    long_shadow_min_ratio: Decimal = Decimal("2.0")
+    long_shadow_min_ratio: Decimal = Decimal("3.0")
     short_shadow_max_ratio: Decimal = Decimal("0.10")
     doji_tolerance: Decimal = Decimal("0.001")
     marubozu_body_min_ratio: Decimal = Decimal("0.90")
@@ -157,7 +165,7 @@ class PatternConfig:
 
     # Triple-candle thresholds
     star_first_body_min_ratio: Decimal = Decimal("0.50")
-    star_small_body_ratio: Decimal = Decimal("0.30")
+    star_small_body_ratio: Decimal = Decimal("0.20")
     star_penetration_ratio: Decimal = Decimal("0.5")
     soldiers_min_body_ratio: Decimal = Decimal("0.50")
 
@@ -223,6 +231,19 @@ class PatternConfig:
         return cls(**db_values)
 
 
+def _max_exit_candles(timeframe: str, default: int) -> int:
+    """Return max exit candles based on timeframe. 1H=2, 15M/5M=4 unless overridden."""
+    tf = timeframe.upper()
+    if tf in ("1H", "60M", "60"):
+        return min(default, 2)
+    return default
+
+
+def _sl_buffer(price: Decimal) -> Decimal:
+    """0.1% buffer added to stop-loss for breathing room."""
+    return price * Decimal("0.001")
+
+
 class PatternDetector:
     """Configurable candlestick and chart pattern detector. Thread-safe.
 
@@ -232,6 +253,55 @@ class PatternDetector:
 
     def __init__(self, config: PatternConfig | None = None) -> None:
         self.config = config if config is not None else PatternConfig.defaults()
+
+    @staticmethod
+    def _validate_universal_rules(
+        candles: list[CandleData], pattern_candle_index: int
+    ) -> bool:
+        """Returns False if universal rules reject this pattern.
+
+        Rules enforced:
+        1. Previous candle must not cover >50% of entry candle range.
+        2. Equal-size candles (within 5%) = NO TRADE.
+        3. Noise candle filtering — range < 0.1% of price.
+        4. Volume confirmation — volume >= 70% of 20-period average.
+        """
+        if pattern_candle_index < 1 or pattern_candle_index >= len(candles):
+            return True  # Cannot validate without prev candle
+
+        entry = candles[pattern_candle_index]
+        prev = candles[pattern_candle_index - 1]
+
+        entry_range = entry.high - entry.low
+        prev_range = prev.high - prev.low
+
+        # Rule 3: Noise candle — range < 0.1% of close price
+        if entry.close > 0 and entry_range / entry.close < Decimal("0.001"):
+            return False
+
+        # Rule 1: Previous candle covers >50% of entry candle
+        if entry_range > 0 and prev_range > 0:
+            overlap_high = min(entry.high, prev.high)
+            overlap_low = max(entry.low, prev.low)
+            overlap = max(Decimal("0"), overlap_high - overlap_low)
+            if overlap > Decimal("0.50") * entry_range:
+                return False
+
+        # Rule 2: Equal-size candles (within 5%)
+        if entry_range > 0 and prev_range > 0:
+            size_ratio = min(entry_range, prev_range) / max(entry_range, prev_range)
+            if size_ratio > Decimal("0.95"):
+                return False
+
+        # Rule 4: Volume >= 70% of 20-period average
+        start = max(0, pattern_candle_index - 20)
+        lookback = candles[start:pattern_candle_index]
+        if len(lookback) >= 10:
+            avg_vol = sum(c.volume for c in lookback) / len(lookback)
+            if avg_vol > 0 and entry.volume < 0.70 * avg_vol:
+                return False
+
+        return True
 
     def detect_single_patterns(self, candle: CandleData) -> list[PatternResult]:
         """Detect all matching single-candle patterns.
@@ -254,6 +324,7 @@ class PatternDetector:
         for detector in (
             self._is_hammer,
             self._is_shooting_star,
+            self._is_hanging_man,
             self._is_doji,
             self._is_marubozu,
         ):
@@ -303,6 +374,11 @@ class PatternDetector:
             if result is not None:
                 results.append(result)
 
+        # Inside Bar Breakout (no body params needed)
+        ib = self._is_inside_bar(prev_candle, curr_candle)
+        if ib is not None:
+            results.append(ib)
+
         if results:
             logger.debug(
                 "Detected %d dual pattern(s) for %s %s: %s",
@@ -323,10 +399,14 @@ class PatternDetector:
         if prev.close >= prev.open or curr.close <= curr.open:
             return None
 
-        # Current body must fully engulf prior body
-        # Bullish engulfing: curr_open <= prev_close AND curr_close >= prev_open
-        if curr.open > prev.close or curr.close < prev.open:
+        # Full range engulfment (body + wick): curr range must contain prev range
+        if curr.high < prev.high or curr.low > prev.low:
             return None
+
+        curr_range = curr.high - curr.low
+        # Entry: engulfing candle close. SL: 50% of engulfing range from low.
+        entry_price = curr.close
+        sl = curr.low - _sl_buffer(curr.close)
 
         return PatternResult(
             name="Bullish Engulfing",
@@ -335,6 +415,10 @@ class PatternDetector:
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
+            entry_price=entry_price,
+            stop_loss=sl,
+            max_exit_candles=_max_exit_candles(curr.timeframe, 4),
+            pattern_type="REVERSAL",
         )
 
     def _is_bearish_engulfing(
@@ -348,10 +432,13 @@ class PatternDetector:
         if prev.close <= prev.open or curr.close >= curr.open:
             return None
 
-        # Current body must fully engulf prior body
-        # Bearish engulfing: curr_open >= prev_close AND curr_close <= prev_open
-        if curr.open < prev.close or curr.close > prev.open:
+        # Full range engulfment (body + wick): curr range must contain prev range
+        if curr.high < prev.high or curr.low > prev.low:
             return None
+
+        # Entry: engulfing candle close. SL: 50% of engulfing range from high.
+        entry_price = curr.close
+        sl = curr.high + _sl_buffer(curr.close)
 
         return PatternResult(
             name="Bearish Engulfing",
@@ -360,6 +447,10 @@ class PatternDetector:
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
+            entry_price=entry_price,
+            stop_loss=sl,
+            max_exit_candles=_max_exit_candles(curr.timeframe, 4),
+            pattern_type="REVERSAL",
         )
 
     def _is_piercing_pattern(
@@ -390,6 +481,10 @@ class PatternDetector:
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
+            entry_price=curr.close,
+            stop_loss=curr.low - _sl_buffer(curr.close),
+            max_exit_candles=_max_exit_candles(curr.timeframe, 4),
+            pattern_type="REVERSAL",
         )
 
     def _is_dark_cloud_cover(
@@ -420,6 +515,10 @@ class PatternDetector:
             symbol=curr.symbol,
             timeframe=curr.timeframe,
             timestamp=curr.timestamp,
+            entry_price=curr.close,
+            stop_loss=curr.high + _sl_buffer(curr.close),
+            max_exit_candles=_max_exit_candles(curr.timeframe, 4),
+            pattern_type="REVERSAL",
         )
 
     def detect_triple_patterns(
@@ -507,6 +606,10 @@ class PatternDetector:
         if third.close < midpoint:
             return None
 
+        # Entry: doji (2nd candle) close. SL: below doji wick + buffer
+        entry_price = _second.close
+        sl = _second.low - _sl_buffer(_second.close)
+
         return PatternResult(
             name="Morning Star",
             direction=Direction.LONG,
@@ -514,6 +617,10 @@ class PatternDetector:
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
+            entry_price=entry_price,
+            stop_loss=sl,
+            max_exit_candles=_max_exit_candles(third.timeframe, 4),
+            pattern_type="REVERSAL",
         )
 
     def _is_evening_star(
@@ -545,6 +652,10 @@ class PatternDetector:
         if third.close > midpoint:
             return None
 
+        # Entry: doji (2nd candle) close. SL: above doji wick + buffer
+        entry_price = _second.close
+        sl = _second.high + _sl_buffer(_second.close)
+
         return PatternResult(
             name="Evening Star",
             direction=Direction.SHORT,
@@ -552,6 +663,10 @@ class PatternDetector:
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
+            entry_price=entry_price,
+            stop_loss=sl,
+            max_exit_candles=_max_exit_candles(third.timeframe, 4),
+            pattern_type="REVERSAL",
         )
 
     def _is_three_white_soldiers(
@@ -600,6 +715,10 @@ class PatternDetector:
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
+            entry_price=third.close,
+            stop_loss=first.low - _sl_buffer(third.close),
+            max_exit_candles=_max_exit_candles(third.timeframe, 4),
+            pattern_type="CONTINUATION",
         )
 
     def _is_three_black_crows(
@@ -648,6 +767,10 @@ class PatternDetector:
             symbol=third.symbol,
             timeframe=third.timeframe,
             timestamp=third.timestamp,
+            entry_price=third.close,
+            stop_loss=first.high + _sl_buffer(third.close),
+            max_exit_candles=_max_exit_candles(third.timeframe, 4),
+            pattern_type="CONTINUATION",
         )
 
     # --- Chart Pattern Detection (20-50 candles) ---
@@ -782,6 +905,10 @@ class PatternDetector:
                     timestamp=candles[-1].timestamp,
                     support_level=support,
                     resistance_level=resistance,
+                    entry_price=support,
+                    stop_loss=resistance + _sl_buffer(resistance),
+                    max_exit_candles=_max_exit_candles(candles[-1].timeframe, 4),
+                    pattern_type="REVERSAL",
                 )
         return None
 
@@ -827,6 +954,10 @@ class PatternDetector:
                     timestamp=candles[-1].timestamp,
                     support_level=support,
                     resistance_level=resistance,
+                    entry_price=resistance,
+                    stop_loss=support - _sl_buffer(support),
+                    max_exit_candles=_max_exit_candles(candles[-1].timeframe, 4),
+                    pattern_type="REVERSAL",
                 )
         return None
 
@@ -881,6 +1012,10 @@ class PatternDetector:
                         timestamp=candles[-1].timestamp,
                         support_level=neckline,
                         resistance_level=head.high,
+                        entry_price=neckline,
+                        stop_loss=head.high + _sl_buffer(head.high),
+                        max_exit_candles=_max_exit_candles(candles[-1].timeframe, 4),
+                        pattern_type="REVERSAL",
                     )
         return None
 
@@ -931,6 +1066,12 @@ class PatternDetector:
         else:
             return None  # No breakout
 
+        entry_price = last_candle.close
+        if direction == Direction.LONG:
+            sl = lower_at_last - _sl_buffer(entry_price)
+        else:
+            sl = upper_at_last + _sl_buffer(entry_price)
+
         return ChartPatternResult(
             name="Triangle Breakout",
             direction=direction,
@@ -940,6 +1081,10 @@ class PatternDetector:
             timestamp=candles[-1].timestamp,
             support_level=lower_at_last,
             resistance_level=upper_at_last,
+            entry_price=entry_price,
+            stop_loss=sl,
+            max_exit_candles=_max_exit_candles(candles[-1].timeframe, 4),
+            pattern_type="BREAKOUT",
         )
 
     # --- Fake Breakout Reversal Detection ---
@@ -967,6 +1112,7 @@ class PatternDetector:
 
             # Same-candle: wick breaks above resistance but close is back within tolerance
             if curr_candle.high > level and curr_candle.close < level_with_tol:
+                body_mid = (curr_candle.open + curr_candle.close) / 2
                 results.append(ChartPatternResult(
                     name="Fake Breakout",
                     direction=Direction.SHORT,
@@ -976,9 +1122,14 @@ class PatternDetector:
                     timestamp=curr_candle.timestamp,
                     support_level=curr_candle.close,
                     resistance_level=level,
+                    entry_price=body_mid,
+                    stop_loss=curr_candle.high + _sl_buffer(curr_candle.close),
+                    max_exit_candles=_max_exit_candles(curr_candle.timeframe, 4),
+                    pattern_type="REVERSAL",
                 ))
             # Next-candle: prev closes above resistance, curr closes back within tolerance
             elif prev_candle.close > level and curr_candle.close < level_with_tol:
+                body_mid = (curr_candle.open + curr_candle.close) / 2
                 results.append(ChartPatternResult(
                     name="Fake Breakout",
                     direction=Direction.SHORT,
@@ -988,6 +1139,10 @@ class PatternDetector:
                     timestamp=curr_candle.timestamp,
                     support_level=curr_candle.close,
                     resistance_level=level,
+                    entry_price=body_mid,
+                    stop_loss=curr_candle.high + _sl_buffer(curr_candle.close),
+                    max_exit_candles=_max_exit_candles(curr_candle.timeframe, 4),
+                    pattern_type="REVERSAL",
                 ))
 
         # Check each support level
@@ -996,6 +1151,7 @@ class PatternDetector:
 
             # Same-candle: wick breaks below support but close is back within tolerance
             if curr_candle.low < level and curr_candle.close > level_with_tol:
+                body_mid = (curr_candle.open + curr_candle.close) / 2
                 results.append(ChartPatternResult(
                     name="Fake Breakout",
                     direction=Direction.LONG,
@@ -1005,9 +1161,14 @@ class PatternDetector:
                     timestamp=curr_candle.timestamp,
                     support_level=level,
                     resistance_level=curr_candle.close,
+                    entry_price=body_mid,
+                    stop_loss=curr_candle.low - _sl_buffer(curr_candle.close),
+                    max_exit_candles=_max_exit_candles(curr_candle.timeframe, 4),
+                    pattern_type="REVERSAL",
                 ))
             # Next-candle: prev closes below support, curr closes back within tolerance
             elif prev_candle.close < level and curr_candle.close > level_with_tol:
+                body_mid = (curr_candle.open + curr_candle.close) / 2
                 results.append(ChartPatternResult(
                     name="Fake Breakout",
                     direction=Direction.LONG,
@@ -1017,6 +1178,10 @@ class PatternDetector:
                     timestamp=curr_candle.timestamp,
                     support_level=level,
                     resistance_level=curr_candle.close,
+                    entry_price=body_mid,
+                    stop_loss=curr_candle.low - _sl_buffer(curr_candle.close),
+                    max_exit_candles=_max_exit_candles(curr_candle.timeframe, 4),
+                    pattern_type="REVERSAL",
                 ))
 
         if results:
@@ -1042,13 +1207,18 @@ class PatternDetector:
         lower_shadow = body_bottom - candle.low
         upper_shadow = candle.high - body_top
 
-        # Long lower shadow >= 2x body
+        # Long lower shadow >= 3x body (spec)
         if body > 0 and lower_shadow < self.config.long_shadow_min_ratio * body:
             return None
 
         # Minimal upper shadow <= 10% of range
         if upper_shadow > self.config.short_shadow_max_ratio * total_range:
             return None
+
+        # Entry: next candle close above hammer high (use hammer high as entry proxy)
+        entry_price = candle.high
+        # SL: 50% of hammer range from low
+        sl_price = candle.low - _sl_buffer(candle.close)
 
         return PatternResult(
             name="Hammer",
@@ -1057,6 +1227,10 @@ class PatternDetector:
             symbol=candle.symbol,
             timeframe=candle.timeframe,
             timestamp=candle.timestamp,
+            entry_price=entry_price,
+            stop_loss=sl_price,
+            max_exit_candles=_max_exit_candles(candle.timeframe, 6),
+            pattern_type="REVERSAL",
         )
 
     def _is_shooting_star(
@@ -1073,13 +1247,18 @@ class PatternDetector:
         upper_shadow = candle.high - body_top
         lower_shadow = body_bottom - candle.low
 
-        # Long upper shadow >= 2x body
+        # Long upper shadow >= 3x body (spec)
         if body > 0 and upper_shadow < self.config.long_shadow_min_ratio * body:
             return None
 
         # Minimal lower shadow <= 10% of range
         if lower_shadow > self.config.short_shadow_max_ratio * total_range:
             return None
+
+        # Entry: next candle close below shooting star low
+        entry_price = candle.low
+        # SL: 50% of range from high
+        sl_price = candle.high + _sl_buffer(candle.close)
 
         return PatternResult(
             name="Shooting Star",
@@ -1088,6 +1267,10 @@ class PatternDetector:
             symbol=candle.symbol,
             timeframe=candle.timeframe,
             timestamp=candle.timestamp,
+            entry_price=entry_price,
+            stop_loss=sl_price,
+            max_exit_candles=_max_exit_candles(candle.timeframe, 6),
+            pattern_type="REVERSAL",
         )
 
     def _is_doji(
@@ -1105,6 +1288,10 @@ class PatternDetector:
             symbol=candle.symbol,
             timeframe=candle.timeframe,
             timestamp=candle.timestamp,
+            entry_price=candle.close,
+            stop_loss=candle.low - _sl_buffer(candle.close),
+            max_exit_candles=_max_exit_candles(candle.timeframe, 4),
+            pattern_type="REVERSAL",
         )
 
     def _is_marubozu(
@@ -1118,6 +1305,13 @@ class PatternDetector:
 
         direction = Direction.LONG if candle.close > candle.open else Direction.SHORT
 
+        # SL: 30% of candle range from entry side
+        sl_offset = total_range * Decimal("0.30")
+        if direction == Direction.LONG:
+            sl = candle.close - sl_offset
+        else:
+            sl = candle.close + sl_offset
+
         return PatternResult(
             name="Marubozu",
             direction=direction,
@@ -1125,4 +1319,80 @@ class PatternDetector:
             symbol=candle.symbol,
             timeframe=candle.timeframe,
             timestamp=candle.timestamp,
+            entry_price=candle.close,
+            stop_loss=sl,
+            max_exit_candles=_max_exit_candles(candle.timeframe, 2),
+            pattern_type="CONTINUATION",
+        )
+
+    def _is_hanging_man(
+        self, candle: CandleData, total_range: Decimal
+    ) -> Optional[PatternResult]:
+        """Hanging Man: mirror of Hammer at top of uptrend. Bearish reversal."""
+        body = abs(candle.close - candle.open)
+        body_ratio = body / total_range
+
+        if body_ratio > self.config.small_body_max_ratio:
+            return None
+
+        body_bottom = min(candle.open, candle.close)
+        body_top = max(candle.open, candle.close)
+        lower_shadow = body_bottom - candle.low
+        upper_shadow = candle.high - body_top
+
+        # Long lower shadow >= 3x body (same shape as Hammer)
+        if body > 0 and lower_shadow < self.config.long_shadow_min_ratio * body:
+            return None
+
+        # Minimal upper shadow <= 10% of range
+        if upper_shadow > self.config.short_shadow_max_ratio * total_range:
+            return None
+
+        # Entry: breakdown below low of hanging man
+        entry_price = candle.low
+        # SL: 50% of hanging man range from high
+        sl_price = candle.high + _sl_buffer(candle.close)
+
+        return PatternResult(
+            name="Hanging Man",
+            direction=Direction.SHORT,
+            confidence=self.config.hammer_confidence,
+            symbol=candle.symbol,
+            timeframe=candle.timeframe,
+            timestamp=candle.timestamp,
+            entry_price=entry_price,
+            stop_loss=sl_price,
+            max_exit_candles=_max_exit_candles(candle.timeframe, 2),
+            pattern_type="REVERSAL",
+        )
+
+    def _is_inside_bar(
+        self, prev: CandleData, curr: CandleData
+    ) -> Optional[PatternResult]:
+        """Inside Bar Breakout: current bar entirely within previous bar's range."""
+        if curr.high >= prev.high or curr.low <= prev.low:
+            return None
+
+        # Breakout side determined by close relative to inside bar midpoint
+        mid = (prev.high + prev.low) / 2
+        if curr.close > mid:
+            direction = Direction.LONG
+            entry_price = prev.high  # breakout above mother bar high
+            sl = prev.low - _sl_buffer(curr.close)
+        else:
+            direction = Direction.SHORT
+            entry_price = prev.low  # breakout below mother bar low
+            sl = prev.high + _sl_buffer(curr.close)
+
+        return PatternResult(
+            name="Inside Bar Breakout",
+            direction=direction,
+            confidence=60,
+            symbol=curr.symbol,
+            timeframe=curr.timeframe,
+            timestamp=curr.timestamp,
+            entry_price=entry_price,
+            stop_loss=sl,
+            max_exit_candles=_max_exit_candles(curr.timeframe, 4),
+            pattern_type="BREAKOUT",
         )

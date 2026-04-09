@@ -108,6 +108,13 @@ class TimeframeScanner:
     - Managed: call start(), scan_all_timeframes(), stop() for lifecycle control
     """
 
+    # Timeframe priority: higher timeframe takes precedence
+    TIMEFRAME_PRIORITY: dict[str, int] = {
+        "1h": 3, "60m": 3, "1H": 3, "60M": 3,
+        "15m": 2, "15M": 2,
+        "5m": 1, "5M": 1,
+    }
+
     def __init__(
         self,
         detector: PatternDetector,
@@ -205,6 +212,54 @@ class TimeframeScanner:
         finally:
             if use_adhoc:
                 executor.shutdown(wait=False)
+
+    def prioritize_results(
+        self,
+        all_results: dict[str, list[ScanResult]],
+    ) -> list[ScanResult]:
+        """Deduplicate scan results by symbol, keeping highest-priority timeframe.
+
+        When multiple timeframes detect patterns for the same symbol at the same
+        candle close, only the highest-priority timeframe's results are kept.
+        Priority: 1H (3) > 15M (2) > 5M (1).
+
+        Args:
+            all_results: Output from scan_all_timeframes(), keyed by timeframe.
+
+        Returns:
+            Flat list of ScanResult with only the highest-priority per symbol.
+        """
+        # Collect all results grouped by symbol, with priority
+        symbol_best: dict[str, tuple[int, ScanResult]] = {}
+
+        for tf, results in all_results.items():
+            priority = self.TIMEFRAME_PRIORITY.get(tf, 0)
+            for sr in results:
+                if not sr.patterns:
+                    continue  # Skip empty scans
+                current = symbol_best.get(sr.symbol)
+                if current is None or priority > current[0]:
+                    symbol_best[sr.symbol] = (priority, sr)
+                    if current is not None:
+                        logger.info(
+                            "Priority override: %s %s (%s) superseded by %s",
+                            sr.symbol, current[1].timeframe,
+                            current[1].patterns[0].name if current[1].patterns else "?",
+                            tf,
+                        )
+
+        return [sr for _, sr in symbol_best.values()]
+
+    def scan_and_prioritize(
+        self,
+        candle_groups: dict[str, dict[str, list[CandleData]]],
+    ) -> list[ScanResult]:
+        """Scan all timeframes concurrently, then deduplicate by priority.
+
+        Convenience method: scan_all_timeframes() + prioritize_results().
+        """
+        raw_results = self.scan_all_timeframes(candle_groups)
+        return self.prioritize_results(raw_results)
 
     def _detect_all_patterns(
         self,

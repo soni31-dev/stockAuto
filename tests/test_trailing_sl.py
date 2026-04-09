@@ -163,7 +163,7 @@ class TestEvaluateTrailingSL:
         assert result.r_multiple < Decimal("1")
 
     def test_activated_profit_equals_1r(self):
-        """When profit == 1R, trailing SL activates."""
+        """When profit == 1R, trailing SL activates at breakeven."""
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("100"),
             current_price=Decimal("110"),  # 10 profit = 1R
@@ -174,11 +174,11 @@ class TestEvaluateTrailingSL:
         )
         assert result.should_update is True
         assert result.peak_profit == Decimal("10")
-        # new_sl = 100 + (10 * 0.80) = 108
-        assert result.new_sl == Decimal("108")
+        # At 1R: breakeven = entry_price = 100
+        assert result.new_sl == Decimal("100")
 
     def test_activated_profit_above_1r(self):
-        """When profit > 1R (but < tighten_r), trailing SL activates with standard lock."""
+        """When profit > 1R (but < tighten_r), trailing SL moves to breakeven."""
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("100"),
             current_price=Decimal("115"),  # 15 profit = 1.5R
@@ -189,8 +189,8 @@ class TestEvaluateTrailingSL:
         )
         assert result.should_update is True
         assert result.peak_profit == Decimal("15")
-        # new_sl = 100 + (15 * 0.80) = 112
-        assert result.new_sl == Decimal("112")
+        # At 1R-2R range: breakeven = entry_price = 100
+        assert result.new_sl == Decimal("100")
         assert result.r_multiple == Decimal("1.5")
 
     def test_peak_profit_updated_to_max(self):
@@ -247,42 +247,40 @@ class TestEvaluateTrailingSL:
 
     def test_modification_threshold_below(self):
         """Don't update if change < 0.3% of entry price."""
-        # entry=1000, threshold=0.3% of 1000=3.0
-        # current_sl=807, new_sl = 1000 + (10*0.80) = 1008
-        # Wait, let me think more carefully...
-        # Need: new_sl - current_sl < threshold
-        # entry=1000, sl_dist=10, current_price=1010 (1R), peak=10
-        # new_sl = 1000 + (10*0.80) = 1008
-        # If current_sl=1006, diff=2 < 3 threshold → BELOW_THRESHOLD
+        # With breakeven logic: at 2R+, use percentage fallback.
+        # entry=1000, sl_dist=10, current_price=1020 (2R), peak=20
+        # new_sl (tightened 90%) = 1000 + (20 * 0.90) = 1018
+        # current_sl=1016, diff=2 < threshold=3 → BELOW_THRESHOLD
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("1000"),
-            current_price=Decimal("1010"),
+            current_price=Decimal("1020"),
             direction="LONG",
             sl_distance=Decimal("10"),
-            peak_profit=Decimal("10"),
-            current_sl=Decimal("1006"),
+            peak_profit=Decimal("20"),
+            current_sl=Decimal("1016"),
         )
         assert result.should_update is False
         assert result.update_reason == "BELOW_THRESHOLD"
 
     def test_modification_threshold_above(self):
         """Update when change > 0.3% of entry price."""
-        # entry=1000, sl_dist=10, current_price=1015 (1.5R), peak=15
-        # new_sl = 1000 + (15*0.80) = 1012
-        # current_sl=1005, diff=7 > 3 threshold
+        # At 2R+, percentage fallback: entry=1000, sl_dist=10,
+        # current_price=1020 (2R), peak=20, tightened lock=90%
+        # new_sl = 1000 + (20*0.90) = 1018
+        # current_sl=1010, diff=8 > threshold=3
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("1000"),
-            current_price=Decimal("1015"),
+            current_price=Decimal("1020"),
             direction="LONG",
             sl_distance=Decimal("10"),
-            peak_profit=Decimal("15"),
-            current_sl=Decimal("1005"),
+            peak_profit=Decimal("20"),
+            current_sl=Decimal("1010"),
         )
         assert result.should_update is True
-        assert result.new_sl == Decimal("1012")
+        assert result.new_sl == Decimal("1018")
 
     def test_short_direction_basic(self):
-        """SHORT trailing SL moves down correctly (below tighten threshold)."""
+        """SHORT trailing SL moves to breakeven (below tighten threshold)."""
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("100"),
             current_price=Decimal("85"),  # unrealized = 15, 1.5R
@@ -292,12 +290,12 @@ class TestEvaluateTrailingSL:
             current_sl=Decimal("110"),
         )
         assert result.should_update is True
-        # new_sl = 100 - (15 * 0.80) = 88
-        assert result.new_sl == Decimal("88")
+        # At 1R-2R range: breakeven = entry_price = 100
+        assert result.new_sl == Decimal("100")
         assert result.unrealized_pnl == Decimal("15")
 
     def test_short_direction_sl_moves_down(self):
-        """SHORT: new SL (88) < current SL (110) → update allowed."""
+        """SHORT: new SL (100 breakeven) < current SL (110) → update allowed."""
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("100"),
             current_price=Decimal("85"),  # 1.5R
@@ -307,7 +305,8 @@ class TestEvaluateTrailingSL:
             current_sl=Decimal("110"),
         )
         assert result.should_update is True
-        assert result.new_sl == Decimal("88")
+        # At 1R-2R range: breakeven = entry_price = 100
+        assert result.new_sl == Decimal("100")
 
     def test_invalid_input_entry_price_zero(self):
         """entry_price <= 0 → INVALID_INPUT."""
@@ -425,7 +424,7 @@ class TestEvaluateTrailingSLPerAccount:
         self.rm = RiskManager()
 
     def test_config_override_lock_pct(self):
-        """Per-account config changes lock_pct (below tighten threshold)."""
+        """Per-account config changes lock_pct; below tighten_r uses breakeven."""
         cfg = _make_risk_config(trailing_sl_lock_pct=0.90)
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("100"),
@@ -437,8 +436,8 @@ class TestEvaluateTrailingSLPerAccount:
             config=cfg,
         )
         assert result.should_update is True
-        # new_sl = 100 + (15 * 0.90) = 113.5
-        assert result.new_sl == Decimal("113.5")
+        # At 1R-2R range: breakeven = entry_price = 100
+        assert result.new_sl == Decimal("100")
         assert result.lock_pct == 0.90
 
     def test_config_override_activation_r(self):
@@ -729,8 +728,8 @@ class TestTightenBelowThreshold:
     def setup_method(self):
         self.rm = RiskManager()
 
-    def test_below_tighten_r_uses_standard_lock(self):
-        """At 1.5R (< 2.0R tighten_r), standard 80% lock is used."""
+    def test_below_tighten_r_uses_breakeven(self):
+        """At 1.5R (< 2.0R tighten_r), breakeven SL is used."""
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("100"),
             current_price=Decimal("115"),  # 15 profit = 1.5R
@@ -741,8 +740,8 @@ class TestTightenBelowThreshold:
         )
         assert result.should_update is True
         assert result.lock_pct == 0.80
-        # new_sl = 100 + (15 * 0.80) = 112
-        assert result.new_sl == Decimal("112")
+        # At 1R-2R range: breakeven = entry_price = 100
+        assert result.new_sl == Decimal("100")
 
 
 class TestTightenAtThreshold:
@@ -902,7 +901,7 @@ class TestTightenDisableMechanism:
         self.rm = RiskManager()
 
     def test_tighten_r_999_never_tightens(self):
-        """With tighten_r=999, even at 2R, standard 80% lock is used."""
+        """With tighten_r=999, even at 2R, breakeven applies (below tighten threshold)."""
         cfg = _make_risk_config(trailing_sl_tighten_r=999.0)
         result = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("100"),
@@ -915,8 +914,8 @@ class TestTightenDisableMechanism:
         )
         assert result.should_update is True
         assert result.lock_pct == 0.80
-        # Standard: new_sl = 100 + (20 * 0.80) = 116
-        assert result.new_sl == Decimal("116")
+        # Below tighten_r (999): breakeven = entry_price = 100
+        assert result.new_sl == Decimal("100")
 
 
 class TestTightenCustomConfig:
@@ -953,8 +952,8 @@ class TestTightenTransition:
         self.rm = RiskManager()
 
     def test_transition_1_9r_to_2_1r(self):
-        """At 1.9R standard lock, at 2.1R tightened lock."""
-        # 1.9R → standard 80%
+        """At 1.9R breakeven, at 2.1R tightened lock."""
+        # 1.9R → breakeven
         result_before = self.rm.evaluate_trailing_sl(
             entry_price=Decimal("100"),
             current_price=Decimal("119"),  # 19 profit = 1.9R
@@ -964,8 +963,8 @@ class TestTightenTransition:
             current_sl=Decimal("90"),
         )
         assert result_before.lock_pct == 0.80
-        # new_sl = 100 + (19 * 0.80) = 115.2
-        assert result_before.new_sl == Decimal("115.2")
+        # At 1R-2R range: breakeven = entry_price = 100
+        assert result_before.new_sl == Decimal("100")
 
         # 2.1R → tightened 90%
         result_after = self.rm.evaluate_trailing_sl(
@@ -974,7 +973,7 @@ class TestTightenTransition:
             direction="LONG",
             sl_distance=Decimal("10"),
             peak_profit=Decimal("19"),  # peak from previous call
-            current_sl=Decimal("115.2"),  # SL from previous call
+            current_sl=Decimal("100"),  # SL from previous call (breakeven)
         )
         assert result_after.lock_pct == 0.90
         # new_sl = 100 + (21 * 0.90) = 118.9
@@ -1017,3 +1016,112 @@ class TestTightenAudit:
             assert details["lock_pct"] == "0.9"
             assert "tightened" in details
             assert details["tightened"] == "True"
+
+
+# ---------------------------------------------------------------------------
+# Candle-structure trailing SL tests (spec compliance)
+# ---------------------------------------------------------------------------
+
+
+class TestCandleStructureTrailing:
+    """Verify candle-structure trailing SL per spec."""
+
+    def setup_method(self):
+        self.rm = RiskManager()
+
+    def test_at_1r_uses_breakeven_not_percentage(self):
+        """At exactly 1R, SL = entry_price (breakeven), not 80% of peak."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),  # 10 profit = 1R
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+        )
+        assert result.should_update is True
+        assert result.new_sl == Decimal("100")  # breakeven
+
+    def test_at_1r_with_candle_low_above_breakeven(self):
+        """At 1R with prev candle low above entry → use candle low."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+            prev_candle_low=Decimal("103"),
+        )
+        assert result.should_update is True
+        assert result.new_sl == Decimal("103")
+
+    def test_at_1r_with_candle_low_below_breakeven_uses_breakeven(self):
+        """At 1R with prev candle low below entry → use breakeven."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("110"),
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("90"),
+            prev_candle_low=Decimal("97"),
+        )
+        assert result.should_update is True
+        assert result.new_sl == Decimal("100")  # breakeven, not 97
+
+    def test_post_1r_trails_candle_low_long(self):
+        """Post-tighten_r (2R+), SL trails prev candle low for LONG."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("125"),  # 25 profit = 2.5R
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("25"),
+            current_sl=Decimal("100"),
+            prev_candle_low=Decimal("118"),
+        )
+        assert result.should_update is True
+        assert result.new_sl == Decimal("118")
+
+    def test_post_1r_trails_candle_high_short(self):
+        """Post-tighten_r (2R+), SL trails prev candle high for SHORT."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("75"),  # 25 profit = 2.5R
+            direction="SHORT",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("25"),
+            current_sl=Decimal("100"),
+            prev_candle_high=Decimal("82"),
+        )
+        assert result.should_update is True
+        assert result.new_sl == Decimal("82")
+
+    def test_sl_never_moves_backward_with_candle(self):
+        """SL at 103 should not drop to 101 even if candle low is 101."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("115"),  # 1.5R, in 1R-2R range
+            direction="LONG",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("15"),
+            current_sl=Decimal("103"),
+            prev_candle_low=Decimal("101"),
+        )
+        # Breakeven (100) < current_sl (103) → clamped to 103 → no improvement
+        assert result.should_update is False
+        assert result.update_reason == "NO_IMPROVEMENT"
+
+    def test_short_at_1r_breakeven(self):
+        """SHORT at 1R should set SL to entry (breakeven)."""
+        result = self.rm.evaluate_trailing_sl(
+            entry_price=Decimal("100"),
+            current_price=Decimal("90"),  # 10 profit = 1R
+            direction="SHORT",
+            sl_distance=Decimal("10"),
+            peak_profit=Decimal("0"),
+            current_sl=Decimal("110"),
+        )
+        assert result.should_update is True
+        assert result.new_sl == Decimal("100")

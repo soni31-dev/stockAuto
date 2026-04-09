@@ -791,12 +791,16 @@ class ExitPriorityChecker:
     ) -> tuple[bool, Decimal | None, str]:
         """Check if position is a dead trade at or past halfway point (Story 10.6).
 
-        Triggers if current_confidence < threshold when elapsed time >= halfway
-        of max_time_minutes.
+        Triggers if price has made less than 40% progress toward target when
+        elapsed time >= halfway of max_time_minutes.
         """
-        current_confidence = market_data.get("current_confidence")
-        if current_confidence is None:
-            return (False, None, "no_current_confidence")
+        current_price = market_data.get("current_price")
+        if current_price is None:
+            return (False, None, "no_current_price")
+
+        target_price = market_data.get("target_price")
+        if target_price is None:
+            return (False, None, "no_target_price")
 
         current_time = market_data.get("current_time")
         if current_time is None:
@@ -810,6 +814,8 @@ class ExitPriorityChecker:
         if max_time_minutes is None:
             return (False, None, "no_max_time_minutes")
 
+        entry_price = Decimal(str(position.entry_price))
+
         elapsed_minutes = (current_time - entry_time).total_seconds() / 60
         halfway_minutes = max_time_minutes * self.dead_trade_config.halfway_pct
 
@@ -817,13 +823,18 @@ class ExitPriorityChecker:
         if elapsed_minutes < halfway_minutes:
             return (False, None, "before_halfway")
 
-        threshold = self.dead_trade_config.confidence_threshold
-        if current_confidence < threshold:
-            current_price = market_data.get("current_price")
+        target_distance = abs(Decimal(str(target_price)) - entry_price)
+        if target_distance == 0:
+            return (False, None, "zero_target_distance")
+
+        price_progress = abs(current_price - entry_price)
+        progress_ratio = float(price_progress / target_distance)
+
+        if progress_ratio < 0.40:
             return (
                 True,
                 current_price,
-                f"Dead trade: confidence {current_confidence} < {threshold} "
+                f"Dead trade: price progress {progress_ratio:.1%} < 40% of target "
                 f"at {elapsed_minutes:.1f}min (halfway={halfway_minutes:.1f}min)",
             )
 

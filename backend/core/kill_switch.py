@@ -1,12 +1,14 @@
 """Emergency Kill Switch state management.
 
 Story 4.8: Per-account and global kill switches for halting new trades.
-Kill switch does NOT close positions — open positions remain with active stop-losses.
+When the global kill switch fires it can optionally exit all open positions
+and persist the stopped state to the database via registered callbacks.
 """
 
 import logging
 import threading
 from dataclasses import dataclass
+from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,22 @@ class KillSwitchManager:
         self._lock = threading.Lock()
         self._stopped_accounts: set[str] = set()
         self._global_stop: bool = False
+        self._db_persist_fn: Optional[Callable[[bool], None]] = None
+        self._exit_positions_fn: Optional[Callable[[], None]] = None
+
+    # -- callback registration ------------------------------------------------
+
+    def set_db_persist(self, fn: Callable[[bool], None]) -> None:
+        """Register a callback to persist kill-switch state to the database.
+
+        The callback receives a single bool argument: ``True`` when the global
+        kill switch is activated, ``False`` when it is resumed.
+        """
+        self._db_persist_fn = fn
+
+    def set_exit_positions(self, fn: Callable[[], None]) -> None:
+        """Register a callback invoked on ``stop_all()`` to close all open positions."""
+        self._exit_positions_fn = fn
 
     def stop_account(self, account_id: str) -> KillSwitchResult:
         """Stop trading for a specific account."""
@@ -50,10 +68,30 @@ class KillSwitchManager:
         )
 
     def stop_all(self) -> KillSwitchResult:
-        """Stop trading for ALL accounts (global kill switch)."""
+        """Stop trading for ALL accounts (global kill switch).
+
+        After setting the global flag this method calls the registered
+        ``_db_persist_fn(True)`` and ``_exit_positions_fn()`` callbacks
+        (if any).  Callback failures are logged but never propagated.
+        """
         with self._lock:
             self._global_stop = True
             stopped = tuple(sorted(self._stopped_accounts))
+
+        # Persist state to DB (outside the lock to avoid holding it during I/O)
+        if self._db_persist_fn is not None:
+            try:
+                self._db_persist_fn(True)
+            except Exception as exc:
+                logger.warning("db_persist_fn(True) failed: %s", exc)
+
+        # Actually close open positions
+        if self._exit_positions_fn is not None:
+            try:
+                self._exit_positions_fn()
+            except Exception as exc:
+                logger.warning("exit_positions_fn() failed: %s", exc)
+
         return KillSwitchResult(
             account_id="ALL",
             action="stop",
@@ -82,6 +120,14 @@ class KillSwitchManager:
         with self._lock:
             self._global_stop = False
             self._stopped_accounts.clear()
+
+        # Persist the resumed state to DB
+        if self._db_persist_fn is not None:
+            try:
+                self._db_persist_fn(False)
+            except Exception as exc:
+                logger.warning("db_persist_fn(False) failed: %s", exc)
+
         return KillSwitchResult(
             account_id="ALL",
             action="resume",
@@ -102,6 +148,23 @@ class KillSwitchManager:
                 "global_stop": self._global_stop,
                 "stopped_accounts": sorted(self._stopped_accounts),
             }
+
+    def restore_from_db(self, global_stop: bool, stopped_accounts: set) -> None:
+        """Restore kill-switch state from the database on startup.
+
+        Args:
+            global_stop: Whether the global kill switch was active when the
+                         process last shut down.
+            stopped_accounts: Set of individually-stopped account IDs.
+        """
+        with self._lock:
+            self._global_stop = global_stop
+            self._stopped_accounts = set(stopped_accounts)
+        logger.info(
+            "Kill switch state restored: global_stop=%s, stopped_accounts=%s",
+            global_stop,
+            sorted(stopped_accounts),
+        )
 
 
 # Singleton instance
