@@ -6,6 +6,7 @@ Story 15.1: Historical Data Loader integration
 
 import logging
 from datetime import date
+from decimal import Decimal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import select
@@ -218,6 +219,22 @@ async def _run_backtest_task(job_id: str) -> None:
                     equity_curve=engine.equity_curve,
                     initial_capital=config.get("initial_capital", 100000),
                 )
+
+                # Ensure all values are JSON-serializable (convert datetimes)
+                import json as _json
+
+                def _make_serializable(obj):
+                    if isinstance(obj, dict):
+                        return {k: _make_serializable(v) for k, v in obj.items()}
+                    elif isinstance(obj, (list, tuple)):
+                        return [_make_serializable(v) for v in obj]
+                    elif hasattr(obj, "isoformat"):  # datetime
+                        return obj.isoformat()
+                    elif isinstance(obj, Decimal):
+                        return float(obj)
+                    return obj
+
+                metrics = _make_serializable(metrics)
 
                 # Save results with a fresh session to avoid stale connection
                 db_save = get_async_session()
