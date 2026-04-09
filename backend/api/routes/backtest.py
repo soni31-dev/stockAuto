@@ -42,12 +42,14 @@ def _job_to_response(job: BacktestJob) -> BacktestJobResponse:
 @router.post("/run", response_model=BacktestJobResponse, status_code=201)
 async def run_backtest(
     payload: BacktestRunRequest,
+    background_tasks: BackgroundTasks,
     username: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Create a new backtest job with PENDING status.
+    """Create a new backtest job and immediately start execution.
 
-    The actual execution is handled by the backtesting engine (Epic 15).
+    Saves the job as PENDING, then kicks off the background task
+    which fetches historical data from FYERS and runs the engine.
     """
     config = {
         "start_date": str(payload.start_date),
@@ -65,7 +67,9 @@ async def run_backtest(
     await db.commit()
     await db.refresh(job)
 
-    logger.info("Backtest job created: %s (id=%s)", job.name, job.id)
+    # Auto-start execution in background
+    background_tasks.add_task(_run_backtest_task, str(job.id))
+    logger.info("Backtest job created and started: %s (id=%s)", job.name, job.id)
     return _job_to_response(job)
 
 
@@ -134,68 +138,107 @@ async def _run_backtest_task(job_id: str) -> None:
 
     db = get_async_session()
     try:
-        result = await db.execute(
-            select(BacktestJob).where(BacktestJob.id == job_id)
-        )
-        job = result.scalar_one_or_none()
-        if not job:
-            return
-
-        try:
-            job.status = "RUNNING"
-            await db.commit()
-
-            config = job.config or {}
-            symbols = config.get("symbols", [])
-            start_date = date.fromisoformat(config.get("start_date", "2024-01-01"))
-            end_date = date.fromisoformat(config.get("end_date", "2024-01-31"))
-
-            # Load historical data (Story 15.1)
-            historical_data = await load_historical_data(
-                db=db,
-                symbols=symbols,
-                start_date=start_date,
-                end_date=end_date,
-                fyers_client=None,
+        async with db as session:
+            result = await session.execute(
+                select(BacktestJob).where(BacktestJob.id == job_id)
             )
+            job = result.scalar_one_or_none()
+            if not job:
+                return
 
-            # Run frozen backtest engine (Story 15.2)
-            bt_config = BacktestConfig(
-                job_id=job_id,
-                initial_capital=config.get("initial_capital", 100000),
-                risk_per_trade=config.get("risk_per_trade", 1.0),
-                max_positions=config.get("max_positions", 3),
-                confidence_threshold=config.get("confidence_threshold", 65),
-                pattern_filters=config.get("pattern_filters", []),
-            )
-            engine = FrozenBacktestEngine(bt_config)
-            bt_result = await engine.run(historical_data)
+            try:
+                job.status = "RUNNING"
+                await session.commit()
 
-            # Save trades to database
-            await save_backtest_trades(db, job_id, bt_result.trades)
+                config = job.config or {}
+                raw_symbols = config.get("symbols", [])
+                # Normalize symbols: "RELIANCE" → "NSE:RELIANCE-EQ"
+                symbols = []
+                for s in raw_symbols:
+                    s = s.strip()
+                    if not s:
+                        continue
+                    if ":" not in s:
+                        s = f"NSE:{s}-EQ"
+                    symbols.append(s)
+                start_date = date.fromisoformat(config.get("start_date", "2024-01-01"))
+                end_date = date.fromisoformat(config.get("end_date", "2024-01-31"))
 
-            # Compute comprehensive metrics (Story 15.3)
-            from backend.core.backtest_metrics import compute_backtest_metrics
-            from datetime import datetime as dt, timezone as tz
+                # Get an authenticated FYERS client for historical data
+                fyers_client = None
+                try:
+                    from backend.services.account_auth_manager import get_account_auth_manager
+                    from sqlalchemy import select as sa_select
+                    from backend.models.account import Account
 
-            metrics = compute_backtest_metrics(
-                trades=bt_result.trades,
-                equity_curve=engine.equity_curve,
-                initial_capital=config.get("initial_capital", 100000),
-            )
+                    mgr = get_account_auth_manager()
+                    db_acct = get_async_session()
+                    async with db_acct as acct_session:
+                        acct_result = await acct_session.execute(
+                            sa_select(Account).where(Account.is_active == True)
+                        )
+                        accounts = acct_result.scalars().all()
+                        for acct in accounts:
+                            client = mgr._clients.get(str(acct.id))
+                            if client and hasattr(client, "_fyers_model") and client._fyers_model:
+                                fyers_client = client._fyers_model
+                                logger.info("Using FYERS client from account %s for backtest", acct.account_name)
+                                break
+                except Exception as e:
+                    logger.warning("Could not get FYERS client for backtest: %s", e)
 
-            job.status = "COMPLETED"
-            job.completed_at = dt.now(tz.utc)
-            job.results = metrics
-            await db.commit()
+                if fyers_client is None:
+                    raise RuntimeError(
+                        "No authenticated FYERS account available. "
+                        "Please connect an account on the Accounts page first."
+                    )
 
-        except Exception as exc:
-            logger.exception("Backtest job %s failed", job_id)
-            job.status = "FAILED"
-            job.error_message = str(exc)
-            await db.commit()
-    finally:
-        await db.close()
+                # Load historical data from FYERS API (Story 15.1)
+                historical_data = await load_historical_data(
+                    db=session,
+                    symbols=symbols,
+                    start_date=start_date,
+                    end_date=end_date,
+                    fyers_client=fyers_client,
+                )
+
+                # Run frozen backtest engine (Story 15.2)
+                bt_config = BacktestConfig(
+                    job_id=job_id,
+                    initial_capital=config.get("initial_capital", 100000),
+                    risk_per_trade=config.get("risk_per_trade", 1.0),
+                    max_positions=config.get("max_positions", 3),
+                    confidence_threshold=config.get("confidence_threshold", 65),
+                    pattern_filters=config.get("pattern_filters", []),
+                )
+                engine = FrozenBacktestEngine(bt_config)
+                bt_result = await engine.run(historical_data)
+
+                # Save trades to database
+                await save_backtest_trades(session, job_id, bt_result.trades)
+
+                # Compute comprehensive metrics (Story 15.3)
+                from backend.core.backtest_metrics import compute_backtest_metrics
+                from datetime import datetime as dt, timezone as tz
+
+                metrics = compute_backtest_metrics(
+                    trades=bt_result.trades,
+                    equity_curve=engine.equity_curve,
+                    initial_capital=config.get("initial_capital", 100000),
+                )
+
+                job.status = "COMPLETED"
+                job.completed_at = dt.now(tz.utc)
+                job.results = metrics
+                await session.commit()
+
+            except Exception as exc:
+                logger.exception("Backtest job %s failed", job_id)
+                job.status = "FAILED"
+                job.error_message = str(exc)
+                await session.commit()
+    except Exception as e:
+        logger.exception("Backtest task error for job %s", job_id)
 
 
 @router.post("/{job_id}/start", response_model=BacktestJobResponse)

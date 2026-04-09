@@ -36,7 +36,30 @@ export function useBacktest() {
         const newJob = response.data as BacktestJob
         setJobs((prev) => [newJob, ...prev])
         setSelectedJob(newJob)
-        toast.success(`Backtest "${name}" submitted`)
+        toast.success(`Backtest "${name}" started`)
+
+        // Poll for completion every 3 seconds
+        const pollInterval = setInterval(async () => {
+          try {
+            const pollRes = await api.get(`${API_BASE_URL}/backtest/${newJob.id}`)
+            const updated = pollRes.data as BacktestJob
+            setSelectedJob(updated)
+            setJobs((prev) =>
+              prev.map((j) => (j.id === updated.id ? updated : j))
+            )
+            if (updated.status === 'COMPLETED' || updated.status === 'FAILED') {
+              clearInterval(pollInterval)
+              if (updated.status === 'COMPLETED') {
+                toast.success('Backtest completed!')
+              } else {
+                toast.error(`Backtest failed: ${updated.error_message || 'Unknown error'}`)
+              }
+            }
+          } catch {
+            clearInterval(pollInterval)
+          }
+        }, 3000)
+
         return true
       } catch {
         toast.error('Failed to submit backtest job')
