@@ -219,16 +219,35 @@ async def _run_backtest_task(job_id: str) -> None:
                     initial_capital=config.get("initial_capital", 100000),
                 )
 
-                job.status = "COMPLETED"
-                job.completed_at = dt.now(tz.utc)
-                job.results = metrics
-                await session.commit()
+                # Save results with a fresh session to avoid stale connection
+                db_save = get_async_session()
+                async with db_save as save_session:
+                    save_result = await save_session.execute(
+                        select(BacktestJob).where(BacktestJob.id == job_id)
+                    )
+                    save_job = save_result.scalar_one_or_none()
+                    if save_job:
+                        save_job.status = "COMPLETED"
+                        save_job.completed_at = dt.now(tz.utc)
+                        save_job.results = metrics
+                        await save_session.commit()
+                        logger.info("Backtest %s completed: %d trades", job_id, metrics.get("overall", {}).get("total_trades", 0))
 
             except Exception as exc:
                 logger.exception("Backtest job %s failed", job_id)
-                job.status = "FAILED"
-                job.error_message = str(exc)
-                await session.commit()
+                try:
+                    db_fail = get_async_session()
+                    async with db_fail as fail_session:
+                        fail_result = await fail_session.execute(
+                            select(BacktestJob).where(BacktestJob.id == job_id)
+                        )
+                        fail_job = fail_result.scalar_one_or_none()
+                        if fail_job:
+                            fail_job.status = "FAILED"
+                            fail_job.error_message = str(exc)[:1000]
+                            await fail_session.commit()
+                except Exception:
+                    logger.exception("Failed to update job status for %s", job_id)
     except Exception as e:
         logger.exception("Backtest task error for job %s", job_id)
 
