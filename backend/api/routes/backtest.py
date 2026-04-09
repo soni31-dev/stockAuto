@@ -168,22 +168,14 @@ async def _run_backtest_task(job_id: str) -> None:
                 fyers_client = None
                 try:
                     from backend.services.account_auth_manager import get_account_auth_manager
-                    from sqlalchemy import select as sa_select
-                    from backend.models.account import Account
 
                     mgr = get_account_auth_manager()
-                    db_acct = get_async_session()
-                    async with db_acct as acct_session:
-                        acct_result = await acct_session.execute(
-                            sa_select(Account).where(Account.is_active == True)
-                        )
-                        accounts = acct_result.scalars().all()
-                        for acct in accounts:
-                            client = mgr._clients.get(str(acct.id))
-                            if client and hasattr(client, "_fyers_model") and client._fyers_model:
-                                fyers_client = client._fyers_model
-                                logger.info("Using FYERS client from account %s for backtest", acct.account_name)
-                                break
+                    for acct_id in mgr.authenticated_account_ids:
+                        manager = mgr._managers.get(acct_id)
+                        if manager and hasattr(manager, "_fyers_model") and manager._fyers_model:
+                            fyers_client = manager._fyers_model
+                            logger.info("Using FYERS client from account %s for backtest", acct_id)
+                            break
                 except Exception as e:
                     logger.warning("Could not get FYERS client for backtest: %s", e)
 
