@@ -89,6 +89,7 @@ class TradingOrchestrator:
         self._audit_log_fn = None
         self._check_paper_mode_fn = None
         self._record_paper_trade_fn = None
+        self._run_live_scan_fn = None
 
     def set_execute_order(self, fn):
         """Set the async callback for placing orders."""
@@ -118,6 +119,10 @@ class TradingOrchestrator:
         """Set the async callback for recording paper trades."""
         self._record_paper_trade_fn = fn
 
+    def set_run_live_scan(self, fn):
+        """Set the async callback for live paper trading scan."""
+        self._run_live_scan_fn = fn
+
     def set_active_accounts(self, accounts: list):
         """Set the list of active trading accounts."""
         self._active_accounts = accounts
@@ -144,6 +149,12 @@ class TradingOrchestrator:
         self._scheduler.add_job(
             self.auto_square_off, "cron",
             hour=15, minute=20, id="auto_squareoff",
+        )
+
+        # Every 5 min during market hours: Live candle scan for paper trading
+        self._scheduler.add_job(
+            self.run_live_scan, "cron",
+            minute="*/5", hour="9-15", id="live_scan",
         )
 
         # 7:00 PM IST: FII/DII data scrape
@@ -434,6 +445,24 @@ class TradingOrchestrator:
                 )
             except Exception as e:
                 logger.error("Auto square-off failed for account %s: %s", account_id, e)
+
+    async def run_live_scan(self) -> None:
+        """Fetch latest candles and run pattern scan for paper trading.
+
+        Runs every 5 minutes during market hours. Fetches recent 5M candles
+        from FYERS, detects patterns, scores with indicators, opens paper trades.
+        """
+        if not self._running or self.kill_switch._global_stop:
+            return
+        if not self.is_market_open():
+            return
+
+        logger.info("Running live paper trading scan")
+        if self._run_live_scan_fn:
+            try:
+                await self._run_live_scan_fn()
+            except Exception as e:
+                logger.error("Live scan failed: %s", e)
 
     async def run_fii_dii_scrape(self) -> None:
         """Scrape FII/DII data at 7:00 PM IST."""

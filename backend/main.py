@@ -123,11 +123,15 @@ async def lifespan(app: FastAPI):
             )
             orchestrator.set_active_accounts(accounts)
 
+            # Wire the live scan to the paper trading scan function
+            from backend.api.routes.paper_trading import _execute_paper_scan
+            orchestrator.set_run_live_scan(_execute_paper_scan)
+
             # Only start scheduler if kill switch is not active
             if not kill_switch._global_stop:
                 orchestrator.start_scheduler()
                 _asyncio.create_task(orchestrator.start_exit_monitoring())
-                logger.info("Trading orchestrator started with exit monitoring")
+                logger.info("Trading orchestrator started with exit monitoring (live scan every 5min)")
             else:
                 logger.warning("Trading orchestrator created but NOT started (kill switch active)")
 

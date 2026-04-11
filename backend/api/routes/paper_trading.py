@@ -247,8 +247,63 @@ async def _execute_paper_scan():
                     if pattern.entry_price <= 0 or pattern.stop_loss <= 0:
                         continue
 
-                    # Confidence check
-                    score = dim_engine.integrate(symbol=symbol, timeframe="5M")
+                    # Compute indicator scores from candle data
+                    closes = [float(c.close) for c in candles]
+                    try:
+                        from backend.core.indicators.ema_engine import EMACalculator
+                        from backend.core.indicators.rsi_engine import RSICalculator
+                        from backend.core.indicators.macd_engine import MACDCalculator
+
+                        ema_calc = EMACalculator()
+                        rsi_calc = RSICalculator()
+                        macd_calc = MACDCalculator()
+
+                        # EMA score: check alignment (price > fast EMA > slow EMA)
+                        ema_fast = ema_calc.calculate_ema(closes, 9)
+                        ema_slow = ema_calc.calculate_ema(closes, 20)
+                        ema_score = 0
+                        if ema_fast and ema_slow:
+                            if pattern.direction.value == "LONG":
+                                if closes[-1] > ema_fast[-1] > ema_slow[-1]:
+                                    ema_score = 25
+                                elif closes[-1] > ema_fast[-1]:
+                                    ema_score = 15
+                            else:
+                                if closes[-1] < ema_fast[-1] < ema_slow[-1]:
+                                    ema_score = 25
+                                elif closes[-1] < ema_fast[-1]:
+                                    ema_score = 15
+
+                        # RSI score
+                        rsi_values = rsi_calc.calculate_rsi(closes, 14)
+                        rsi_score = 0
+                        if rsi_values:
+                            rsi = rsi_values[-1]
+                            if pattern.direction.value == "LONG" and 40 <= rsi <= 65:
+                                rsi_score = 15
+                            elif pattern.direction.value == "SHORT" and 35 <= rsi <= 60:
+                                rsi_score = 15
+                            elif 45 <= rsi <= 55:
+                                rsi_score = 10
+
+                        # MACD score
+                        macd_result = macd_calc.calculate_macd(closes, 12, 26, 9)
+                        macd_score = 0
+                        if macd_result and len(macd_result.get("histogram", [])) >= 2:
+                            hist = macd_result["histogram"]
+                            if pattern.direction.value == "LONG" and hist[-1] > hist[-2]:
+                                macd_score = 15
+                            elif pattern.direction.value == "SHORT" and hist[-1] < hist[-2]:
+                                macd_score = 15
+                    except Exception as ind_err:
+                        logger.warning("Indicator calc failed for %s: %s", symbol, ind_err)
+                        ema_score = rsi_score = macd_score = 0
+
+                    # Score with actual indicator values
+                    score = dim_engine.integrate(
+                        symbol=symbol, timeframe="5M",
+                        ema=ema_score, rsi=rsi_score, macd=macd_score,
+                    )
                     if not score.trade_allowed:
                         scan_result["trades_skipped"] += 1
                         scan_result["skipped_reasons"].append(
