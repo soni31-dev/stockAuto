@@ -286,14 +286,13 @@ async def _execute_paper_scan():
                             elif 45 <= rsi <= 55:
                                 rsi_score = 10
 
-                        # MACD score
-                        macd_result = macd_calc.calculate_macd(closes, 12, 26, 9)
+                        # MACD score — returns (macd_line, signal_line, histogram)
+                        macd_line, signal_line, histogram = macd_calc.calculate_macd(closes, 12, 26, 9)
                         macd_score = 0
-                        if macd_result and len(macd_result.get("histogram", [])) >= 2:
-                            hist = macd_result["histogram"]
-                            if pattern.direction.value == "LONG" and hist[-1] > hist[-2]:
+                        if histogram and len(histogram) >= 2:
+                            if pattern.direction.value == "LONG" and histogram[-1] > histogram[-2]:
                                 macd_score = 15
-                            elif pattern.direction.value == "SHORT" and hist[-1] < hist[-2]:
+                            elif pattern.direction.value == "SHORT" and histogram[-1] < histogram[-2]:
                                 macd_score = 15
                     except Exception as ind_err:
                         logger.warning("Indicator calc failed for %s: %s", symbol, ind_err)
