@@ -55,7 +55,12 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
           </div>
         )}
 
-        {r && job.status === 'COMPLETED' && (
+        {r && job.status === 'COMPLETED' && (() => {
+          // Results may be nested under 'overall' or flat at top level
+          const o = r.overall || r
+          const perPattern = r.per_pattern || r.by_pattern || {}
+          const perSymbol = r.per_timeframe || r.by_symbol || {}
+          return (
           <Tabs defaultValue="summary">
             <TabsList>
               <TabsTrigger value="summary">Summary</TabsTrigger>
@@ -67,26 +72,26 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
             {/* Summary Tab */}
             <TabsContent value="summary">
               <div className="grid grid-cols-2 gap-3 pt-4">
-                <MetricCard label="Total Trades" value={String(r.total_trades)} />
+                <MetricCard label="Total Trades" value={String(o.total_trades ?? 0)} />
                 <MetricCard
                   label="Win Rate"
-                  value={`${r.win_rate.toFixed(1)}%`}
-                  color={r.win_rate >= 50 ? 'text-profit' : 'text-loss'}
+                  value={`${(o.win_rate ?? 0).toFixed(1)}%`}
+                  color={(o.win_rate ?? 0) >= 50 ? 'text-profit' : 'text-loss'}
                 />
                 <MetricCard
                   label="Total P&L"
-                  value={formatPnl(r.total_pnl)}
-                  color={r.total_pnl >= 0 ? 'text-profit' : 'text-loss'}
+                  value={formatPnl(o.total_pnl ?? 0)}
+                  color={(o.total_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}
                 />
-                <MetricCard label="Avg P&L / Trade" value={formatPnl(r.avg_pnl)} />
+                <MetricCard label="Avg P&L / Trade" value={formatPnl(o.avg_pnl_per_trade ?? o.avg_pnl ?? 0)} />
                 <MetricCard
                   label="Max Drawdown"
-                  value={`${r.max_drawdown_pct.toFixed(1)}%`}
+                  value={`${(o.max_drawdown_pct ?? o.max_drawdown ?? 0).toFixed(1)}%`}
                   color="text-loss"
                 />
-                <MetricCard label="Sharpe Ratio" value={r.sharpe_ratio.toFixed(2)} />
-                <MetricCard label="Max Consec. Wins" value={String(r.max_consecutive_wins)} />
-                <MetricCard label="Max Consec. Losses" value={String(r.max_consecutive_losses)} />
+                <MetricCard label="Sharpe Ratio" value={(o.sharpe_ratio ?? 0).toFixed(2)} />
+                <MetricCard label="Max Consec. Wins" value={String(o.max_consecutive_wins ?? 0)} />
+                <MetricCard label="Max Consec. Losses" value={String(o.max_consecutive_losses ?? 0)} />
               </div>
             </TabsContent>
 
@@ -95,9 +100,7 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
               <div className="pt-4">
                 {r.equity_curve && r.equity_curve.length > 0 ? (
                   <div className="border border-border rounded-md p-4 h-[300px] flex items-center justify-center text-muted-foreground text-sm">
-                    Equity curve chart will be rendered with Recharts when backtesting engine (Epic 15) provides data.
-                    <br />
-                    {r.equity_curve.length} data points available.
+                    Equity curve: {r.equity_curve.length} data points available.
                   </div>
                 ) : (
                   <p className="text-sm text-muted-foreground text-center py-8">
@@ -110,7 +113,7 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
             {/* By Pattern Tab */}
             <TabsContent value="patterns">
               <div className="pt-4">
-                {r.pattern_stats && r.pattern_stats.length > 0 ? (
+                {Object.keys(perPattern).length > 0 ? (
                   <table className="w-full text-sm">
                     <thead>
                       <tr className="border-b border-border text-xs text-muted-foreground">
@@ -122,18 +125,18 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
                       </tr>
                     </thead>
                     <tbody>
-                      {r.pattern_stats.map((ps) => (
-                        <tr key={ps.pattern} className="border-b border-border/50 hover:bg-muted/50">
-                          <td className="py-1.5 px-2">{ps.pattern}</td>
-                          <td className="text-right py-1.5 px-2">{ps.trades}</td>
-                          <td className={`text-right py-1.5 px-2 ${ps.win_rate >= 50 ? 'text-profit' : 'text-loss'}`}>
-                            {ps.win_rate.toFixed(1)}%
+                      {Object.entries(perPattern).map(([pattern, ps]: [string, any]) => (
+                        <tr key={pattern} className="border-b border-border/50 hover:bg-muted/50">
+                          <td className="py-1.5 px-2">{pattern}</td>
+                          <td className="text-right py-1.5 px-2">{ps.total_trades ?? ps.trades ?? 0}</td>
+                          <td className={`text-right py-1.5 px-2 ${(ps.win_rate ?? 0) >= 50 ? 'text-profit' : 'text-loss'}`}>
+                            {(ps.win_rate ?? 0).toFixed(1)}%
                           </td>
-                          <td className={`text-right py-1.5 px-2 ${ps.avg_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
-                            {formatPnl(ps.avg_pnl)}
+                          <td className={`text-right py-1.5 px-2 ${(ps.avg_pnl ?? ps.avg_pnl_per_trade ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
+                            {formatPnl(ps.avg_pnl ?? ps.avg_pnl_per_trade ?? 0)}
                           </td>
-                          <td className={`text-right py-1.5 px-2 ${ps.total_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
-                            {formatPnl(ps.total_pnl)}
+                          <td className={`text-right py-1.5 px-2 ${(ps.total_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
+                            {formatPnl(ps.total_pnl ?? 0)}
                           </td>
                         </tr>
                       ))}
@@ -148,7 +151,7 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
             {/* By Symbol Tab */}
             <TabsContent value="symbols">
               <div className="pt-4">
-                {r.symbol_stats && r.symbol_stats.length > 0 ? (
+                {Object.keys(perSymbol).length > 0 ? (
                   <table className="w-full text-sm">
                     <thead>
                       <tr className="border-b border-border text-xs text-muted-foreground">
@@ -160,18 +163,18 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
                       </tr>
                     </thead>
                     <tbody>
-                      {r.symbol_stats.map((ss) => (
-                        <tr key={ss.symbol} className="border-b border-border/50 hover:bg-muted/50">
-                          <td className="py-1.5 px-2 font-mono">{ss.symbol}</td>
-                          <td className="text-right py-1.5 px-2">{ss.trades}</td>
-                          <td className={`text-right py-1.5 px-2 ${ss.win_rate >= 50 ? 'text-profit' : 'text-loss'}`}>
-                            {ss.win_rate.toFixed(1)}%
+                      {Object.entries(perSymbol).map(([symbol, ss]: [string, any]) => (
+                        <tr key={symbol} className="border-b border-border/50 hover:bg-muted/50">
+                          <td className="py-1.5 px-2 font-mono">{symbol}</td>
+                          <td className="text-right py-1.5 px-2">{ss.total_trades ?? ss.trades ?? 0}</td>
+                          <td className={`text-right py-1.5 px-2 ${(ss.win_rate ?? 0) >= 50 ? 'text-profit' : 'text-loss'}`}>
+                            {(ss.win_rate ?? 0).toFixed(1)}%
                           </td>
-                          <td className={`text-right py-1.5 px-2 ${ss.avg_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
-                            {formatPnl(ss.avg_pnl)}
+                          <td className={`text-right py-1.5 px-2 ${(ss.avg_pnl ?? ss.avg_pnl_per_trade ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
+                            {formatPnl(ss.avg_pnl ?? ss.avg_pnl_per_trade ?? 0)}
                           </td>
-                          <td className={`text-right py-1.5 px-2 ${ss.total_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
-                            {formatPnl(ss.total_pnl)}
+                          <td className={`text-right py-1.5 px-2 ${(ss.total_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
+                            {formatPnl(ss.total_pnl ?? 0)}
                           </td>
                         </tr>
                       ))}
@@ -183,7 +186,8 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
               </div>
             </TabsContent>
           </Tabs>
-        )}
+          )
+        })()}
       </CardContent>
     </Card>
   )

@@ -235,20 +235,28 @@ export interface EquityCurvePoint {
 }
 
 export interface BacktestResults {
-  total_trades: number
-  winning_trades: number
-  losing_trades: number
-  win_rate: number
-  total_pnl: number
-  avg_pnl: number
-  max_drawdown_pct: number
-  max_drawdown_amount: number
-  sharpe_ratio: number
-  max_consecutive_wins: number
-  max_consecutive_losses: number
-  equity_curve: EquityCurvePoint[]
-  pattern_stats: PatternStats[]
-  symbol_stats: SymbolStats[]
+  // API returns nested structure with 'overall', 'per_pattern', etc.
+  overall?: Record<string, any>
+  per_pattern?: Record<string, any>
+  per_timeframe?: Record<string, any>
+  by_pattern?: Record<string, any>
+  by_symbol?: Record<string, any>
+  equity_curve?: EquityCurvePoint[]
+  // Legacy flat fields (kept for backward compat)
+  total_trades?: number
+  winning_trades?: number
+  losing_trades?: number
+  win_rate?: number
+  total_pnl?: number
+  avg_pnl?: number
+  max_drawdown_pct?: number
+  max_drawdown_amount?: number
+  sharpe_ratio?: number
+  max_consecutive_wins?: number
+  max_consecutive_losses?: number
+  pattern_stats?: PatternStats[]
+  symbol_stats?: SymbolStats[]
+  [key: string]: any
 }
 
 export interface BacktestJob {
