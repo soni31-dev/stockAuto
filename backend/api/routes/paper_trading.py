@@ -299,14 +299,19 @@ async def _execute_paper_scan():
                         ema_score = rsi_score = macd_score = 0
 
                     # Score with actual indicator values
+                    # Note: Only 3/6 dimensions available (no Order Flow, S/R+VWAP, FII/DII)
+                    # Weights redistribute: EMA ~36%, RSI ~27%, MACD ~27%
                     score = dim_engine.integrate(
                         symbol=symbol, timeframe="5M",
                         ema=ema_score, rsi=rsi_score, macd=macd_score,
                     )
-                    if not score.trade_allowed:
+                    # Use lower threshold for paper trading since not all dimensions available
+                    paper_threshold = 40
+                    if score.final_score < paper_threshold:
+                        scan_result["trades_skipped"] += 1
                         scan_result["trades_skipped"] += 1
                         scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}: confidence {score.final_score} < 60"
+                            f"{symbol} {pattern.name}: confidence {score.final_score} < {paper_threshold}"
                         )
                         continue
 
@@ -319,7 +324,7 @@ async def _execute_paper_scan():
                     db_session = get_async_session()
                     async with db_session as session:
                         paper_pos = PaperPosition(
-                            account_id=account_id,
+                            account_id=1,  # PaperPosition uses integer account_id
                             symbol=symbol,
                             timeframe="5M",
                             direction=pattern.direction.value,
