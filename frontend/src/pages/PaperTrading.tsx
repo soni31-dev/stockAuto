@@ -48,6 +48,8 @@ export default function PaperTrading() {
   const [summary, setSummary] = useState<PaperSummary | null>(null)
   const [criteriaData, setCriteriaData] = useState<CriteriaResponse | null>(null)
   const [loading, setLoading] = useState(true)
+  const [scanning, setScanning] = useState(false)
+  const [scanResult, setScanResult] = useState<any>(null)
 
   useEffect(() => {
     const fetchData = async () => {
@@ -74,6 +76,38 @@ export default function PaperTrading() {
   const criteria = criteriaData?.criteria || []
   const allPassed = criteriaData?.all_met || false
 
+  const runScan = async () => {
+    setScanning(true)
+    setScanResult(null)
+    try {
+      await api.post('/api/v1/paper-trading/run-scan')
+      // Poll for completion
+      const poll = setInterval(async () => {
+        try {
+          const res = await api.get('/api/v1/paper-trading/scan-status')
+          if (!res.data.running) {
+            clearInterval(poll)
+            setScanResult(res.data.last_result)
+            setScanning(false)
+            // Refresh positions and summary
+            const [posRes, sumRes] = await Promise.all([
+              api.get('/api/v1/paper-trading/positions'),
+              api.get('/api/v1/paper-trading/summary'),
+            ])
+            setPositions(posRes.data.positions || [])
+            setSummary(sumRes.data)
+          }
+        } catch {
+          clearInterval(poll)
+          setScanning(false)
+        }
+      }, 2000)
+    } catch (err: any) {
+      setScanning(false)
+      setScanResult({ errors: [err?.response?.data?.detail || 'Scan failed'] })
+    }
+  }
+
   if (loading) {
     return <div className="p-6 text-muted-foreground">Loading paper trading data...</div>
   }
@@ -81,13 +115,51 @@ export default function PaperTrading() {
   return (
     <div className="p-6 space-y-6">
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold">Paper Trading</h1>
-        <span className={`px-3 py-1 rounded text-sm font-medium ${
-          allPassed ? 'bg-profit/20 text-profit' : 'bg-yellow-500/20 text-yellow-400'
-        }`}>
-          {allPassed ? 'Ready for Live Trading' : 'Validation In Progress'}
-        </span>
+        <div>
+          <h1 className="text-2xl font-bold">Paper Trading</h1>
+          <p className="text-sm text-muted-foreground mt-1">Paper mode — no real orders placed</p>
+        </div>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={runScan}
+            disabled={scanning}
+            className="px-4 py-2 bg-primary text-white rounded-lg hover:bg-primary/90 disabled:opacity-50 text-sm font-medium"
+          >
+            {scanning ? 'Scanning...' : 'Run Scan Now'}
+          </button>
+          <span className={`px-3 py-1 rounded text-sm font-medium ${
+            allPassed ? 'bg-profit/20 text-profit' : 'bg-yellow-500/20 text-yellow-400'
+          }`}>
+            {allPassed ? 'Ready for Live' : 'Validation In Progress'}
+          </span>
+        </div>
       </div>
+
+      {/* Scan Result Banner */}
+      {scanResult && (
+        <div className={`border rounded-lg p-3 text-sm ${
+          scanResult.errors?.length > 0 ? 'border-loss/40 bg-loss/10' : 'border-profit/40 bg-profit/10'
+        }`}>
+          <div className="flex items-center justify-between">
+            <span className="font-medium">
+              Scan Complete: {scanResult.symbols_scanned ?? 0} symbols scanned,{' '}
+              {scanResult.patterns_found ?? 0} patterns found,{' '}
+              <span className="text-profit font-bold">{scanResult.trades_opened ?? 0} trades opened</span>,{' '}
+              {scanResult.trades_skipped ?? 0} skipped
+            </span>
+            <button onClick={() => setScanResult(null)} className="text-muted-foreground hover:text-foreground">✕</button>
+          </div>
+          {scanResult.errors?.length > 0 && (
+            <div className="mt-2 text-xs text-loss">{scanResult.errors.join(', ')}</div>
+          )}
+          {scanResult.skipped_reasons?.length > 0 && (
+            <div className="mt-2 text-xs text-muted-foreground">
+              Skipped: {scanResult.skipped_reasons.slice(0, 5).join(' | ')}
+              {scanResult.skipped_reasons.length > 5 && ` ... +${scanResult.skipped_reasons.length - 5} more`}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Summary Cards */}
       {summary && (
