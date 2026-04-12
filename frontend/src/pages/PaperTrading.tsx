@@ -142,10 +142,11 @@ export default function PaperTrading() {
         }`}>
           <div className="flex items-center justify-between">
             <span className="font-medium">
-              Scan Complete: {scanResult.symbols_scanned ?? 0} symbols scanned,{' '}
-              {scanResult.patterns_found ?? 0} patterns found,{' '}
-              <span className="text-profit font-bold">{scanResult.trades_opened ?? 0} trades opened</span>,{' '}
-              {scanResult.trades_skipped ?? 0} skipped
+              {scanResult.symbols_scanned ?? 0} symbols, {scanResult.patterns_found ?? 0} patterns |{' '}
+              <span className="text-profit font-bold">{scanResult.trades_opened ?? 0} new trades</span>{' '}
+              {(scanResult.positions_updated ?? 0) > 0 && <>, {scanResult.positions_updated} prices updated</>}{' '}
+              {(scanResult.positions_closed ?? 0) > 0 && <>, <span className="text-loss">{scanResult.positions_closed} SL hit</span></>}{' '}
+              | {scanResult.trades_skipped ?? 0} skipped
             </span>
             <button onClick={() => setScanResult(null)} className="text-muted-foreground hover:text-foreground">✕</button>
           </div>
