@@ -647,13 +647,16 @@ async def _execute_stock_selection():
         from sqlalchemy import text
         db_session = get_async_session()
         async with db_session as session:
-            await session.execute(text("DELETE FROM daily_watchlist WHERE trade_date = CURRENT_DATE"))
+            await session.execute(text("DELETE FROM daily_watchlist WHERE selection_date = CURRENT_DATE"))
             for i, s in enumerate(watchlist):
                 await session.execute(text(
-                    "INSERT INTO daily_watchlist (symbol, rs_score, avg_turnover_cr, atr_pct, composite_score, rank, trade_date) "
+                    "INSERT INTO daily_watchlist (symbol, rs_score, liquidity_score, atr_volatility_score, "
+                    "composite_score, rank, selection_date) "
                     "VALUES (:sym, :rs, :liq, :atr, :score, :rank, CURRENT_DATE)"
-                ), {"sym": s["symbol"], "rs": s["rs_score"], "liq": s["liquidity"],
-                    "atr": s["atr_pct"], "score": s["rs_score"], "rank": i + 1})
+                ), {"sym": s["symbol"], "rs": int(s["rs_score"]),
+                    "liq": int(s["liquidity"]), "atr": int(s["atr_pct"] * 10),
+                    "score": int(s["rs_score"] + s["liquidity"] + s["atr_pct"] * 10),
+                    "rank": i + 1})
             await session.commit()
 
     logger.info("Stock selection: %d symbols selected for today", len(watchlist))
