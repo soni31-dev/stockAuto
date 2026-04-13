@@ -84,6 +84,13 @@ async def get_system_status(
             broker_api = "warning"
             break
 
+    # Determine kill switch active state
+    kill_switch_active = False
+    try:
+        kill_switch_active = ks_manager._global_stop
+    except Exception:
+        pass
+
     return {
         "status": "healthy",
         "version": "1.0.0",
@@ -94,6 +101,7 @@ async def get_system_status(
         "broker_api": broker_api,
         "market_data_ws": "connected",
         "kill_switch_status": ks_manager.get_status(),
+        "kill_switch_active": kill_switch_active,
         "daily_pnl": daily_pnl,
         "open_positions_count": open_count,
         "timestamp": datetime.now(timezone.utc).isoformat(),

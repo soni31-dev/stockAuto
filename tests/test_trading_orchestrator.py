@@ -187,35 +187,81 @@ class TestPipelineFlow:
 
 class TestAutoSquareOff:
     @pytest.mark.asyncio
-    async def test_auto_square_off_closes_positions(self, orchestrator):
-        account = MagicMock()
-        account.id = "acct-1"
-        orchestrator.set_active_accounts([account])
-
-        fetch_mock = AsyncMock(return_value=[{"symbol": "RELIANCE", "qty": 100}])
-        close_mock = AsyncMock()
-        orchestrator.set_fetch_positions(fetch_mock)
-        orchestrator.set_close_position(close_mock)
+    async def test_auto_square_off_calls_callback(self, orchestrator):
+        squareoff_mock = AsyncMock()
+        orchestrator.set_auto_square_off(squareoff_mock)
 
         await orchestrator.auto_square_off()
 
-        fetch_mock.assert_called_once_with("acct-1")
-        close_mock.assert_called_once()
+        squareoff_mock.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_auto_square_off_handles_errors(self, orchestrator):
-        account = MagicMock()
-        account.id = "acct-1"
-        orchestrator.set_active_accounts([account])
-
-        fetch_mock = AsyncMock(side_effect=Exception("API down"))
-        close_mock = AsyncMock()
-        orchestrator.set_fetch_positions(fetch_mock)
-        orchestrator.set_close_position(close_mock)
+        squareoff_mock = AsyncMock(side_effect=Exception("DB down"))
+        orchestrator.set_auto_square_off(squareoff_mock)
 
         # Should not raise
         await orchestrator.auto_square_off()
-        close_mock.assert_not_called()
+        squareoff_mock.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_auto_square_off_no_callback(self, orchestrator):
+        # No callback set — should not raise
+        await orchestrator.auto_square_off()
+
+
+class TestStockSelection:
+    @pytest.mark.asyncio
+    async def test_stock_selection_calls_callback(self, orchestrator):
+        sel_mock = AsyncMock()
+        orchestrator.set_run_stock_selection(sel_mock)
+        await orchestrator.run_stock_selection()
+        sel_mock.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_stock_selection_handles_errors(self, orchestrator):
+        sel_mock = AsyncMock(side_effect=Exception("no data"))
+        orchestrator.set_run_stock_selection(sel_mock)
+        await orchestrator.run_stock_selection()  # Should not raise
+
+    @pytest.mark.asyncio
+    async def test_stock_selection_no_callback(self, orchestrator):
+        await orchestrator.run_stock_selection()  # Should not raise
+
+
+class TestRegimeCheck:
+    @pytest.mark.asyncio
+    async def test_regime_check_updates_regime(self, orchestrator):
+        from backend.core.market_regime import MarketRegime
+        regime_mock = AsyncMock(return_value=MarketRegime.TRENDING)
+        orchestrator.set_run_regime_check(regime_mock)
+        with patch.object(orchestrator, "is_market_open", return_value=True):
+            await orchestrator.run_regime_check()
+        regime_mock.assert_called_once()
+        assert orchestrator._current_regime == MarketRegime.TRENDING
+
+    @pytest.mark.asyncio
+    async def test_regime_check_skips_outside_market(self, orchestrator):
+        regime_mock = AsyncMock()
+        orchestrator.set_run_regime_check(regime_mock)
+        with patch.object(orchestrator, "is_market_open", return_value=False):
+            await orchestrator.run_regime_check()
+        regime_mock.assert_not_called()
+
+
+class TestFIIDIIScrape:
+    @pytest.mark.asyncio
+    async def test_fii_dii_calls_callback(self, orchestrator):
+        fii_mock = AsyncMock()
+        orchestrator.set_run_fii_dii(fii_mock)
+        await orchestrator.run_fii_dii_scrape()
+        fii_mock.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_fii_dii_handles_errors(self, orchestrator):
+        fii_mock = AsyncMock(side_effect=Exception("NSE down"))
+        orchestrator.set_run_fii_dii(fii_mock)
+        await orchestrator.run_fii_dii_scrape()  # Should not raise
 
 
 class TestRegimeUpdate:

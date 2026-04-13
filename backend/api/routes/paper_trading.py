@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.dependencies import get_current_user, get_db
@@ -85,8 +85,42 @@ async def paper_trading_summary(
     username: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get paper trading P&L summary."""
-    return await get_paper_trading_summary(db, account_id=account_id)
+    """Get paper trading P&L summary from paper_positions table."""
+    # Count all paper positions (OPEN + CLOSED)
+    total = await db.execute(select(func.count()).select_from(PaperPosition))
+    total_count = total.scalar() or 0
+
+    closed = await db.execute(
+        select(func.count()).select_from(PaperPosition).where(PaperPosition.status == "CLOSED")
+    )
+    closed_count = closed.scalar() or 0
+
+    open_count = total_count - closed_count
+
+    winners = await db.execute(
+        select(func.count()).select_from(PaperPosition).where(
+            PaperPosition.status == "CLOSED", PaperPosition.pnl > 0
+        )
+    )
+    winner_count = winners.scalar() or 0
+
+    total_pnl = await db.execute(
+        select(func.coalesce(func.sum(PaperPosition.pnl), 0)).where(PaperPosition.status == "CLOSED")
+    )
+    pnl_sum = float(total_pnl.scalar() or 0)
+
+    win_rate = (winner_count / closed_count * 100) if closed_count > 0 else 0.0
+
+    return {
+        "total_trades": total_count,
+        "open_trades": open_count,
+        "closed_trades": closed_count,
+        "winning_trades": winner_count,
+        "losing_trades": closed_count - winner_count,
+        "total_pnl": round(pnl_sum, 2),
+        "win_rate": round(win_rate, 1),
+        "avg_pnl": round(pnl_sum / closed_count, 2) if closed_count > 0 else 0.0,
+    }
 
 
 @router.get("/success-criteria")
@@ -502,3 +536,232 @@ async def _execute_paper_scan():
             scan_result["trades_opened"], scan_result["trades_skipped"],
             scan_result["positions_updated"], scan_result["positions_closed"],
         )
+
+
+# --- Orchestrator callback functions ---
+
+
+async def _execute_auto_squareoff():
+    """Close all open paper positions with current market prices."""
+    fyers_client = _get_fyers_client()
+
+    db_session = get_async_session()
+    async with db_session as session:
+        result = await session.execute(
+            select(PaperPosition).where(PaperPosition.status == "OPEN")
+        )
+        open_positions = result.scalars().all()
+
+        if not open_positions:
+            logger.info("Auto square-off: no open positions")
+            return
+
+        closed = 0
+        for pos in open_positions:
+            try:
+                # Get current price
+                exit_price = pos.current_price or pos.entry_price
+                if fyers_client:
+                    try:
+                        quote = fyers_client.quotes(data={"symbols": pos.symbol})
+                        if quote.get("s") == "ok" and quote.get("d"):
+                            exit_price = quote["d"][0]["v"]["lp"]
+                    except Exception:
+                        pass
+
+                # Calculate P&L
+                if pos.direction == "LONG":
+                    pnl = round((exit_price - pos.entry_price) * pos.quantity, 2)
+                else:
+                    pnl = round((pos.entry_price - exit_price) * pos.quantity, 2)
+
+                pos.status = "CLOSED"
+                pos.exit_price = exit_price
+                pos.exit_time = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+                pos.exit_reason = "AUTO_SQUAREOFF"
+                pos.pnl = pnl
+                pos.current_price = exit_price
+                closed += 1
+            except Exception as e:
+                logger.warning("Squareoff failed for %s: %s", pos.symbol, e)
+
+        await session.commit()
+        logger.info("Auto square-off: %d/%d positions closed", closed, len(open_positions))
+
+
+async def _execute_stock_selection():
+    """Fetch Nifty 50 data from FYERS and store daily watchlist."""
+    fyers_client = _get_fyers_client()
+    if not fyers_client:
+        logger.warning("Stock selection: no FYERS client")
+        return
+
+    from backend.services.stock_universe import NIFTY_50_FALLBACK
+    end_date = date.today()
+    start_date = end_date - timedelta(days=30)
+
+    watchlist = []
+    for symbol in NIFTY_50_FALLBACK:
+        try:
+            data = fyers_client.history(data={
+                "symbol": symbol, "resolution": "D",
+                "date_format": "1", "range_from": str(start_date),
+                "range_to": str(end_date), "cont_flag": "1",
+            })
+            candles = data.get("candles", [])
+            if not candles or len(candles) < 5:
+                continue
+
+            closes = [c[4] for c in candles]
+            volumes = [c[5] for c in candles]
+
+            # Simple scoring
+            avg_volume = sum(volumes[-5:]) / 5
+            avg_price = sum(closes[-5:]) / 5
+            turnover_cr = (avg_volume * avg_price) / 1_00_00_000
+
+            # ATR%
+            ranges = [candles[i][2] - candles[i][3] for i in range(-14, 0)]
+            atr = sum(ranges) / len(ranges) if ranges else 0
+            atr_pct = (atr / closes[-1] * 100) if closes[-1] > 0 else 0
+
+            # RS vs first candle
+            stock_return = (closes[-1] - closes[0]) / closes[0] if closes[0] > 0 else 0
+
+            if turnover_cr >= 50 and 0.5 <= atr_pct <= 3.0:
+                watchlist.append({
+                    "symbol": symbol,
+                    "rs_score": round(stock_return * 100, 2),
+                    "liquidity": round(turnover_cr, 1),
+                    "atr_pct": round(atr_pct, 2),
+                    "close": closes[-1],
+                })
+        except Exception as e:
+            logger.debug("Stock selection skip %s: %s", symbol, e)
+
+    # Sort by RS and store
+    watchlist.sort(key=lambda x: x["rs_score"], reverse=True)
+    watchlist = watchlist[:20]  # Top 20
+
+    if watchlist:
+        from sqlalchemy import text
+        db_session = get_async_session()
+        async with db_session as session:
+            await session.execute(text("DELETE FROM daily_watchlist WHERE trade_date = CURRENT_DATE"))
+            for i, s in enumerate(watchlist):
+                await session.execute(text(
+                    "INSERT INTO daily_watchlist (symbol, rs_score, avg_turnover_cr, atr_pct, composite_score, rank, trade_date) "
+                    "VALUES (:sym, :rs, :liq, :atr, :score, :rank, CURRENT_DATE)"
+                ), {"sym": s["symbol"], "rs": s["rs_score"], "liq": s["liquidity"],
+                    "atr": s["atr_pct"], "score": s["rs_score"], "rank": i + 1})
+            await session.commit()
+
+    logger.info("Stock selection: %d symbols selected for today", len(watchlist))
+
+
+async def _execute_regime_check():
+    """Classify market regime from Nifty 50 15-minute candles."""
+    fyers_client = _get_fyers_client()
+    if not fyers_client:
+        return None
+
+    from backend.core.market_regime import MarketRegimeClassifier, MarketRegime
+    from backend.core.indicators.adx_engine import ADXCalculator
+    from backend.core.indicators.atr_engine import ATRCalculator
+
+    end_date = date.today()
+    start_date = end_date - timedelta(days=5)
+
+    data = fyers_client.history(data={
+        "symbol": "NSE:NIFTY50-INDEX", "resolution": "15",
+        "date_format": "1", "range_from": str(start_date),
+        "range_to": str(end_date), "cont_flag": "1",
+    })
+    candles = data.get("candles", [])
+    if not candles or len(candles) < 20:
+        return None
+
+    closes = [c[4] for c in candles]
+    highs = [c[2] for c in candles]
+    lows = [c[3] for c in candles]
+
+    # ADX
+    adx_calc = ADXCalculator()
+    adx_values = adx_calc.calculate_adx(highs, lows, closes, 14)
+    adx = adx_values[-1] if adx_values else 20.0
+
+    # ATR
+    atr_calc = ATRCalculator()
+    atr_values = atr_calc.calculate_atr(highs, lows, closes, 14)
+    atr = atr_values[-1] if atr_values else 0
+    atr_avg = sum(atr_values[-50:]) / len(atr_values[-50:]) if atr_values else atr
+
+    # VWAP consistency (simplified)
+    vwap_consistency = 0.5
+
+    classifier = MarketRegimeClassifier()
+    regime = classifier.classify_raw(
+        adx_value=adx, vwap_consistency_pct=vwap_consistency,
+        atr_value=atr, atr_avg=atr_avg,
+    )
+
+    # Store in DB
+    try:
+        from sqlalchemy import text
+        db_session = get_async_session()
+        async with db_session as session:
+            await session.execute(text(
+                "INSERT INTO market_regime_log (symbol, regime, adx_value, vwap_consistency_pct, atr_value, atr_avg) "
+                "VALUES (:symbol, :regime, :adx, :vwap, :atr, :atr_avg)"
+            ), {"symbol": "NSE:NIFTY50-INDEX", "regime": regime.value, "adx": adx,
+                "vwap": vwap_consistency, "atr": atr, "atr_avg": atr_avg})
+            await session.commit()
+    except Exception as e:
+        logger.warning("Failed to store regime: %s", e)
+
+    logger.info("Market regime: %s (ADX=%.1f, ATR=%.1f)", regime.value, adx, atr)
+    return regime
+
+
+async def _execute_fii_dii_scrape():
+    """Scrape FII/DII data from NSE."""
+    try:
+        from backend.services.fii_dii_scraper import FIIDIIScraper, FIIDIIScraperConfig
+        config = FIIDIIScraperConfig.defaults()
+        scraper = FIIDIIScraper(config)
+        result = await scraper.fetch_fii_dii(date.today())
+        if result and result.success:
+            logger.info("FII/DII scraped: FII net=%s Cr, DII net=%s Cr",
+                       result.fii_net_cr, result.dii_net_cr)
+            # Store in DB using raw upsert (save_fii_dii_result is sync)
+            from backend.models.fii_dii_data import FIIDIIData
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+            from sqlalchemy import func as sa_func
+            db_session = get_async_session()
+            async with db_session as session:
+                values = {
+                    "data_date": result.data_date,
+                    "fii_buy_cr": result.fii_buy_cr,
+                    "fii_sell_cr": result.fii_sell_cr,
+                    "fii_net_cr": result.fii_net_cr,
+                    "dii_buy_cr": result.dii_buy_cr,
+                    "dii_sell_cr": result.dii_sell_cr,
+                    "dii_net_cr": result.dii_net_cr,
+                    "data_source": result.data_source,
+                }
+                stmt = (
+                    pg_insert(FIIDIIData)
+                    .values(**values)
+                    .on_conflict_do_update(
+                        index_elements=["data_date"],
+                        set_={**{k: v for k, v in values.items() if k != "data_date"},
+                              "fetched_at": sa_func.now()},
+                    )
+                )
+                await session.execute(stmt)
+                await session.commit()
+        else:
+            error_msg = result.error_reason if result else "no result"
+            logger.warning("FII/DII scrape returned no data: %s", error_msg)
+    except Exception as e:
+        logger.error("FII/DII scrape failed: %s", e)

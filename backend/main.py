@@ -76,8 +76,8 @@ async def lifespan(app: FastAPI):
             # Build fyers_clients dict from authenticated accounts
             fyers_clients = {}
             for acct in accounts:
-                client = mgr.get_client(str(acct.id))
-                if client:
+                client = mgr._managers.get(str(acct.id))
+                if client and hasattr(client, "_fyers_model") and client._fyers_model:
                     fyers_clients[str(acct.id)] = client
             if fyers_clients:
                 db_recovery = get_async_session()
@@ -126,6 +126,18 @@ async def lifespan(app: FastAPI):
             # Wire the live scan to the paper trading scan function
             from backend.api.routes.paper_trading import _execute_paper_scan
             orchestrator.set_run_live_scan(_execute_paper_scan)
+
+            # Wire auto square-off, stock selection, regime check, FII/DII scraper
+            from backend.api.routes.paper_trading import (
+                _execute_auto_squareoff,
+                _execute_stock_selection,
+                _execute_regime_check,
+                _execute_fii_dii_scrape,
+            )
+            orchestrator.set_auto_square_off(_execute_auto_squareoff)
+            orchestrator.set_run_stock_selection(_execute_stock_selection)
+            orchestrator.set_run_regime_check(_execute_regime_check)
+            orchestrator.set_run_fii_dii(_execute_fii_dii_scrape)
 
             # Wire daily re-authentication
             async def _daily_reauth():

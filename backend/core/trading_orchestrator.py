@@ -91,6 +91,10 @@ class TradingOrchestrator:
         self._record_paper_trade_fn = None
         self._run_live_scan_fn = None
         self._run_daily_auth_fn = None
+        self._auto_square_off_fn = None
+        self._run_stock_selection_fn = None
+        self._run_regime_check_fn = None
+        self._run_fii_dii_fn = None
 
     def set_execute_order(self, fn):
         """Set the async callback for placing orders."""
@@ -127,6 +131,22 @@ class TradingOrchestrator:
     def set_run_daily_auth(self, fn):
         """Set the async callback for daily FYERS re-authentication."""
         self._run_daily_auth_fn = fn
+
+    def set_auto_square_off(self, fn):
+        """Set the async callback for auto square-off."""
+        self._auto_square_off_fn = fn
+
+    def set_run_stock_selection(self, fn):
+        """Set the async callback for daily stock selection."""
+        self._run_stock_selection_fn = fn
+
+    def set_run_regime_check(self, fn):
+        """Set the async callback for market regime classification."""
+        self._run_regime_check_fn = fn
+
+    def set_run_fii_dii(self, fn):
+        """Set the async callback for FII/DII data scraping."""
+        self._run_fii_dii_fn = fn
 
     def set_active_accounts(self, accounts: list):
         """Set the list of active trading accounts."""
@@ -444,32 +464,33 @@ class TradingOrchestrator:
     async def run_stock_selection(self) -> None:
         """Run daily stock selection at 9:10 AM IST."""
         logger.info("Running daily stock selection")
-        # Stock universe and selection will be wired when stock_universe provider exists
+        if self._run_stock_selection_fn:
+            try:
+                await self._run_stock_selection_fn()
+            except Exception as e:
+                logger.error("Stock selection failed: %s", e)
 
     async def run_regime_check(self) -> None:
         """Run market regime classification every 15 minutes."""
+        if not self.is_market_open():
+            return
         logger.info("Running market regime check")
-        # Will be called with Nifty 50 candle data when WebSocket is connected
+        if self._run_regime_check_fn:
+            try:
+                regime = await self._run_regime_check_fn()
+                if regime:
+                    self.update_regime(regime)
+            except Exception as e:
+                logger.error("Regime check failed: %s", e)
 
     async def auto_square_off(self) -> None:
-        """Force close all open positions at 3:20 PM IST."""
+        """Force close all open paper positions at 3:20 PM IST."""
         logger.info("Auto square-off triggered at 3:20 PM IST")
-        if not self._close_position_fn or not self._fetch_positions_fn:
-            logger.warning("Auto square-off: no position handlers configured")
-            return
-
-        for account in self._active_accounts:
-            account_id = getattr(account, "id", str(account))
+        if self._auto_square_off_fn:
             try:
-                positions = await self._fetch_positions_fn(account_id)
-                for pos in positions:
-                    await self._close_position_fn(account_id, pos, "AUTO_SQUAREOFF")
-                logger.info(
-                    "Auto square-off complete for account %s: %d positions closed",
-                    account_id, len(positions),
-                )
+                await self._auto_square_off_fn()
             except Exception as e:
-                logger.error("Auto square-off failed for account %s: %s", account_id, e)
+                logger.error("Auto square-off failed: %s", e)
 
     async def run_live_scan(self) -> None:
         """Fetch latest candles and run pattern scan for paper trading.
@@ -492,7 +513,11 @@ class TradingOrchestrator:
     async def run_fii_dii_scrape(self) -> None:
         """Scrape FII/DII data at 7:00 PM IST."""
         logger.info("Running FII/DII data scrape")
-        # Will invoke fii_dii_scraper when wired
+        if self._run_fii_dii_fn:
+            try:
+                await self._run_fii_dii_fn()
+            except Exception as e:
+                logger.error("FII/DII scrape failed: %s", e)
 
     # --- Exit Monitoring ---
 
