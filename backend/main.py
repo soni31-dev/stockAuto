@@ -127,6 +127,32 @@ async def lifespan(app: FastAPI):
             from backend.api.routes.paper_trading import _execute_paper_scan
             orchestrator.set_run_live_scan(_execute_paper_scan)
 
+            # Wire daily re-authentication
+            async def _daily_reauth():
+                """Re-authenticate all active accounts via TOTP."""
+                from sqlalchemy import select as _sel
+                from backend.models.account import Account
+                _mgr = get_account_auth_manager()
+                _db = get_async_session()
+                async with _db as _session:
+                    _result = await _session.execute(
+                        _sel(Account).where(Account.is_active == True)
+                    )
+                    _accounts = _result.scalars().all()
+                _ok = 0
+                for _acct in _accounts:
+                    try:
+                        _db2 = get_async_session()
+                        async with _db2 as _s2:
+                            _auth = await _mgr.authenticate_account(str(_acct.id), _s2)
+                            if _auth.success:
+                                _ok += 1
+                    except Exception as _e:
+                        logger.warning("Daily reauth failed for %s: %s", _acct.account_name, _e)
+                logger.info("Daily reauth: %d/%d accounts connected", _ok, len(_accounts))
+
+            orchestrator.set_run_daily_auth(_daily_reauth)
+
             # Only start scheduler if kill switch is not active
             if not kill_switch._global_stop:
                 orchestrator.start_scheduler()

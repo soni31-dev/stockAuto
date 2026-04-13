@@ -90,6 +90,7 @@ class TradingOrchestrator:
         self._check_paper_mode_fn = None
         self._record_paper_trade_fn = None
         self._run_live_scan_fn = None
+        self._run_daily_auth_fn = None
 
     def set_execute_order(self, fn):
         """Set the async callback for placing orders."""
@@ -123,6 +124,10 @@ class TradingOrchestrator:
         """Set the async callback for live paper trading scan."""
         self._run_live_scan_fn = fn
 
+    def set_run_daily_auth(self, fn):
+        """Set the async callback for daily FYERS re-authentication."""
+        self._run_daily_auth_fn = fn
+
     def set_active_accounts(self, accounts: list):
         """Set the list of active trading accounts."""
         self._active_accounts = accounts
@@ -132,6 +137,12 @@ class TradingOrchestrator:
     def start_scheduler(self) -> None:
         """Start the APScheduler with all cron jobs."""
         self._scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
+
+        # 9:00 AM IST: Daily FYERS re-authentication (tokens expire every 24h)
+        self._scheduler.add_job(
+            self.run_daily_auth, "cron",
+            hour=9, minute=0, id="daily_auth",
+        )
 
         # 9:10 AM IST: Daily stock selection
         self._scheduler.add_job(
@@ -415,6 +426,20 @@ class TradingOrchestrator:
         return trade_data
 
     # --- Scheduled Jobs ---
+
+    async def run_daily_auth(self) -> None:
+        """Re-authenticate all FYERS accounts daily at 9:00 AM IST.
+
+        FYERS access tokens expire every 24 hours. This job runs before
+        market open to ensure all accounts have fresh tokens.
+        """
+        logger.info("Running daily FYERS re-authentication")
+        if self._run_daily_auth_fn:
+            try:
+                await self._run_daily_auth_fn()
+                logger.info("Daily FYERS re-authentication completed")
+            except Exception as e:
+                logger.error("Daily FYERS re-authentication failed: %s", e)
 
     async def run_stock_selection(self) -> None:
         """Run daily stock selection at 9:10 AM IST."""
