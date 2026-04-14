@@ -647,12 +647,14 @@ async def _execute_stock_selection():
         from sqlalchemy import text
         db_session = get_async_session()
         async with db_session as session:
-            await session.execute(text("DELETE FROM daily_watchlist WHERE selection_date = CURRENT_DATE"))
+            # Use ON CONFLICT to handle any duplicates
             for i, s in enumerate(watchlist):
                 await session.execute(text(
                     "INSERT INTO daily_watchlist (symbol, rs_score, liquidity_score, atr_volatility_score, "
                     "composite_score, rank, selection_date) "
-                    "VALUES (:sym, :rs, :liq, :atr, :score, :rank, CURRENT_DATE)"
+                    "VALUES (:sym, :rs, :liq, :atr, :score, :rank, CURRENT_DATE) "
+                    "ON CONFLICT (selection_date, symbol) DO UPDATE SET "
+                    "rs_score = EXCLUDED.rs_score, composite_score = EXCLUDED.composite_score, rank = EXCLUDED.rank"
                 ), {"sym": s["symbol"], "rs": int(s["rs_score"]),
                     "liq": int(s["liquidity"]), "atr": int(s["atr_pct"] * 10),
                     "score": int(s["rs_score"] + s["liquidity"] + s["atr_pct"] * 10),
@@ -688,10 +690,10 @@ async def _execute_regime_check():
     highs = [c[2] for c in candles]
     lows = [c[3] for c in candles]
 
-    # ADX
+    # ADX — returns (plus_di_list, minus_di_list, adx_list)
     adx_calc = ADXCalculator()
-    adx_values = adx_calc.calculate_adx(highs, lows, closes, 14)
-    adx = adx_values[-1] if adx_values else 20.0
+    _plus_di, _minus_di, adx_list = adx_calc.calculate_adx(highs, lows, closes, 14)
+    adx = adx_list[-1] if adx_list else 20.0
 
     # ATR
     atr_calc = ATRCalculator()
