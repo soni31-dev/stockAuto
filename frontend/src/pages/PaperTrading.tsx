@@ -162,9 +162,9 @@ export default function PaperTrading() {
           <div className="flex items-center justify-between">
             <span className="font-medium">
               {scanResult.symbols_scanned ?? 0} symbols, {scanResult.patterns_found ?? 0} patterns |{' '}
-              <span className="text-profit font-bold">{scanResult.trades_opened ?? 0} new trades</span>{' '}
-              {(scanResult.positions_updated ?? 0) > 0 && <>, {scanResult.positions_updated} prices updated</>}{' '}
-              {(scanResult.positions_closed ?? 0) > 0 && <>, <span className="text-loss">{scanResult.positions_closed} SL hit</span></>}{' '}
+              <span className="text-profit font-bold">{scanResult.trades_opened ?? 0} new</span>{' '}
+              {(scanResult.positions_updated ?? 0) > 0 && <>, {scanResult.positions_updated} updated</>}{' '}
+              {(scanResult.positions_closed ?? 0) > 0 && <>, <span className="text-loss">{scanResult.positions_closed} closed</span></>}{' '}
               | {scanResult.trades_skipped ?? 0} skipped
             </span>
             <button onClick={() => setScanResult(null)} className="text-muted-foreground hover:text-foreground">✕</button>
@@ -377,6 +377,8 @@ export default function PaperTrading() {
                       <td className="px-3 py-2">
                         <span className={`px-1.5 py-0.5 rounded text-xs ${
                           p.exit_reason === 'STOP_LOSS' ? 'bg-loss/20 text-loss' :
+                          p.exit_reason === 'TARGET_2R' ? 'bg-profit/20 text-profit' :
+                          p.exit_reason === 'PARTIAL_1R' ? 'bg-blue-500/20 text-blue-400' :
                           p.exit_reason === 'AUTO_SQUAREOFF' ? 'bg-yellow-500/20 text-yellow-400' :
                           'bg-muted text-muted-foreground'
                         }`}>

@@ -374,6 +374,10 @@ async def _execute_paper_scan():
         "skipped_reasons": [],
         "positions_updated": 0,
         "positions_closed": 0,
+        "sl_hits": 0,
+        "profit_targets": 0,
+        "partial_exits": 0,
+        "trailing_updates": 0,
         "errors": [],
     }
 
@@ -393,7 +397,7 @@ async def _execute_paper_scan():
         scanner = TimeframeScanner(detector)
         symbols = NIFTY_50_FALLBACK[:20]
 
-        # --- PHASE 1: Update open positions with live prices ---
+        # --- PHASE 1: Update positions — price, SL, profit targets, trailing ---
         try:
             db_upd = get_async_session()
             async with db_upd as session:
@@ -405,40 +409,129 @@ async def _execute_paper_scan():
                 for pos in open_pos:
                     try:
                         quote = fyers_client.quotes(data={"symbols": pos.symbol})
-                        if quote.get("s") == "ok" and quote.get("d"):
-                            ltp = quote["d"][0]["v"]["lp"]
-                            pos.current_price = ltp
+                        if quote.get("s") != "ok" or not quote.get("d"):
+                            continue
 
-                            # Calculate P&L
+                        ltp = quote["d"][0]["v"]["lp"]
+                        pos.current_price = ltp
+
+                        # Calculate P&L
+                        if pos.direction == "LONG":
+                            pnl_per_share = ltp - pos.entry_price
+                        else:
+                            pnl_per_share = pos.entry_price - ltp
+                        pos.pnl = round(pnl_per_share * pos.quantity, 2)
+                        if pos.entry_price > 0:
+                            pos.pnl_percent = round(pos.pnl / (pos.entry_price * pos.quantity) * 100, 2)
+
+                        # R-value calculation
+                        sl_distance = abs(pos.entry_price - pos.stop_loss)
+                        if sl_distance <= 0:
+                            sl_distance = pos.entry_price * 0.003  # fallback 0.3%
+                        current_r = pnl_per_share / sl_distance if sl_distance > 0 else 0
+
+                        # ===== EXIT CHECK 1: STOP LOSS =====
+                        sl_hit = False
+                        if pos.direction == "LONG" and ltp <= pos.stop_loss:
+                            sl_hit = True
+                        elif pos.direction == "SHORT" and ltp >= pos.stop_loss:
+                            sl_hit = True
+
+                        if sl_hit:
+                            pos.status = "CLOSED"
+                            pos.exit_time = datetime.now(IST)
+                            pos.exit_price = pos.stop_loss
+                            pos.exit_reason = "STOP_LOSS"
                             if pos.direction == "LONG":
-                                pos.pnl = round((ltp - pos.entry_price) * pos.quantity, 2)
+                                pos.pnl = round((pos.stop_loss - pos.entry_price) * pos.quantity, 2)
                             else:
-                                pos.pnl = round((pos.entry_price - ltp) * pos.quantity, 2)
-                            if pos.entry_price > 0:
-                                pos.pnl_percent = round(pos.pnl / (pos.entry_price * pos.quantity) * 100, 2)
+                                pos.pnl = round((pos.entry_price - pos.stop_loss) * pos.quantity, 2)
+                            scan_result["positions_closed"] += 1
+                            logger.info("SL HIT: %s %s P&L=%.0f (%.1fR)", pos.symbol, pos.direction, pos.pnl, current_r)
+                            continue
 
-                            # Check SL hit
-                            sl_hit = False
-                            if pos.direction == "LONG" and ltp <= pos.stop_loss:
-                                sl_hit = True
-                            elif pos.direction == "SHORT" and ltp >= pos.stop_loss:
-                                sl_hit = True
+                        # ===== EXIT CHECK 2: TARGET at 2R — close full position =====
+                        if current_r >= 2.0:
+                            pos.status = "CLOSED"
+                            pos.exit_time = datetime.now(IST)
+                            pos.exit_price = ltp
+                            pos.exit_reason = "TARGET_2R"
+                            pos.pnl = round(pnl_per_share * pos.quantity, 2)
+                            scan_result["positions_closed"] += 1
+                            logger.info("TARGET 2R: %s %s P&L=%.0f (%.1fR)", pos.symbol, pos.direction, pos.pnl, current_r)
+                            continue
 
-                            if sl_hit:
-                                pos.status = "CLOSED"
-                                pos.exit_time = datetime.now(IST)
-                                pos.exit_price = pos.stop_loss
-                                pos.exit_reason = "STOP_LOSS"
-                                if pos.direction == "LONG":
-                                    pos.pnl = round((pos.stop_loss - pos.entry_price) * pos.quantity, 2)
-                                else:
-                                    pos.pnl = round((pos.entry_price - pos.stop_loss) * pos.quantity, 2)
-                                scan_result["positions_closed"] += 1
-                                logger.info("Paper SL hit: %s %s P&L=%.2f", pos.symbol, pos.direction, pos.pnl)
-                            else:
-                                scan_result["positions_updated"] += 1
+                        # ===== EXIT CHECK 3: PARTIAL PROFIT at 1R — close 50% =====
+                        if current_r >= 1.0 and pos.quantity > 1:
+                            # Check if we already took partial (quantity would have been reduced)
+                            # Use slippage_applied field to track if partial was taken (0.05=no, 1.0=yes)
+                            partial_taken = (pos.slippage_applied or 0) >= 0.5
+
+                            if not partial_taken:
+                                half_qty = pos.quantity // 2
+                                if half_qty > 0:
+                                    # Close half
+                                    partial_pnl = round(pnl_per_share * half_qty, 2)
+                                    pos.quantity = pos.quantity - half_qty
+                                    pos.slippage_applied = 1.0  # Mark partial taken
+
+                                    # Move SL to breakeven on remaining
+                                    pos.stop_loss = pos.entry_price
+
+                                    # Record the partial exit as a separate closed trade
+                                    partial_pos = PaperPosition(
+                                        account_id=pos.account_id,
+                                        symbol=pos.symbol,
+                                        timeframe=pos.timeframe,
+                                        direction=pos.direction,
+                                        quantity=half_qty,
+                                        entry_price=pos.entry_price,
+                                        current_price=ltp,
+                                        exit_price=ltp,
+                                        stop_loss=pos.entry_price,
+                                        confidence_score=pos.confidence_score,
+                                        pattern_name=pos.pattern_name,
+                                        status="CLOSED",
+                                        pnl=partial_pnl,
+                                        pnl_percent=round(pnl_per_share / pos.entry_price * 100, 2) if pos.entry_price > 0 else 0,
+                                        exit_reason="PARTIAL_1R",
+                                        exit_time=datetime.now(IST),
+                                        slippage_applied=1.0,
+                                    )
+                                    session.add(partial_pos)
+                                    scan_result["positions_closed"] += 1
+                                    logger.info("PARTIAL 1R: %s %s closed %d/%d P&L=%.0f, SL→breakeven",
+                                               pos.symbol, pos.direction, half_qty, pos.quantity + half_qty, partial_pnl)
+
+                        # ===== TRAILING SL (after 1R, trail prev candle low/high) =====
+                        if current_r >= 1.0:
+                            try:
+                                # Fetch today's 5M candles for trailing
+                                candle_data = fyers_client.history(data={
+                                    "symbol": pos.symbol, "resolution": "5",
+                                    "date_format": "1",
+                                    "range_from": str(date.today()),
+                                    "range_to": str(date.today()),
+                                    "cont_flag": "1",
+                                })
+                                candles = candle_data.get("candles", [])
+                                if candles and len(candles) >= 2:
+                                    prev_candle = candles[-2]  # Last closed candle
+                                    if pos.direction == "LONG":
+                                        trail_sl = prev_candle[3]  # Previous candle LOW
+                                        if trail_sl > pos.stop_loss:
+                                            pos.stop_loss = trail_sl
+                                    else:
+                                        trail_sl = prev_candle[2]  # Previous candle HIGH
+                                        if trail_sl < pos.stop_loss:
+                                            pos.stop_loss = trail_sl
+                            except Exception:
+                                pass  # Trailing is best-effort
+
+                        scan_result["positions_updated"] += 1
+
                     except Exception as e:
-                        logger.debug("Price update failed for %s: %s", pos.symbol, e)
+                        logger.debug("Position update failed for %s: %s", pos.symbol, e)
 
                 await session.commit()
         except Exception as e:
