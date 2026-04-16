@@ -452,7 +452,32 @@ async def _execute_paper_scan():
             )
             open_symbols = {r[0] for r in open_result.fetchall()}
 
-        # --- PHASE 3: Multi-timeframe scan for new trades ---
+        # --- PHASE 3: Check capital and position limits ---
+        PAPER_CAPITAL = 500000
+        MAX_OPEN_POSITIONS = 5  # Max 5 positions at a time
+        MAX_POSITION_PCT = 0.20
+
+        # Count current open positions and invested capital
+        db_cap = get_async_session()
+        async with db_cap as cap_session:
+            cap_result = await cap_session.execute(
+                select(func.count()).select_from(PaperPosition).where(PaperPosition.status == "OPEN")
+            )
+            current_open = cap_result.scalar() or 0
+            inv_result = await cap_session.execute(
+                select(func.coalesce(func.sum(PaperPosition.entry_price * PaperPosition.quantity), 0))
+                .where(PaperPosition.status == "OPEN")
+            )
+            current_invested = float(inv_result.scalar() or 0)
+
+        remaining_slots = max(0, MAX_OPEN_POSITIONS - current_open)
+        remaining_capital = max(0, PAPER_CAPITAL - current_invested)
+
+        if remaining_slots == 0:
+            logger.info("Paper scan: max %d positions open, skipping new trades", MAX_OPEN_POSITIONS)
+        if remaining_capital <= 0:
+            logger.info("Paper scan: no capital remaining (₹%.0f invested of ₹%.0f)", current_invested, PAPER_CAPITAL)
+
         paper_threshold = 40
 
         for symbol in symbols:
@@ -533,6 +558,10 @@ async def _execute_paper_scan():
                         )
                         continue
 
+                    # Check limits before computing position
+                    if remaining_slots <= 0 or remaining_capital <= 0:
+                        break
+
                     # Entry at current market price (not pattern theoretical price)
                     current_price = float(tf_candles[-1].close)
                     sl_dist = abs(current_price - float(pattern.stop_loss))
@@ -554,9 +583,10 @@ async def _execute_paper_scan():
                     quantity = max(1, int(risk_amount / sl_dist))
                     position_value = quantity * current_price
 
-                    # Cap position value at 20% of capital
-                    if position_value > max_position_value:
-                        quantity = max(1, int(max_position_value / current_price))
+                    # Cap position value at 20% of capital AND remaining capital
+                    effective_max = min(max_position_value, remaining_capital)
+                    if position_value > effective_max:
+                        quantity = max(1, int(effective_max / current_price))
                         position_value = quantity * current_price
 
                     db_trade = get_async_session()
@@ -580,10 +610,13 @@ async def _execute_paper_scan():
                         session.add(paper_pos)
                         await session.commit()
                         scan_result["trades_opened"] += 1
+                        remaining_slots -= 1
+                        remaining_capital -= position_value
                         logger.info(
-                            "Paper trade: %s %s %s(%s) entry=%.2f sl=%.2f conf=%d qty=%d",
+                            "Paper trade: %s %s %s(%s) entry=%.2f sl=%.2f conf=%d qty=%d invested=%.0f remaining=%.0f",
                             symbol, pattern.direction.value, pattern.name, tf_label,
                             current_price, float(pattern.stop_loss), score.final_score, quantity,
+                            position_value, remaining_capital,
                         )
                     break  # One trade per symbol
 
