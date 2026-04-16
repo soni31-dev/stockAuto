@@ -4,31 +4,26 @@ import api from '@/lib/api'
 interface WatchlistStock {
   symbol: string
   rs_score: number
-  liquidity_cr: number
-  atr_percent: number
-  market_cap_category: string
+  liquidity_score: number
+  atr_volatility_score: number
+  market_cap_category: string | null
   composite_score: number
   rank: number
+  selection_date: string
+  [key: string]: any
 }
 
 interface WatchlistResponse {
-  stocks: WatchlistStock[]
-  generated_at: string
-  universe_size: number
-  filter_config: {
-    min_rs: number
-    min_liquidity_cr: number
-    atr_range_min: number
-    atr_range_max: number
-    market_cap_filter: string[]
-  }
+  watchlist: WatchlistStock[]
+  generated_at: string | null
+  total: number
 }
 
 export default function Watchlist() {
   const [stocks, setStocks] = useState<WatchlistStock[]>([])
   const [generatedAt, setGeneratedAt] = useState('')
   const [universeSize, setUniverseSize] = useState(0)
-  const [filterConfig, setFilterConfig] = useState<WatchlistResponse['filter_config'] | null>(null)
+  const [filterConfig, setFilterConfig] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [sortField, setSortField] = useState<keyof WatchlistStock>('composite_score')
@@ -38,10 +33,10 @@ export default function Watchlist() {
     try {
       const res = await api.get<WatchlistResponse>('/api/v1/watchlist')
       const data = res.data
-      setStocks(data.stocks || [])
+      setStocks(data.watchlist || [])
       setGeneratedAt(data.generated_at || '')
-      setUniverseSize(data.universe_size || 0)
-      setFilterConfig(data.filter_config || null)
+      setUniverseSize(data.total || 50)
+      setFilterConfig(null)
     } catch (err) {
       console.error('Failed to fetch watchlist', err)
     } finally {
@@ -186,8 +181,8 @@ export default function Watchlist() {
               <tr>
                 <SortHeader label="Symbol" field="symbol" />
                 <SortHeader label="RS Score" field="rs_score" align="right" />
-                <SortHeader label="Liquidity (Cr)" field="liquidity_cr" align="right" />
-                <SortHeader label="ATR%" field="atr_percent" align="right" />
+                <SortHeader label="Liquidity Score" field="liquidity_score" align="right" />
+                <SortHeader label="ATR Score" field="atr_volatility_score" align="right" />
                 <SortHeader label="Market Cap" field="market_cap_category" />
                 <SortHeader label="Composite Score" field="composite_score" align="right" />
                 <SortHeader label="Rank" field="rank" align="right" />
@@ -196,29 +191,21 @@ export default function Watchlist() {
             <tbody>
               {sortedStocks.map((stock) => (
                 <tr key={stock.symbol} className="border-b border-border hover:bg-muted/30">
-                  <td className="px-4 py-2 font-medium">{stock.symbol}</td>
+                  <td className="px-4 py-2 font-medium">{stock.symbol?.replace('NSE:', '').replace('-EQ', '')}</td>
                   <td className="px-4 py-2 text-right">
-                    <span className={stock.rs_score >= 70 ? 'text-profit' : stock.rs_score >= 40 ? 'text-foreground' : 'text-loss'}>
-                      {stock.rs_score.toFixed(1)}
+                    <span className={stock.rs_score >= 10 ? 'text-profit' : stock.rs_score >= 5 ? 'text-foreground' : 'text-loss'}>
+                      {stock.rs_score}
                     </span>
                   </td>
-                  <td className="px-4 py-2 text-right">{stock.liquidity_cr.toFixed(2)}</td>
-                  <td className="px-4 py-2 text-right">{stock.atr_percent.toFixed(2)}%</td>
+                  <td className="px-4 py-2 text-right">{stock.liquidity_score}</td>
+                  <td className="px-4 py-2 text-right">{stock.atr_volatility_score}</td>
                   <td className="px-4 py-2">
-                    <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${
-                        stock.market_cap_category === 'LARGE'
-                          ? 'bg-blue-500/20 text-blue-400'
-                          : stock.market_cap_category === 'MID'
-                          ? 'bg-purple-500/20 text-purple-400'
-                          : 'bg-orange-500/20 text-orange-400'
-                      }`}
-                    >
-                      {stock.market_cap_category}
+                    <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-500/20 text-blue-400">
+                      {stock.market_cap_category || 'LARGE'}
                     </span>
                   </td>
                   <td className="px-4 py-2 text-right font-medium">
-                    {stock.composite_score.toFixed(2)}
+                    {stock.composite_score}
                   </td>
                   <td className="px-4 py-2 text-right text-muted-foreground">#{stock.rank}</td>
                 </tr>
