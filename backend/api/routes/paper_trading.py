@@ -111,6 +111,15 @@ async def paper_trading_summary(
 
     win_rate = (winner_count / closed_count * 100) if closed_count > 0 else 0.0
 
+    # Capital invested in open positions
+    invested_result = await db.execute(
+        select(func.coalesce(func.sum(PaperPosition.entry_price * PaperPosition.quantity), 0))
+        .where(PaperPosition.status == "OPEN")
+    )
+    total_invested = float(invested_result.scalar() or 0)
+
+    PAPER_CAPITAL = 500000  # Must match the scan's capital
+
     return {
         "total_trades": total_count,
         "open_trades": open_count,
@@ -120,6 +129,9 @@ async def paper_trading_summary(
         "total_pnl": round(pnl_sum, 2),
         "win_rate": round(win_rate, 1),
         "avg_pnl": round(pnl_sum / closed_count, 2) if closed_count > 0 else 0.0,
+        "paper_capital": PAPER_CAPITAL,
+        "capital_invested": round(total_invested, 2),
+        "capital_available": round(PAPER_CAPITAL - total_invested, 2),
     }
 
 
@@ -526,7 +538,26 @@ async def _execute_paper_scan():
                     sl_dist = abs(current_price - float(pattern.stop_loss))
                     if sl_dist <= 0:
                         continue
-                    quantity = max(1, int(5000 / sl_dist))
+
+                    # Minimum SL distance: 0.3% of price (prevents absurd position sizes)
+                    min_sl_dist = current_price * 0.003
+                    if sl_dist < min_sl_dist:
+                        sl_dist = min_sl_dist
+
+                    # Position sizing with capital constraints
+                    PAPER_CAPITAL = 500000  # ₹5 lakh paper trading capital
+                    RISK_PER_TRADE = 0.01   # 1% risk
+                    MAX_POSITION_PCT = 0.20  # Max 20% of capital per trade
+                    risk_amount = PAPER_CAPITAL * RISK_PER_TRADE  # ₹5,000
+                    max_position_value = PAPER_CAPITAL * MAX_POSITION_PCT  # ₹1,00,000
+
+                    quantity = max(1, int(risk_amount / sl_dist))
+                    position_value = quantity * current_price
+
+                    # Cap position value at 20% of capital
+                    if position_value > max_position_value:
+                        quantity = max(1, int(max_position_value / current_price))
+                        position_value = quantity * current_price
 
                     db_trade = get_async_session()
                     async with db_trade as session:
