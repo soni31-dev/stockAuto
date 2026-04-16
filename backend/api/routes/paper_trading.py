@@ -547,8 +547,8 @@ async def _execute_paper_scan():
 
         # --- PHASE 3: Check capital and position limits ---
         PAPER_CAPITAL = 500000
-        MAX_OPEN_POSITIONS = 5  # Max 5 positions at a time
-        MAX_POSITION_PCT = 0.20
+        MAX_OPEN_POSITIONS = 3  # Max 3 positions (was 5 — less correlated risk)
+        MAX_POSITION_PCT = 0.30  # Max 30% per trade (3 positions × 30% = 90% max)
 
         # Count current open positions and invested capital
         db_cap = get_async_session()
@@ -571,7 +571,31 @@ async def _execute_paper_scan():
         if remaining_capital <= 0:
             logger.info("Paper scan: no capital remaining (₹%.0f invested of ₹%.0f)", current_invested, PAPER_CAPITAL)
 
-        paper_threshold = 40
+        paper_threshold = 50  # Raised from 40 — filters out low-quality trades
+
+        # Time filter: don't trade in first 15 min (9:15-9:30 has fake breakouts)
+        now_ist = datetime.now(IST)
+        market_open_time = now_ist.replace(hour=9, minute=30, second=0)
+        if now_ist < market_open_time:
+            logger.info("Paper scan: waiting until 9:30 AM (avoiding first 15 min volatility)")
+
+        # Blocked patterns (low win rate based on data)
+        BLOCKED_PATTERNS = {"Inside Bar Breakout", "Doji", "Marubozu"}
+
+        # Get current regime for direction filtering
+        current_regime_dir = "NEUTRAL"
+        try:
+            from sqlalchemy import text as _txt
+            db_reg = get_async_session()
+            async with db_reg as reg_session:
+                reg_result = await reg_session.execute(_txt(
+                    "SELECT regime FROM market_regime_log ORDER BY logged_at DESC LIMIT 1"
+                ))
+                row = reg_result.scalar()
+                if row:
+                    current_regime_dir = row
+        except Exception:
+            pass
 
         for symbol in symbols:
             if symbol in open_symbols:
@@ -632,6 +656,40 @@ async def _execute_paper_scan():
                     if pattern.direction.value == "NEUTRAL":
                         continue
 
+                    # Filter: skip blocked patterns
+                    base_pattern_name = pattern.name.split(" (")[0] if " (" in pattern.name else pattern.name
+                    if base_pattern_name in BLOCKED_PATTERNS:
+                        scan_result["trades_skipped"] += 1
+                        scan_result["skipped_reasons"].append(
+                            f"{symbol} {pattern.name}: blocked pattern"
+                        )
+                        continue
+
+                    # Filter: time — skip first 15 min
+                    if now_ist < market_open_time:
+                        continue
+
+                    # Filter: trade with regime direction
+                    # In TRENDING/NEUTRAL market, only trade in the direction of EMA trend
+                    if current_regime_dir == "TRENDING":
+                        # Check EMA direction from candle data
+                        closes = [float(c.close) for c in tf_candles]
+                        if len(closes) >= 20:
+                            ema9 = sum(closes[-9:]) / 9
+                            ema20 = sum(closes[-20:]) / 20
+                            if ema9 > ema20 and pattern.direction.value == "SHORT":
+                                scan_result["trades_skipped"] += 1
+                                scan_result["skipped_reasons"].append(
+                                    f"{symbol} {pattern.name}: SHORT in uptrend"
+                                )
+                                continue
+                            elif ema9 < ema20 and pattern.direction.value == "LONG":
+                                scan_result["trades_skipped"] += 1
+                                scan_result["skipped_reasons"].append(
+                                    f"{symbol} {pattern.name}: LONG in downtrend"
+                                )
+                                continue
+
                     try:
                         indicators = _compute_indicators(tf_candles, pattern.direction.value)
                     except Exception as e:
@@ -661,17 +719,15 @@ async def _execute_paper_scan():
                     if sl_dist <= 0:
                         continue
 
-                    # Minimum SL distance: 0.3% of price (prevents absurd position sizes)
-                    min_sl_dist = current_price * 0.003
+                    # Minimum SL distance: 0.5% of price (wider stops, less noise stops)
+                    min_sl_dist = current_price * 0.005
                     if sl_dist < min_sl_dist:
                         sl_dist = min_sl_dist
 
                     # Position sizing with capital constraints
-                    PAPER_CAPITAL = 500000  # ₹5 lakh paper trading capital
                     RISK_PER_TRADE = 0.01   # 1% risk
-                    MAX_POSITION_PCT = 0.20  # Max 20% of capital per trade
                     risk_amount = PAPER_CAPITAL * RISK_PER_TRADE  # ₹5,000
-                    max_position_value = PAPER_CAPITAL * MAX_POSITION_PCT  # ₹1,00,000
+                    max_position_value = PAPER_CAPITAL * MAX_POSITION_PCT  # ₹1,50,000
 
                     quantity = max(1, int(risk_amount / sl_dist))
                     position_value = quantity * current_price
