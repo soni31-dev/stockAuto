@@ -158,6 +158,43 @@ async def success_criteria_report(
     return report.to_dict()
 
 
+@router.get("/closed")
+async def list_closed_positions(
+    limit: int = Query(50),
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List recently closed paper positions."""
+    result = await db.execute(
+        select(PaperPosition)
+        .where(PaperPosition.status == "CLOSED")
+        .order_by(PaperPosition.exit_time.desc())
+        .limit(limit)
+    )
+    positions = result.scalars().all()
+    return {
+        "positions": [
+            {
+                "id": p.id,
+                "symbol": p.symbol,
+                "direction": p.direction,
+                "quantity": p.quantity,
+                "entry_price": p.entry_price,
+                "exit_price": p.exit_price,
+                "pnl": p.pnl,
+                "exit_reason": p.exit_reason,
+                "pattern_name": p.pattern_name,
+                "confidence_score": p.confidence_score,
+                "entry_time": p.entry_time.isoformat() if p.entry_time else None,
+                "exit_time": p.exit_time.isoformat() if p.exit_time else None,
+                "invested": round((p.entry_price or 0) * (p.quantity or 0), 2),
+            }
+            for p in positions
+        ],
+        "count": len(positions),
+    }
+
+
 @router.get("/scan-status")
 async def get_scan_status(username: str = Depends(get_current_user)):
     """Get the current paper trading scan status."""

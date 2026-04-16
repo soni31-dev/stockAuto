@@ -7,6 +7,7 @@ interface PaperPosition {
   direction: string
   entry_price: number
   current_price: number
+  exit_price?: number
   stop_loss: number
   pnl: number
   pnl_percent: number
@@ -14,15 +15,19 @@ interface PaperPosition {
   pattern_name: string
   status: string
   entry_time: string
-  account_id: string
+  exit_time?: string
+  exit_reason?: string
+  quantity: number
+  invested?: number
+  timeframe?: string
 }
 
 interface PaperSummary {
   total_trades: number
+  open_trades: number
+  closed_trades: number
   win_rate: number
   total_pnl: number
-  max_drawdown?: number
-  profit_factor?: number
   winning_trades: number
   losing_trades: number
   avg_pnl?: number
@@ -33,7 +38,7 @@ interface Criterion {
   description: string
   threshold: number
   actual: number
-  status: string  // "green" | "red" | "yellow" | "gray"
+  status: string
   unit: string
 }
 
@@ -43,23 +48,40 @@ interface CriteriaResponse {
   recommendation: string
 }
 
+function formatTime(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  try {
+    return new Date(iso).toLocaleString('en-IN', {
+      day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+    })
+  } catch { return iso }
+}
+
+function formatCurrency(val: number): string {
+  return `₹${val.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+}
+
 export default function PaperTrading() {
-  const [positions, setPositions] = useState<PaperPosition[]>([])
+  const [openPositions, setOpenPositions] = useState<PaperPosition[]>([])
+  const [closedPositions, setClosedPositions] = useState<PaperPosition[]>([])
   const [summary, setSummary] = useState<PaperSummary | null>(null)
   const [criteriaData, setCriteriaData] = useState<CriteriaResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [scanning, setScanning] = useState(false)
   const [scanResult, setScanResult] = useState<any>(null)
+  const [activeTab, setActiveTab] = useState<'open' | 'closed'>('open')
 
   useEffect(() => {
     const fetchData = async () => {
       try {
-        const [posRes, sumRes, critRes] = await Promise.all([
-          api.get('/api/v1/paper-trading/positions'),
+        const [openRes, closedRes, sumRes, critRes] = await Promise.all([
+          api.get('/api/v1/paper-trading/positions?status=OPEN'),
+          api.get('/api/v1/paper-trading/closed?limit=50'),
           api.get('/api/v1/paper-trading/summary'),
           api.get('/api/v1/paper-trading/success-criteria'),
         ])
-        setPositions(posRes.data.positions || [])
+        setOpenPositions(openRes.data.positions || [])
+        setClosedPositions(closedRes.data.positions || [])
         setSummary(sumRes.data)
         setCriteriaData(critRes.data)
       } catch (err) {
@@ -76,12 +98,15 @@ export default function PaperTrading() {
   const criteria = criteriaData?.criteria || []
   const allPassed = criteriaData?.all_met || false
 
+  // Calculate capital invested
+  const totalInvested = openPositions.reduce((sum, p) => sum + (p.entry_price || 0) * (p.quantity || 0), 0)
+  const totalUnrealizedPnl = openPositions.reduce((sum, p) => sum + (p.pnl || 0), 0)
+
   const runScan = async () => {
     setScanning(true)
     setScanResult(null)
     try {
       await api.post('/api/v1/paper-trading/run-scan')
-      // Poll for completion
       const poll = setInterval(async () => {
         try {
           const res = await api.get('/api/v1/paper-trading/scan-status')
@@ -89,13 +114,6 @@ export default function PaperTrading() {
             clearInterval(poll)
             setScanResult(res.data.last_result)
             setScanning(false)
-            // Refresh positions and summary
-            const [posRes, sumRes] = await Promise.all([
-              api.get('/api/v1/paper-trading/positions'),
-              api.get('/api/v1/paper-trading/summary'),
-            ])
-            setPositions(posRes.data.positions || [])
-            setSummary(sumRes.data)
           }
         } catch {
           clearInterval(poll)
@@ -114,6 +132,7 @@ export default function PaperTrading() {
 
   return (
     <div className="p-6 space-y-6">
+      {/* Header */}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold">Paper Trading</h1>
@@ -150,31 +169,40 @@ export default function PaperTrading() {
             </span>
             <button onClick={() => setScanResult(null)} className="text-muted-foreground hover:text-foreground">✕</button>
           </div>
-          {scanResult.errors?.length > 0 && (
-            <div className="mt-2 text-xs text-loss">{scanResult.errors.join(', ')}</div>
-          )}
           {scanResult.skipped_reasons?.length > 0 && (
             <div className="mt-2 text-xs text-muted-foreground">
-              Skipped: {scanResult.skipped_reasons.slice(0, 5).join(' | ')}
-              {scanResult.skipped_reasons.length > 5 && ` ... +${scanResult.skipped_reasons.length - 5} more`}
+              Skipped: {scanResult.skipped_reasons.slice(0, 3).join(' | ')}
+              {scanResult.skipped_reasons.length > 3 && ` ... +${scanResult.skipped_reasons.length - 3} more`}
             </div>
           )}
         </div>
       )}
 
-      {/* Summary Cards */}
+      {/* Summary Cards - 2 rows */}
       {summary && (
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-          <SummaryCard label="Total Trades" value={summary.total_trades ?? 0} />
-          <SummaryCard label="Win Rate" value={`${(summary.win_rate ?? 0).toFixed(1)}%`} />
-          <SummaryCard
-            label="Total P&L"
-            value={`₹${(summary.total_pnl ?? 0).toLocaleString('en-IN')}`}
-            color={(summary.total_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}
-          />
-          <SummaryCard label="Avg P&L" value={`₹${(summary.avg_pnl ?? 0).toFixed(0)}`} />
-          <SummaryCard label="Max Drawdown" value={`${(summary.max_drawdown ?? 0).toFixed(1)}%`} />
-          <SummaryCard label="W/L" value={`${summary.winning_trades ?? 0}/${summary.losing_trades ?? 0}`} />
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3">
+            <SummaryCard label="Total Trades" value={summary.total_trades ?? 0} />
+            <SummaryCard label="Open" value={summary.open_trades ?? openPositions.length} />
+            <SummaryCard label="Closed" value={summary.closed_trades ?? 0} />
+            <SummaryCard label="Win Rate" value={`${(summary.win_rate ?? 0).toFixed(1)}%`}
+              color={(summary.win_rate ?? 0) >= 55 ? 'text-profit' : 'text-loss'} />
+            <SummaryCard label="W / L" value={`${summary.winning_trades ?? 0} / ${summary.losing_trades ?? 0}`} />
+            <SummaryCard label="Realized P&L" value={formatCurrency(summary.total_pnl ?? 0)}
+              color={(summary.total_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'} />
+            <SummaryCard label="Avg P&L/Trade" value={formatCurrency(summary.avg_pnl ?? 0)}
+              color={(summary.avg_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'} />
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <SummaryCard label="Capital Invested" value={formatCurrency(totalInvested)}
+              subtitle={`across ${openPositions.length} positions`} />
+            <SummaryCard label="Unrealized P&L" value={formatCurrency(totalUnrealizedPnl)}
+              color={totalUnrealizedPnl >= 0 ? 'text-profit' : 'text-loss'} />
+            <SummaryCard label="Total P&L (R+U)" value={formatCurrency((summary.total_pnl ?? 0) + totalUnrealizedPnl)}
+              color={((summary.total_pnl ?? 0) + totalUnrealizedPnl) >= 0 ? 'text-profit' : 'text-loss'} />
+            <SummaryCard label="Positions" value={`${openPositions.filter(p => p.direction === 'LONG').length}L / ${openPositions.filter(p => p.direction === 'SHORT').length}S`}
+              subtitle="Long / Short split" />
+          </div>
         </div>
       )}
 
@@ -192,9 +220,7 @@ export default function PaperTrading() {
               <div key={i} className="flex items-center justify-between py-2.5 px-3 border-b border-border/50 last:border-0 rounded hover:bg-muted/20">
                 <div className="flex items-center gap-3">
                   <div className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold ${
-                    isPassed ? 'bg-profit/20 text-profit' :
-                    isGray ? 'bg-muted text-muted-foreground' :
-                    'bg-loss/20 text-loss'
+                    isPassed ? 'bg-profit/20 text-profit' : isGray ? 'bg-muted text-muted-foreground' : 'bg-loss/20 text-loss'
                   }`}>
                     {isPassed ? '✓' : isGray ? '—' : '✗'}
                   </div>
@@ -210,9 +236,7 @@ export default function PaperTrading() {
                   </div>
                   <div className="text-right min-w-[60px]">
                     <div className="text-xs text-muted-foreground">Actual</div>
-                    <div className={`font-bold ${
-                      isPassed ? 'text-profit' : isGray ? 'text-muted-foreground' : 'text-loss'
-                    }`}>
+                    <div className={`font-bold ${isPassed ? 'text-profit' : isGray ? 'text-muted-foreground' : 'text-loss'}`}>
                       {typeof c.actual === 'number' ? c.actual.toFixed(1) : c.actual}{c.unit}
                     </div>
                   </div>
@@ -229,60 +253,159 @@ export default function PaperTrading() {
         )}
       </div>
 
-      {/* Open Paper Positions */}
+      {/* Positions — Tab Switcher */}
       <div className="border border-border rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-border">
-          <h2 className="text-lg font-semibold">Open Positions ({positions.filter(p => p.status === 'OPEN').length})</h2>
+        <div className="flex border-b border-border">
+          <button
+            onClick={() => setActiveTab('open')}
+            className={`px-6 py-3 text-sm font-medium ${activeTab === 'open' ? 'bg-muted/50 text-foreground border-b-2 border-primary' : 'text-muted-foreground hover:text-foreground'}`}
+          >
+            Open Positions ({openPositions.length})
+          </button>
+          <button
+            onClick={() => setActiveTab('closed')}
+            className={`px-6 py-3 text-sm font-medium ${activeTab === 'closed' ? 'bg-muted/50 text-foreground border-b-2 border-primary' : 'text-muted-foreground hover:text-foreground'}`}
+          >
+            Closed Trades ({closedPositions.length})
+          </button>
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="border-b border-border bg-muted/50">
-              <tr>
-                <th className="text-left px-4 py-2">Symbol</th>
-                <th className="text-left px-4 py-2">Direction</th>
-                <th className="text-right px-4 py-2">Entry</th>
-                <th className="text-right px-4 py-2">Current</th>
-                <th className="text-right px-4 py-2">P&L</th>
-                <th className="text-right px-4 py-2">SL</th>
-                <th className="text-left px-4 py-2">Pattern</th>
-                <th className="text-right px-4 py-2">Confidence</th>
-              </tr>
-            </thead>
-            <tbody>
-              {positions.filter(p => p.status === 'OPEN').map((p) => (
-                <tr key={p.id} className="border-b border-border hover:bg-muted/30">
-                  <td className="px-4 py-2 font-medium">{p.symbol}</td>
-                  <td className="px-4 py-2">
-                    <span className={p.direction === 'LONG' ? 'text-profit' : 'text-loss'}>
-                      {p.direction}
-                    </span>
-                  </td>
-                  <td className="px-4 py-2 text-right">{p.entry_price?.toFixed(2)}</td>
-                  <td className="px-4 py-2 text-right">{p.current_price?.toFixed(2)}</td>
-                  <td className={`px-4 py-2 text-right font-medium ${(p.pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
-                    ₹{(p.pnl ?? 0).toFixed(2)}
-                  </td>
-                  <td className="px-4 py-2 text-right">{p.stop_loss?.toFixed(2)}</td>
-                  <td className="px-4 py-2">{p.pattern_name}</td>
-                  <td className="px-4 py-2 text-right">{p.confidence_score}%</td>
+
+        {/* Open Positions Table */}
+        {activeTab === 'open' && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="border-b border-border bg-muted/50">
+                <tr>
+                  <th className="text-left px-3 py-2">Time</th>
+                  <th className="text-left px-3 py-2">Symbol</th>
+                  <th className="text-left px-3 py-2">Dir</th>
+                  <th className="text-right px-3 py-2">Qty</th>
+                  <th className="text-right px-3 py-2">Entry</th>
+                  <th className="text-right px-3 py-2">Current</th>
+                  <th className="text-right px-3 py-2">Invested</th>
+                  <th className="text-right px-3 py-2">P&L</th>
+                  <th className="text-right px-3 py-2">SL</th>
+                  <th className="text-left px-3 py-2">Pattern</th>
+                  <th className="text-right px-3 py-2">Conf</th>
                 </tr>
-              ))}
-              {positions.filter(p => p.status === 'OPEN').length === 0 && (
-                <tr><td colSpan={8} className="px-4 py-8 text-center text-muted-foreground">No open paper positions</td></tr>
+              </thead>
+              <tbody>
+                {openPositions.map((p) => {
+                  const invested = (p.entry_price || 0) * (p.quantity || 0)
+                  return (
+                    <tr key={p.id} className="border-b border-border/50 hover:bg-muted/20">
+                      <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">{formatTime(p.entry_time)}</td>
+                      <td className="px-3 py-2 font-medium">{p.symbol?.replace('NSE:', '').replace('-EQ', '')}</td>
+                      <td className="px-3 py-2">
+                        <span className={`px-1.5 py-0.5 rounded text-xs font-bold ${p.direction === 'LONG' ? 'bg-profit/20 text-profit' : 'bg-loss/20 text-loss'}`}>
+                          {p.direction}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right">{p.quantity || 0}</td>
+                      <td className="px-3 py-2 text-right">{p.entry_price?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right">{p.current_price?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right text-muted-foreground">{formatCurrency(invested)}</td>
+                      <td className={`px-3 py-2 text-right font-bold ${(p.pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
+                        {formatCurrency(p.pnl ?? 0)}
+                      </td>
+                      <td className="px-3 py-2 text-right">{p.stop_loss?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-xs">{p.pattern_name}</td>
+                      <td className="px-3 py-2 text-right">{p.confidence_score}%</td>
+                    </tr>
+                  )
+                })}
+                {openPositions.length === 0 && (
+                  <tr><td colSpan={11} className="px-4 py-8 text-center text-muted-foreground">No open positions</td></tr>
+                )}
+              </tbody>
+              {openPositions.length > 0 && (
+                <tfoot className="border-t border-border bg-muted/30">
+                  <tr className="font-medium">
+                    <td colSpan={6} className="px-3 py-2 text-right">Totals:</td>
+                    <td className="px-3 py-2 text-right">{formatCurrency(totalInvested)}</td>
+                    <td className={`px-3 py-2 text-right font-bold ${totalUnrealizedPnl >= 0 ? 'text-profit' : 'text-loss'}`}>
+                      {formatCurrency(totalUnrealizedPnl)}
+                    </td>
+                    <td colSpan={3}></td>
+                  </tr>
+                </tfoot>
               )}
-            </tbody>
-          </table>
-        </div>
+            </table>
+          </div>
+        )}
+
+        {/* Closed Trades Table */}
+        {activeTab === 'closed' && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="border-b border-border bg-muted/50">
+                <tr>
+                  <th className="text-left px-3 py-2">Opened</th>
+                  <th className="text-left px-3 py-2">Closed</th>
+                  <th className="text-left px-3 py-2">Symbol</th>
+                  <th className="text-left px-3 py-2">Dir</th>
+                  <th className="text-right px-3 py-2">Qty</th>
+                  <th className="text-right px-3 py-2">Entry</th>
+                  <th className="text-right px-3 py-2">Exit</th>
+                  <th className="text-right px-3 py-2">Invested</th>
+                  <th className="text-right px-3 py-2">P&L</th>
+                  <th className="text-left px-3 py-2">Exit Reason</th>
+                  <th className="text-left px-3 py-2">Pattern</th>
+                  <th className="text-right px-3 py-2">Conf</th>
+                </tr>
+              </thead>
+              <tbody>
+                {closedPositions.map((p) => {
+                  const invested = (p.entry_price || 0) * (p.quantity || 0)
+                  return (
+                    <tr key={p.id} className="border-b border-border/50 hover:bg-muted/20">
+                      <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">{formatTime(p.entry_time)}</td>
+                      <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">{formatTime(p.exit_time)}</td>
+                      <td className="px-3 py-2 font-medium">{p.symbol?.replace('NSE:', '').replace('-EQ', '')}</td>
+                      <td className="px-3 py-2">
+                        <span className={`px-1.5 py-0.5 rounded text-xs font-bold ${p.direction === 'LONG' ? 'bg-profit/20 text-profit' : 'bg-loss/20 text-loss'}`}>
+                          {p.direction}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right">{p.quantity || 0}</td>
+                      <td className="px-3 py-2 text-right">{p.entry_price?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right">{p.exit_price?.toFixed(2) || '—'}</td>
+                      <td className="px-3 py-2 text-right text-muted-foreground">{formatCurrency(invested)}</td>
+                      <td className={`px-3 py-2 text-right font-bold ${(p.pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
+                        {formatCurrency(p.pnl ?? 0)}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span className={`px-1.5 py-0.5 rounded text-xs ${
+                          p.exit_reason === 'STOP_LOSS' ? 'bg-loss/20 text-loss' :
+                          p.exit_reason === 'AUTO_SQUAREOFF' ? 'bg-yellow-500/20 text-yellow-400' :
+                          'bg-muted text-muted-foreground'
+                        }`}>
+                          {p.exit_reason || '—'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-xs">{p.pattern_name}</td>
+                      <td className="px-3 py-2 text-right">{p.confidence_score}%</td>
+                    </tr>
+                  )
+                })}
+                {closedPositions.length === 0 && (
+                  <tr><td colSpan={12} className="px-4 py-8 text-center text-muted-foreground">No closed trades yet</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   )
 }
 
-function SummaryCard({ label, value, color }: { label: string; value: string | number; color?: string }) {
+function SummaryCard({ label, value, color, subtitle }: { label: string; value: string | number; color?: string; subtitle?: string }) {
   return (
     <div className="border border-border rounded-lg p-3">
       <div className="text-xs text-muted-foreground">{label}</div>
       <div className={`text-lg font-bold ${color || ''}`}>{value}</div>
+      {subtitle && <div className="text-xs text-muted-foreground mt-0.5">{subtitle}</div>}
     </div>
   )
 }
