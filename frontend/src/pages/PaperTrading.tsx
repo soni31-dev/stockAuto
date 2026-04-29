@@ -48,6 +48,24 @@ interface CriteriaResponse {
   recommendation: string
 }
 
+interface DayRow {
+  date: string
+  trades: number
+  wins: number
+  losses: number
+  day_pnl: number
+  cumulative_pnl: number
+  pct_of_capital: number
+}
+
+interface ByDayResponse {
+  days: DayRow[]
+  count: number
+  total_pnl: number
+  ending_balance: number
+  paper_capital: number
+}
+
 function formatTime(iso: string | null | undefined): string {
   if (!iso) return '—'
   try {
@@ -69,21 +87,35 @@ export default function PaperTrading() {
   const [loading, setLoading] = useState(true)
   const [scanning, setScanning] = useState(false)
   const [scanResult, setScanResult] = useState<any>(null)
-  const [activeTab, setActiveTab] = useState<'open' | 'closed'>('open')
+  const [activeTab, setActiveTab] = useState<'open' | 'closed' | 'daily'>('open')
+  const [byDay, setByDay] = useState<ByDayResponse | null>(null)
+  const [fromDate, setFromDate] = useState<string>('')
+  const [toDate, setToDate] = useState<string>('')
 
   useEffect(() => {
     const fetchData = async () => {
       try {
-        const [openRes, closedRes, sumRes, critRes] = await Promise.all([
+        // Build closed-trades URL with optional date filters
+        const closedParams = new URLSearchParams({ status: 'CLOSED', limit: '500' })
+        if (fromDate) closedParams.set('from_date', fromDate)
+        if (toDate) closedParams.set('to_date', toDate)
+
+        const dailyParams = new URLSearchParams()
+        if (fromDate) dailyParams.set('from_date', fromDate)
+        if (toDate) dailyParams.set('to_date', toDate)
+
+        const [openRes, closedRes, sumRes, critRes, dailyRes] = await Promise.all([
           api.get('/api/v1/paper-trading/positions?status=OPEN'),
-          api.get('/api/v1/paper-trading/closed?limit=50'),
+          api.get(`/api/v1/paper-trading/positions?${closedParams}`),
           api.get('/api/v1/paper-trading/summary'),
           api.get('/api/v1/paper-trading/success-criteria'),
+          api.get(`/api/v1/paper-trading/by-day?${dailyParams}`),
         ])
         setOpenPositions(openRes.data.positions || [])
         setClosedPositions(closedRes.data.positions || [])
         setSummary(sumRes.data)
         setCriteriaData(critRes.data)
+        setByDay(dailyRes.data)
       } catch (err) {
         console.error('Failed to fetch paper trading data', err)
       } finally {
@@ -93,7 +125,7 @@ export default function PaperTrading() {
     fetchData()
     const interval = setInterval(fetchData, 5000)
     return () => clearInterval(interval)
-  }, [])
+  }, [fromDate, toDate])
 
   const criteria = criteriaData?.criteria || []
   const allPassed = criteriaData?.all_met || false
@@ -255,19 +287,54 @@ export default function PaperTrading() {
 
       {/* Positions — Tab Switcher */}
       <div className="border border-border rounded-lg overflow-hidden">
-        <div className="flex border-b border-border">
-          <button
-            onClick={() => setActiveTab('open')}
-            className={`px-6 py-3 text-sm font-medium ${activeTab === 'open' ? 'bg-muted/50 text-foreground border-b-2 border-primary' : 'text-muted-foreground hover:text-foreground'}`}
-          >
-            Open Positions ({openPositions.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('closed')}
-            className={`px-6 py-3 text-sm font-medium ${activeTab === 'closed' ? 'bg-muted/50 text-foreground border-b-2 border-primary' : 'text-muted-foreground hover:text-foreground'}`}
-          >
-            Closed Trades ({closedPositions.length})
-          </button>
+        <div className="flex border-b border-border items-center justify-between">
+          <div className="flex">
+            <button
+              onClick={() => setActiveTab('open')}
+              className={`px-6 py-3 text-sm font-medium ${activeTab === 'open' ? 'bg-muted/50 text-foreground border-b-2 border-primary' : 'text-muted-foreground hover:text-foreground'}`}
+            >
+              Open Positions ({openPositions.length})
+            </button>
+            <button
+              onClick={() => setActiveTab('closed')}
+              className={`px-6 py-3 text-sm font-medium ${activeTab === 'closed' ? 'bg-muted/50 text-foreground border-b-2 border-primary' : 'text-muted-foreground hover:text-foreground'}`}
+            >
+              Closed Trades ({closedPositions.length})
+            </button>
+            <button
+              onClick={() => setActiveTab('daily')}
+              className={`px-6 py-3 text-sm font-medium ${activeTab === 'daily' ? 'bg-muted/50 text-foreground border-b-2 border-primary' : 'text-muted-foreground hover:text-foreground'}`}
+            >
+              Daily P&L ({byDay?.count ?? 0})
+            </button>
+          </div>
+          {/* Date filter — applies to Closed and Daily tabs */}
+          {(activeTab === 'closed' || activeTab === 'daily') && (
+            <div className="flex items-center gap-2 px-4 text-sm">
+              <label className="text-xs text-muted-foreground">From</label>
+              <input
+                type="date"
+                value={fromDate}
+                onChange={(e) => setFromDate(e.target.value)}
+                className="bg-background border border-border rounded px-2 py-1 text-xs"
+              />
+              <label className="text-xs text-muted-foreground">To</label>
+              <input
+                type="date"
+                value={toDate}
+                onChange={(e) => setToDate(e.target.value)}
+                className="bg-background border border-border rounded px-2 py-1 text-xs"
+              />
+              {(fromDate || toDate) && (
+                <button
+                  onClick={() => { setFromDate(''); setToDate('') }}
+                  className="text-xs text-muted-foreground hover:text-foreground px-2"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Open Positions Table */}
@@ -395,6 +462,80 @@ export default function PaperTrading() {
                 )}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* Daily P&L Tab */}
+        {activeTab === 'daily' && byDay && (
+          <div>
+            <div className="px-4 py-3 border-b border-border bg-muted/30 grid grid-cols-3 gap-4 text-sm">
+              <div>
+                <div className="text-xs text-muted-foreground">Total P&L (period)</div>
+                <div className={`text-lg font-bold ${byDay.total_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
+                  {formatCurrency(byDay.total_pnl)}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-muted-foreground">Ending Balance</div>
+                <div className="text-lg font-bold">{formatCurrency(byDay.ending_balance)}</div>
+                <div className="text-xs text-muted-foreground">
+                  Started ₹{byDay.paper_capital.toLocaleString('en-IN')}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-muted-foreground">Trading days</div>
+                <div className="text-lg font-bold">{byDay.count}</div>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="border-b border-border bg-muted/50">
+                  <tr>
+                    <th className="text-left px-3 py-2">Date</th>
+                    <th className="text-right px-3 py-2">Trades</th>
+                    <th className="text-right px-3 py-2">W / L</th>
+                    <th className="text-right px-3 py-2">Day P&L</th>
+                    <th className="text-right px-3 py-2">% of ₹5L</th>
+                    <th className="text-right px-3 py-2">Cumulative P&L</th>
+                    <th className="text-right px-3 py-2">Account Balance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {byDay.days.map((d) => (
+                    <tr key={d.date} className="border-b border-border/50 hover:bg-muted/20">
+                      <td className="px-3 py-2 font-medium whitespace-nowrap">
+                        {new Date(d.date).toLocaleDateString('en-IN', {
+                          day: '2-digit', month: 'short', weekday: 'short',
+                        })}
+                      </td>
+                      <td className="px-3 py-2 text-right">{d.trades}</td>
+                      <td className="px-3 py-2 text-right">
+                        <span className="text-profit">{d.wins}</span>
+                        <span className="text-muted-foreground"> / </span>
+                        <span className="text-loss">{d.losses}</span>
+                      </td>
+                      <td className={`px-3 py-2 text-right font-bold ${d.day_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
+                        {formatCurrency(d.day_pnl)}
+                      </td>
+                      <td className={`px-3 py-2 text-right ${d.pct_of_capital >= 0 ? 'text-profit' : 'text-loss'}`}>
+                        {d.pct_of_capital >= 0 ? '+' : ''}{d.pct_of_capital.toFixed(2)}%
+                      </td>
+                      <td className={`px-3 py-2 text-right font-medium ${d.cumulative_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
+                        {formatCurrency(d.cumulative_pnl)}
+                      </td>
+                      <td className="px-3 py-2 text-right text-muted-foreground">
+                        {formatCurrency(byDay.paper_capital + d.cumulative_pnl)}
+                      </td>
+                    </tr>
+                  ))}
+                  {byDay.days.length === 0 && (
+                    <tr><td colSpan={7} className="px-4 py-8 text-center text-muted-foreground">
+                      No trades in selected date range
+                    </td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

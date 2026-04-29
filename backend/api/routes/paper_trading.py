@@ -13,7 +13,39 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.dependencies import get_current_user, get_db
+from backend.core.adaptive_blocklist import (
+    BlocklistEngine,
+    fetch_pattern_stats,
+    is_pattern_blocked,
+)
+from backend.core.market_calendar import is_trading_day
+from backend.core.obi_service import get_obi_service
+from backend.core.daily_drawdown import (
+    evaluate_drawdown,
+    fetch_today_pnl,
+)
+from backend.core.event_gate import evaluate_events, EventGateConfig
+from backend.core.mtf_confirmation import check_mtf_confirmation
 from backend.core.performance_tracker import evaluate_success_criteria
+from backend.core.regime_pattern_score import apply_regime_adjustment
+from backend.core.sector_flow import (
+    SectorFlowConfig,
+    compute_adjustment as compute_sector_flow_adjustment,
+    fetch_latest_sector_flow,
+)
+from backend.core.sector_limits import check_sector_limits
+from backend.core.smart_time_stop import evaluate_smart_time_stop
+from backend.core.symbol_cooldown import (
+    evaluate_cooldown,
+    fetch_last_big_loss,
+)
+from backend.core.time_filter import check_entry_time
+from backend.core.trade_quality_config import load_trade_quality_config
+from backend.core.volume_profile import (
+    VolumeProfileConfig,
+    build_profile,
+    evaluate_target_zone,
+)
 from backend.database import get_async_session
 from backend.models.paper_position import PaperPosition
 from backend.services.paper_trading import (
@@ -33,21 +65,37 @@ _scan_status = {"running": False, "last_run": None, "last_result": None}
 async def list_paper_positions(
     account_id: Optional[int] = Query(None),
     status: str = Query("OPEN"),
+    from_date: Optional[str] = Query(None, description="ISO date e.g. 2026-04-01"),
+    to_date: Optional[str] = Query(None, description="ISO date e.g. 2026-04-29"),
+    limit: int = Query(500, ge=1, le=5000),
     username: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """List paper trading positions."""
+    """List paper trading positions with optional date-range filtering."""
     conditions = []
     if status:
         conditions.append(PaperPosition.status == status)
     if account_id is not None:
         conditions.append(PaperPosition.account_id == account_id)
+    if from_date:
+        try:
+            from_dt = datetime.fromisoformat(from_date).replace(tzinfo=timezone.utc)
+            conditions.append(PaperPosition.entry_time >= from_dt)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid from_date: {from_date}")
+    if to_date:
+        try:
+            # Inclusive of end date — extend to end of day
+            to_dt = datetime.fromisoformat(to_date).replace(tzinfo=timezone.utc) + timedelta(days=1)
+            conditions.append(PaperPosition.entry_time < to_dt)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid to_date: {to_date}")
 
     result = await db.execute(
         select(PaperPosition)
         .where(and_(*conditions) if conditions else True)
         .order_by(PaperPosition.created_at.desc())
-        .limit(100)
+        .limit(limit)
     )
     positions = result.scalars().all()
 
@@ -76,6 +124,74 @@ async def list_paper_positions(
             for p in positions
         ],
         "count": len(positions),
+    }
+
+
+@router.get("/by-day")
+async def paper_trading_by_day(
+    account_id: Optional[int] = Query(None),
+    from_date: Optional[str] = Query(None),
+    to_date: Optional[str] = Query(None),
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Daily P&L breakdown — one row per trading day with cumulative running total.
+
+    Powers the 'view by date' filter on the Paper Trading page.
+    Each row: { date, trades, wins, losses, day_pnl, cumulative_pnl, pct_of_capital }
+    """
+    PAPER_CAPITAL = 500000.0
+    from sqlalchemy import text
+
+    where_clauses = ["status = 'CLOSED'", "exit_time IS NOT NULL"]
+    params: dict = {}
+    if account_id is not None:
+        where_clauses.append("account_id = :acct")
+        params["acct"] = account_id
+    if from_date:
+        where_clauses.append("(exit_time AT TIME ZONE 'Asia/Kolkata')::date >= :fd")
+        params["fd"] = from_date
+    if to_date:
+        where_clauses.append("(exit_time AT TIME ZONE 'Asia/Kolkata')::date <= :td")
+        params["td"] = to_date
+
+    where_sql = " AND ".join(where_clauses)
+    sql = text(f"""
+        SELECT
+            (exit_time AT TIME ZONE 'Asia/Kolkata')::date AS day,
+            COUNT(*) AS trades,
+            COUNT(*) FILTER (WHERE pnl > 0) AS wins,
+            COUNT(*) FILTER (WHERE pnl < 0) AS losses,
+            ROUND(SUM(pnl)::numeric, 2) AS day_pnl
+        FROM paper_positions
+        WHERE {where_sql}
+        GROUP BY day
+        ORDER BY day ASC
+    """)
+    result = await db.execute(sql, params)
+    rows = result.fetchall()
+
+    days = []
+    cumulative = 0.0
+    for r in rows:
+        day_pnl = float(r.day_pnl or 0)
+        cumulative += day_pnl
+        days.append({
+            "date": r.day.isoformat(),
+            "trades": int(r.trades),
+            "wins": int(r.wins),
+            "losses": int(r.losses),
+            "day_pnl": round(day_pnl, 2),
+            "cumulative_pnl": round(cumulative, 2),
+            "pct_of_capital": round(day_pnl / PAPER_CAPITAL * 100, 3),
+        })
+
+    return {
+        "days": days,
+        "count": len(days),
+        "total_pnl": round(cumulative, 2),
+        "ending_balance": round(PAPER_CAPITAL + cumulative, 2),
+        "paper_capital": PAPER_CAPITAL,
     }
 
 
@@ -271,6 +387,48 @@ def _fetch_candles(fyers_client, symbol: str, resolution: str, days: int) -> lis
     ]
 
 
+def _candle_order_flow_score(candles, direction: str) -> float:
+    """Order-flow proxy from OHLCV when live 5-level depth isn't streaming.
+
+    The full OBI engine (backend/core/obi_engine.py) needs FyersDataSocket
+    depth which isn't connected in production yet. This proxy estimates
+    directional pressure from candle structure:
+
+      - Body-vs-range ratio of the last candle (decisive close = strong flow).
+      - Buying pressure: (close - low) / range. Selling pressure inverse.
+      - Volume relative to 20-period average.
+
+    Returns a score in [0, 30] consistent with the order_flow normaliser.
+    """
+    if not candles or len(candles) < 5:
+        return 0.0
+    last = candles[-1]
+    rng = float(last.high) - float(last.low)
+    if rng <= 0:
+        return 0.0
+
+    body = float(last.close) - float(last.open)
+    body_pct = body / rng                         # signed: positive = bullish
+    body_strength = min(1.0, abs(body_pct))       # 0..1
+
+    if direction == "LONG":
+        directional = max(0.0, body_pct)          # bullish body for LONG
+        wick_pressure = (float(last.close) - float(last.low)) / rng
+    else:
+        directional = max(0.0, -body_pct)
+        wick_pressure = (float(last.high) - float(last.close)) / rng
+
+    # Volume spike vs 20-period average (capped at 2.0×)
+    vols = [c.volume for c in candles[-20:]] or [1]
+    avg_vol = sum(vols) / len(vols) if vols else 1
+    vol_factor = min(2.0, (last.volume / avg_vol) if avg_vol > 0 else 1.0)
+
+    # Combine: each component 0..1, scaled into 0..30
+    raw = (directional * 0.5 + wick_pressure * 0.3 + (vol_factor / 2.0) * 0.2)
+    raw = raw * body_strength    # de-rate weak-body candles
+    return max(0.0, min(30.0, raw * 30.0))
+
+
 def _compute_indicators(candles, direction: str) -> dict:
     """Compute EMA, RSI, MACD, VWAP scores from candle data."""
     closes = [float(c.close) for c in candles]
@@ -387,6 +545,18 @@ async def _execute_paper_scan():
             scan_result["errors"].append("No authenticated FYERS account")
             return
 
+        # Market calendar gate — skip the entire scan on weekends/NSE holidays.
+        # Phantom trades on closed days (data artifacts) won't be created.
+        from datetime import datetime as _dt_now
+        now_ist_check = _dt_now.now(IST)
+        if not is_trading_day(now_ist_check):
+            scan_result["errors"].append(
+                f"Non-trading day ({now_ist_check.strftime('%Y-%m-%d %A')}) — scan skipped"
+            )
+            logger.info("Paper scan: skipped — non-trading day (%s)",
+                        now_ist_check.strftime('%Y-%m-%d %A'))
+            return
+
         from backend.services.stock_universe import NIFTY_50_FALLBACK
         from backend.core.pattern_detector import PatternDetector
         from backend.core.dimension_integration_engine import DimensionIntegrationEngine
@@ -396,6 +566,87 @@ async def _execute_paper_scan():
         dim_engine = DimensionIntegrationEngine()
         scanner = TimeframeScanner(detector)
         symbols = NIFTY_50_FALLBACK[:20]
+
+        # --- TRADE-QUALITY FILTERS: load config + compute one-shot decisions ---
+        PAPER_CAPITAL = 500000  # used by drawdown & symbol cooldown
+        tq_cfg = None
+        blocklist_decisions: dict = {}
+        try:
+            db_cfg = get_async_session()
+            async with db_cfg as cfg_session:
+                tq_cfg = await load_trade_quality_config(cfg_session)
+                # Pre-compute pattern blocklist once per scan
+                if tq_cfg.blocklist.enabled:
+                    stats = await fetch_pattern_stats(cfg_session, tq_cfg.blocklist)
+                    blocklist_decisions = BlocklistEngine(tq_cfg.blocklist).evaluate_batch(stats)
+                    blocked_count = sum(1 for d in blocklist_decisions.values() if d.blocked)
+                    logger.info(
+                        "Adaptive blocklist: %d/%d (pattern,timeframe) pairs blocked",
+                        blocked_count, len(blocklist_decisions),
+                    )
+        except Exception as exc:
+            logger.warning("Trade-quality config load failed: %s; using defaults", exc)
+
+        if tq_cfg is None:
+            from backend.core.trade_quality_config import TradeQualityConfig
+            tq_cfg = TradeQualityConfig.defaults()
+
+        # Time-of-day filter — early return if outside entry window
+        time_check = check_entry_time(tq_cfg.time_filter)
+        if not time_check.allowed:
+            logger.info("Paper scan: blocked by time filter (%s)", time_check.reason)
+            scan_result["skipped_reasons"].append(f"time_filter: {time_check.reason}")
+            # Continue to PHASE 1 (manage existing) but skip PHASE 4 (new entries)
+            new_entries_allowed_by_time = False
+        else:
+            new_entries_allowed_by_time = True
+
+        # Daily drawdown circuit breaker
+        new_entries_allowed_by_drawdown = True
+        try:
+            db_dd = get_async_session()
+            async with db_dd as dd_session:
+                today_pnl = await fetch_today_pnl(dd_session)
+            dd = evaluate_drawdown(today_pnl, PAPER_CAPITAL, tq_cfg.drawdown)
+            if dd.warning:
+                logger.warning(
+                    "Daily drawdown %s: pnl=₹%.0f loss=%.2f%%",
+                    dd.reason, dd.daily_pnl, dd.loss_pct * 100,
+                )
+            if dd.blocked:
+                logger.warning("Paper scan: drawdown circuit breaker tripped (%s)", dd.reason)
+                scan_result["skipped_reasons"].append(f"drawdown: {dd.reason}")
+                new_entries_allowed_by_drawdown = False
+        except Exception as exc:
+            logger.warning("Drawdown check failed: %s", exc)
+
+        # Event-aware gate: high-impact events block; medium-impact resize.
+        # Decision is made once per scan since we use scan-wide trade time.
+        event_gate_decision = None
+        event_size_multiplier = 1.0
+        try:
+            db_ev = get_async_session()
+            async with db_ev as ev_session:
+                from datetime import datetime as _dt_now
+                event_gate_decision = await evaluate_events(
+                    ev_session,
+                    now=_dt_now.now(IST),
+                    symbol=None,                      # global scan-wide check
+                    config=EventGateConfig.defaults(),
+                )
+            if event_gate_decision.action == "BLOCK":
+                logger.warning("Paper scan: blocked by event gate (%s)",
+                               event_gate_decision.reason)
+                scan_result["skipped_reasons"].append(
+                    f"event: {event_gate_decision.reason}"
+                )
+                new_entries_allowed_by_drawdown = False  # reuse global gate flag
+            elif event_gate_decision.action == "RESIZE":
+                event_size_multiplier = event_gate_decision.size_multiplier
+                logger.info("Event gate: %s — sizing × %.2f",
+                            event_gate_decision.reason, event_size_multiplier)
+        except Exception as exc:
+            logger.warning("Event gate check failed: %s", exc)
 
         # --- PHASE 1: Update positions — price, SL, profit targets, trailing ---
         try:
@@ -504,9 +755,10 @@ async def _execute_paper_scan():
                                                pos.symbol, pos.direction, half_qty, pos.quantity + half_qty, partial_pnl)
 
                         # ===== TRAILING SL (after 1R, trail prev candle low/high) =====
-                        if current_r >= 1.0:
+                        # Also reuses fetched candles for SMART_TIME_STOP momentum check.
+                        recent_candles_5m: list = []
+                        if current_r >= 1.0 or tq_cfg.smart_time_stop.enabled:
                             try:
-                                # Fetch today's 5M candles for trailing
                                 candle_data = fyers_client.history(data={
                                     "symbol": pos.symbol, "resolution": "5",
                                     "date_format": "1",
@@ -514,19 +766,73 @@ async def _execute_paper_scan():
                                     "range_to": str(date.today()),
                                     "cont_flag": "1",
                                 })
-                                candles = candle_data.get("candles", [])
-                                if candles and len(candles) >= 2:
-                                    prev_candle = candles[-2]  # Last closed candle
+                                recent_candles_5m = candle_data.get("candles", []) or []
+                                if recent_candles_5m and len(recent_candles_5m) >= 2 and current_r >= 1.0:
+                                    prev_candle = recent_candles_5m[-2]
                                     if pos.direction == "LONG":
-                                        trail_sl = prev_candle[3]  # Previous candle LOW
+                                        trail_sl = prev_candle[3]
                                         if trail_sl > pos.stop_loss:
                                             pos.stop_loss = trail_sl
                                     else:
-                                        trail_sl = prev_candle[2]  # Previous candle HIGH
+                                        trail_sl = prev_candle[2]
                                         if trail_sl < pos.stop_loss:
                                             pos.stop_loss = trail_sl
                             except Exception:
                                 pass  # Trailing is best-effort
+
+                        # ===== EXIT CHECK 4: SMART TIME-STOP (momentum-confirmed dead trade) =====
+                        if (
+                            tq_cfg.smart_time_stop.enabled
+                            and recent_candles_5m
+                            and len(recent_candles_5m) >= 30
+                            and pos.entry_time is not None
+                        ):
+                            try:
+                                # candles_open: count of completed 5M candles since entry
+                                entry_ts = pos.entry_time.timestamp()
+                                candles_after_entry = [
+                                    c for c in recent_candles_5m if c[0] >= entry_ts
+                                ]
+                                candles_open_n = max(0, len(candles_after_entry) - 1)
+
+                                closes = [float(c[4]) for c in recent_candles_5m]
+
+                                # RSI gradient (last - prior)
+                                from backend.core.indicators.rsi_engine import RSICalculator
+                                from backend.core.indicators.macd_engine import MACDCalculator
+                                rsi_vals = RSICalculator().calculate_rsi(closes, 14)
+                                rsi_grad = (
+                                    rsi_vals[-1] - rsi_vals[-2]
+                                    if rsi_vals and len(rsi_vals) >= 2 else None
+                                )
+                                # MACD histogram (last value)
+                                _, _, hist = MACDCalculator().calculate_macd(closes)
+                                macd_hist = hist[-1] if hist else None
+
+                                sts_decision = evaluate_smart_time_stop(
+                                    direction=pos.direction,
+                                    entry_price=float(pos.entry_price),
+                                    current_price=float(ltp),
+                                    sl_distance=float(sl_distance),
+                                    candles_open=candles_open_n,
+                                    rsi_gradient=rsi_grad,
+                                    macd_histogram=macd_hist,
+                                    config=tq_cfg.smart_time_stop,
+                                )
+                                if sts_decision.should_exit:
+                                    pos.status = "CLOSED"
+                                    pos.exit_time = datetime.now(IST)
+                                    pos.exit_price = float(ltp)
+                                    pos.exit_reason = "SMART_TIME_STOP"
+                                    pos.pnl = round(pnl_per_share * pos.quantity, 2)
+                                    scan_result["positions_closed"] += 1
+                                    logger.info(
+                                        "SMART_TIME_STOP: %s %s P&L=%.0f (%s)",
+                                        pos.symbol, pos.direction, pos.pnl, sts_decision.reason,
+                                    )
+                                    continue
+                            except Exception as exc:
+                                logger.debug("Smart time-stop check failed for %s: %s", pos.symbol, exc)
 
                         scan_result["positions_updated"] += 1
 
@@ -545,44 +851,44 @@ async def _execute_paper_scan():
             )
             open_symbols = {r[0] for r in open_result.fetchall()}
 
-        # --- PHASE 3: Check capital and position limits ---
-        PAPER_CAPITAL = 500000
-        MAX_OPEN_POSITIONS = 3  # Max 3 positions (was 5 — less correlated risk)
-        MAX_POSITION_PCT = 0.30  # Max 30% per trade (3 positions × 30% = 90% max)
-
-        # Count current open positions and invested capital
+        # --- PHASE 3: Capital limit only (₹5L total).
+        #
+        # Pre-cap (commit before d911d73) used: quantity = max(1, int(5000 / sl_dist))
+        # with NO per-trade cap and NO position-count cap. The R-multiple math
+        # works the same at any scale — we just enforce a total notional cap of
+        # ₹5L so the strategy can run as it always did, scaled to the available
+        # capital. No per-trade percentage cap, no position-count cap. The
+        # capital cap is the only structural limit; safety filters above
+        # provide the rest.
         db_cap = get_async_session()
         async with db_cap as cap_session:
-            cap_result = await cap_session.execute(
-                select(func.count()).select_from(PaperPosition).where(PaperPosition.status == "OPEN")
-            )
-            current_open = cap_result.scalar() or 0
             inv_result = await cap_session.execute(
                 select(func.coalesce(func.sum(PaperPosition.entry_price * PaperPosition.quantity), 0))
                 .where(PaperPosition.status == "OPEN")
             )
             current_invested = float(inv_result.scalar() or 0)
 
-        remaining_slots = max(0, MAX_OPEN_POSITIONS - current_open)
-        remaining_capital = max(0, PAPER_CAPITAL - current_invested)
-
-        if remaining_slots == 0:
-            logger.info("Paper scan: max %d positions open, skipping new trades", MAX_OPEN_POSITIONS)
+        remaining_capital = max(0.0, PAPER_CAPITAL - current_invested)
         if remaining_capital <= 0:
-            logger.info("Paper scan: no capital remaining (₹%.0f invested of ₹%.0f)", current_invested, PAPER_CAPITAL)
+            logger.info(
+                "Paper scan: no capital remaining (₹%.0f invested of ₹%.0f)",
+                current_invested, PAPER_CAPITAL,
+            )
 
-        paper_threshold = 50  # Raised from 40 — filters out low-quality trades
-
-        # Time filter: don't trade in first 15 min (9:15-9:30 has fake breakouts)
+        paper_threshold = 50  # confidence floor — filters out low-quality trades
         now_ist = datetime.now(IST)
-        market_open_time = now_ist.replace(hour=9, minute=30, second=0)
-        if now_ist < market_open_time:
-            logger.info("Paper scan: waiting until 9:30 AM (avoiding first 15 min volatility)")
 
-        # Blocked patterns (low win rate based on data)
-        BLOCKED_PATTERNS = {"Inside Bar Breakout", "Doji", "Marubozu"}
+        # Skip new-entry phase if global gates already failed
+        if not new_entries_allowed_by_time:
+            logger.info("Paper scan: skipping new entries (time filter)")
+            symbols = []
+        elif not new_entries_allowed_by_drawdown:
+            logger.info("Paper scan: skipping new entries (drawdown circuit breaker)")
+            symbols = []
 
-        # Get current regime for direction filtering
+        # Get current regime — used by regime-pattern adjustment IF enabled.
+        # No longer used as a hard SHORT-in-uptrend / LONG-in-downtrend block;
+        # that hack was rejecting valid counter-trend reversal patterns.
         current_regime_dir = "NEUTRAL"
         try:
             from sqlalchemy import text as _txt
@@ -597,9 +903,49 @@ async def _execute_paper_scan():
         except Exception:
             pass
 
+        # Snapshot of currently open positions for sector-limit checks
+        open_positions_snapshot: list[dict] = []
+        try:
+            db_snap = get_async_session()
+            async with db_snap as snap_session:
+                snap_result = await snap_session.execute(
+                    select(PaperPosition.symbol, PaperPosition.direction)
+                    .where(PaperPosition.status == "OPEN")
+                )
+                open_positions_snapshot = [
+                    {"symbol": r[0], "direction": r[1]} for r in snap_result.fetchall()
+                ]
+        except Exception as exc:
+            logger.warning("Open positions snapshot fetch failed: %s", exc)
+
         for symbol in symbols:
             if symbol in open_symbols:
                 continue  # Already have an open position
+
+            # Per-symbol loss cooldown
+            if tq_cfg.symbol_cooldown.enabled:
+                try:
+                    db_co = get_async_session()
+                    async with db_co as co_session:
+                        loss_pnl, loss_r, loss_at = await fetch_last_big_loss(
+                            co_session, symbol, tq_cfg.symbol_cooldown, PAPER_CAPITAL,
+                        )
+                    co_decision = evaluate_cooldown(
+                        symbol=symbol,
+                        last_big_loss_pnl=loss_pnl,
+                        last_big_loss_r=loss_r,
+                        last_loss_at=loss_at,
+                        capital=PAPER_CAPITAL,
+                        config=tq_cfg.symbol_cooldown,
+                    )
+                    if co_decision.blocked:
+                        scan_result["trades_skipped"] += 1
+                        scan_result["skipped_reasons"].append(
+                            f"{symbol}: {co_decision.reason}"
+                        )
+                        continue
+                except Exception as exc:
+                    logger.debug("Symbol cooldown check failed for %s: %s", symbol, exc)
 
             try:
                 # Fetch 3 timeframes
@@ -656,39 +1002,20 @@ async def _execute_paper_scan():
                     if pattern.direction.value == "NEUTRAL":
                         continue
 
-                    # Filter: skip blocked patterns
-                    base_pattern_name = pattern.name.split(" (")[0] if " (" in pattern.name else pattern.name
-                    if base_pattern_name in BLOCKED_PATTERNS:
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}: blocked pattern"
+                    # Filter: adaptive blocklist (rolling-stats per pattern+timeframe).
+                    # Replaces the old static {"Inside Bar Breakout", "Doji", "Marubozu"}
+                    # set — a pattern is now only blocked once its own data shows poor
+                    # results, and is auto-probed for recovery after cooldown.
+                    if blocklist_decisions:
+                        bl_blocked, bl_reason = is_pattern_blocked(
+                            blocklist_decisions, pattern.name, tf_label,
                         )
-                        continue
-
-                    # Filter: time — skip first 15 min
-                    if now_ist < market_open_time:
-                        continue
-
-                    # Filter: trade with regime direction
-                    # In TRENDING/NEUTRAL market, only trade in the direction of EMA trend
-                    if current_regime_dir == "TRENDING":
-                        # Check EMA direction from candle data
-                        closes = [float(c.close) for c in tf_candles]
-                        if len(closes) >= 20:
-                            ema9 = sum(closes[-9:]) / 9
-                            ema20 = sum(closes[-20:]) / 20
-                            if ema9 > ema20 and pattern.direction.value == "SHORT":
-                                scan_result["trades_skipped"] += 1
-                                scan_result["skipped_reasons"].append(
-                                    f"{symbol} {pattern.name}: SHORT in uptrend"
-                                )
-                                continue
-                            elif ema9 < ema20 and pattern.direction.value == "LONG":
-                                scan_result["trades_skipped"] += 1
-                                scan_result["skipped_reasons"].append(
-                                    f"{symbol} {pattern.name}: LONG in downtrend"
-                                )
-                                continue
+                        if bl_blocked:
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol} {pattern.name}({tf_label}): {bl_reason}"
+                            )
+                            continue
 
                     try:
                         indicators = _compute_indicators(tf_candles, pattern.direction.value)
@@ -696,21 +1023,160 @@ async def _execute_paper_scan():
                         logger.warning("Indicator calc failed for %s: %s", symbol, e)
                         continue
 
+                    # Order-flow score: try real-time OBI from depth WS / REST,
+                    # fall back to OHLCV candle proxy if depth is unavailable.
+                    obi_service = get_obi_service()
+                    obi_result = obi_service.get_score(
+                        symbol=symbol,
+                        direction=pattern.direction.value,
+                        fyers_client=fyers_client,
+                    )
+                    if obi_result.source in ("websocket", "rest", "rest_cache"):
+                        of_score = obi_result.score
+                        logger.debug(
+                            "OBI %s for %s: score=%.1f obi=%.3f signal=%s",
+                            obi_result.source, symbol, of_score,
+                            obi_result.obi_value, obi_result.signal,
+                        )
+                    else:
+                        of_score = _candle_order_flow_score(tf_candles, pattern.direction.value)
+
                     score = dim_engine.integrate(
                         symbol=symbol, timeframe=tf_label,
+                        order_flow=of_score,
                         ema=indicators["ema"], rsi=indicators["rsi"],
                         macd=indicators["macd"], sr_vwap=indicators["sr_vwap"],
                     )
 
-                    if score.final_score < paper_threshold:
+                    # Apply regime-conditional confidence adjustment
+                    final_score = score.final_score
+                    if tq_cfg.regime_pattern.enabled:
+                        final_score, regime_adj = apply_regime_adjustment(
+                            score.final_score, pattern.name, current_regime_dir,
+                            tq_cfg.regime_pattern,
+                        )
+                        if regime_adj.delta != 0:
+                            logger.debug(
+                                "Regime adj for %s in %s: %d → %d (%s)",
+                                pattern.name, current_regime_dir,
+                                score.final_score, final_score, regime_adj.reason,
+                            )
+
+                    # Apply per-sector FII flow alignment (soft signal ±5)
+                    try:
+                        sf_cfg = SectorFlowConfig.defaults()
+                        if sf_cfg.enabled:
+                            db_sf = get_async_session()
+                            async with db_sf as sf_session:
+                                flow_cr = await fetch_latest_sector_flow(
+                                    sf_session, symbol, sf_cfg,
+                                )
+                            sf_adj = compute_sector_flow_adjustment(
+                                symbol, pattern.direction.value, flow_cr, sf_cfg,
+                            )
+                            if sf_adj.delta != 0:
+                                final_score = max(0, min(100, final_score + sf_adj.delta))
+                                logger.debug(
+                                    "Sector flow adj for %s: %+d (%s)",
+                                    symbol, sf_adj.delta, sf_adj.reason,
+                                )
+                    except Exception as exc:
+                        logger.debug("Sector-flow check failed for %s: %s", symbol, exc)
+
+                    # Volume-profile target-zone check (soft signal -10..+5).
+                    # Detect "fake breakouts into HVN" before opening the trade.
+                    try:
+                        vp_cfg = VolumeProfileConfig.defaults()
+                        if vp_cfg.enabled and len(tf_candles) >= 20:
+                            profile = build_profile(tf_candles, vp_cfg)
+                            # Estimate 1R target from pattern's stop-loss distance
+                            entry_p = float(pattern.entry_price)
+                            sl_p = float(pattern.stop_loss)
+                            sl_distance_pat = abs(entry_p - sl_p)
+                            if pattern.direction.value == "LONG":
+                                target_p = entry_p + sl_distance_pat
+                            else:
+                                target_p = entry_p - sl_distance_pat
+                            vp_decision = evaluate_target_zone(
+                                pattern.direction.value, entry_p, target_p,
+                                profile, vp_cfg,
+                            )
+                            if vp_decision.confidence_delta != 0:
+                                final_score = max(0, min(100,
+                                    final_score + vp_decision.confidence_delta))
+                                logger.debug(
+                                    "Volume profile adj for %s: %+d (%s)",
+                                    symbol, vp_decision.confidence_delta,
+                                    vp_decision.reason,
+                                )
+                    except Exception as exc:
+                        logger.debug("Volume-profile check failed for %s: %s", symbol, exc)
+
+                    if final_score < paper_threshold:
                         scan_result["trades_skipped"] += 1
                         scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}({tf_label}): {score.final_score} < {paper_threshold}"
+                            f"{symbol} {pattern.name}({tf_label}): {final_score} < {paper_threshold}"
                         )
                         continue
 
-                    # Check limits before computing position
-                    if remaining_slots <= 0 or remaining_capital <= 0:
+                    # MTF confirmation for 5M and 15M trades
+                    if tq_cfg.mtf.enabled and tf_label in ("5M", "15M"):
+                        try:
+                            one_h_closes = [float(c.close) for c in candles_1h]
+                            if len(one_h_closes) >= 20:
+                                from backend.core.indicators.ema_engine import EMACalculator
+                                ema_fast_arr = EMACalculator().calculate_ema(one_h_closes, 9)
+                                ema_slow_arr = EMACalculator().calculate_ema(one_h_closes, 20)
+                                ema_fast_v = ema_fast_arr[-1] if ema_fast_arr else None
+                                ema_slow_v = ema_slow_arr[-1] if ema_slow_arr else None
+                            else:
+                                ema_fast_v = ema_slow_v = None
+
+                            # Use 1H candle indicators to compute a 1H confidence proxy
+                            one_h_conf = None
+                            if len(one_h_closes) >= 20:
+                                one_h_ind = _compute_indicators(candles_1h, pattern.direction.value)
+                                one_h_score = dim_engine.integrate(
+                                    symbol=symbol, timeframe="1H",
+                                    ema=one_h_ind["ema"], rsi=one_h_ind["rsi"],
+                                    macd=one_h_ind["macd"], sr_vwap=one_h_ind["sr_vwap"],
+                                )
+                                one_h_conf = one_h_score.final_score
+
+                            mtf_result = check_mtf_confirmation(
+                                timeframe=tf_label,
+                                direction=pattern.direction.value,
+                                one_h_ema_fast=ema_fast_v,
+                                one_h_ema_slow=ema_slow_v,
+                                one_h_confidence=one_h_conf,
+                                config=tq_cfg.mtf,
+                            )
+                            if not mtf_result.allowed:
+                                scan_result["trades_skipped"] += 1
+                                scan_result["skipped_reasons"].append(
+                                    f"{symbol} {pattern.name}({tf_label}): {mtf_result.reason}"
+                                )
+                                continue
+                        except Exception as exc:
+                            logger.debug("MTF check failed for %s: %s", symbol, exc)
+
+                    # Sector concentration limit
+                    if tq_cfg.sector.enabled:
+                        sec_check = check_sector_limits(
+                            candidate_symbol=symbol,
+                            candidate_direction=pattern.direction.value,
+                            open_positions=open_positions_snapshot,
+                            config=tq_cfg.sector,
+                        )
+                        if not sec_check.allowed:
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol} {pattern.name}({tf_label}): {sec_check.reason}"
+                            )
+                            continue
+
+                    # Stop if total ₹5L is already deployed
+                    if remaining_capital <= 0:
                         break
 
                     # Entry at current market price (not pattern theoretical price)
@@ -719,24 +1185,35 @@ async def _execute_paper_scan():
                     if sl_dist <= 0:
                         continue
 
-                    # Minimum SL distance: 0.5% of price (wider stops, less noise stops)
+                    # Minimum SL distance: 0.5% of price.
+                    # Backtest showed that without this floor, tight-SL setups produce
+                    # large positions that hit the 30% per-trade cap and consume the
+                    # ₹5L total capital faster, blocking later trades. Keep production
+                    # sizing rules to preserve the trade-cycling behaviour.
                     min_sl_dist = current_price * 0.005
                     if sl_dist < min_sl_dist:
                         sl_dist = min_sl_dist
 
-                    # Position sizing with capital constraints
-                    RISK_PER_TRADE = 0.01   # 1% risk
-                    risk_amount = PAPER_CAPITAL * RISK_PER_TRADE  # ₹5,000
-                    max_position_value = PAPER_CAPITAL * MAX_POSITION_PCT  # ₹1,50,000
-
+                    # Position sizing — production parameters preserved.
+                    # 1% risk per trade = ₹5,000. 30% per-trade ceiling = ₹1.5L.
+                    # The 30% cap is essential at ₹5L scale: it diversifies across
+                    # multiple trades per day instead of one giant trade eating most
+                    # of the capital.
+                    risk_amount = PAPER_CAPITAL * 0.01           # ₹5,000
+                    max_position_value = PAPER_CAPITAL * 0.30    # ₹1,50,000 per trade
                     quantity = max(1, int(risk_amount / sl_dist))
+                    # Apply event-aware size multiplier (1.0 = no event, 0.5 = MEDIUM event)
+                    if event_size_multiplier < 1.0:
+                        quantity = max(1, int(quantity * event_size_multiplier))
                     position_value = quantity * current_price
 
-                    # Cap position value at 20% of capital AND remaining capital
+                    # Cap at min(per-trade ceiling, remaining capital)
                     effective_max = min(max_position_value, remaining_capital)
                     if position_value > effective_max:
                         quantity = max(1, int(effective_max / current_price))
                         position_value = quantity * current_price
+                        if position_value > effective_max or quantity < 1:
+                            continue
 
                     db_trade = get_async_session()
                     async with db_trade as session:
@@ -749,7 +1226,7 @@ async def _execute_paper_scan():
                             entry_price=current_price,
                             current_price=current_price,
                             stop_loss=float(pattern.stop_loss),
-                            confidence_score=score.final_score,
+                            confidence_score=final_score,
                             pattern_name=f"{pattern.name} ({tf_label})",
                             status="OPEN",
                             pnl=0.0,
@@ -759,12 +1236,17 @@ async def _execute_paper_scan():
                         session.add(paper_pos)
                         await session.commit()
                         scan_result["trades_opened"] += 1
-                        remaining_slots -= 1
                         remaining_capital -= position_value
+                        # Reflect newly opened trade in the in-memory snapshot
+                        # so subsequent sector/direction checks see it.
+                        open_positions_snapshot.append({
+                            "symbol": symbol,
+                            "direction": pattern.direction.value,
+                        })
                         logger.info(
                             "Paper trade: %s %s %s(%s) entry=%.2f sl=%.2f conf=%d qty=%d invested=%.0f remaining=%.0f",
                             symbol, pattern.direction.value, pattern.name, tf_label,
-                            current_price, float(pattern.stop_loss), score.final_score, quantity,
+                            current_price, float(pattern.stop_loss), final_score, quantity,
                             position_value, remaining_capital,
                         )
                     break  # One trade per symbol

@@ -15,6 +15,10 @@ const CATEGORY_GROUPS: Record<string, { label: string; categories: string[] }> =
     label: 'Risk Management',
     categories: ['risk_management', 'risk', 'per_account'],
   },
+  safety: {
+    label: 'Safety Filters',
+    categories: ['trade_quality'],
+  },
   confidence: {
     label: 'Confidence',
     categories: ['confidence', 'dimension_weights'],
