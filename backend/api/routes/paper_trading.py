@@ -18,6 +18,8 @@ from backend.core.adaptive_blocklist import (
     fetch_pattern_stats,
     is_pattern_blocked,
 )
+from backend.core.live_executor import LiveTradeRequest, execute_live_trade
+from backend.core.live_preflight import evaluate_preflight, load_preflight_config
 from backend.core.market_calendar import is_trading_day
 from backend.core.obi_service import get_obi_service
 from backend.core.daily_drawdown import (
@@ -604,6 +606,40 @@ async def _execute_paper_scan():
         if tq_cfg is None:
             from backend.core.trade_quality_config import TradeQualityConfig
             tq_cfg = TradeQualityConfig.defaults()
+
+        # Load live-trading config — controls paper-vs-live branching at order time.
+        # Kept conservative: live_trading_enabled defaults to false until operator
+        # explicitly enables AND has met the success criteria.
+        live_cfg = None
+        try:
+            db_lc = get_async_session()
+            async with db_lc as lc_session:
+                live_cfg = await load_preflight_config(lc_session)
+        except Exception as exc:
+            logger.warning("Live preflight config load failed: %s", exc)
+        live_mode_active = bool(live_cfg and live_cfg.enabled)
+        if live_mode_active:
+            logger.warning("LIVE TRADING MODE ACTIVE — real broker orders will be placed")
+        # Capture the primary trading account_id (UUID) for live executor calls
+        live_account_id_for_orders: str | None = None
+        try:
+            from backend.services.account_auth_manager import get_account_auth_manager
+            auth_mgr = get_account_auth_manager()
+            ids = list(auth_mgr.authenticated_account_ids)
+            if ids:
+                live_account_id_for_orders = ids[0]
+        except Exception as exc:
+            logger.debug("Could not resolve account_id for live executor: %s", exc)
+        # Cached kill-switch flag for the scan
+        try:
+            from backend.core.kill_switch import get_kill_switch_manager
+            ks = get_kill_switch_manager()
+            kill_switch_active = (
+                ks.is_account_stopped(live_account_id_for_orders)
+                if live_account_id_for_orders else False
+            )
+        except Exception:
+            kill_switch_active = False
 
         # Time-of-day filter — early return if outside entry window
         time_check = check_entry_time(tq_cfg.time_filter)
@@ -1232,40 +1268,118 @@ async def _execute_paper_scan():
                         if position_value > effective_max or quantity < 1:
                             continue
 
-                    db_trade = get_async_session()
-                    async with db_trade as session:
-                        paper_pos = PaperPosition(
-                            account_id=1,
+                    # ----------------------------------------------------------------
+                    # ORDER PLACEMENT — branches on paper-vs-live
+                    # ----------------------------------------------------------------
+                    if live_mode_active and live_account_id_for_orders and fyers_client:
+                        # ====== LIVE PATH ======
+                        # Run pre-flight; on failure, log and skip (do NOT fall back
+                        # to paper — operator wanted live, anything less is a violation).
+                        try:
+                            db_pf = get_async_session()
+                            async with db_pf as pf_session:
+                                pf_result = await evaluate_preflight(
+                                    pf_session,
+                                    account_id=live_account_id_for_orders,
+                                    candidate_confidence=final_score,
+                                    candidate_position_value=position_value,
+                                    is_account_authenticated=True,
+                                    is_kill_switch_active=kill_switch_active,
+                                    config=live_cfg,
+                                )
+                        except Exception as exc:
+                            logger.error("Preflight check raised for %s: %s — skipping", symbol, exc)
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol}: preflight error {exc}"
+                            )
+                            continue
+
+                        if not pf_result.allowed:
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol} {pattern.name}({tf_label}): live preflight {pf_result.reason}"
+                            )
+                            logger.info(
+                                "LIVE preflight blocked %s: %s",
+                                symbol, pf_result.reason,
+                            )
+                            continue
+
+                        # Pre-flight passed → call live executor
+                        live_request = LiveTradeRequest(
+                            account_id=live_account_id_for_orders,
                             symbol=symbol,
                             timeframe=tf_label,
                             direction=pattern.direction.value,
                             quantity=quantity,
                             entry_price=current_price,
-                            current_price=current_price,
-                            stop_loss=float(pattern.stop_loss),
-                            confidence_score=final_score,
+                            stop_loss_price=float(pattern.stop_loss),
                             pattern_name=f"{pattern.name} ({tf_label})",
-                            status="OPEN",
-                            pnl=0.0,
-                            pnl_percent=0.0,
-                            slippage_applied=0.05,
+                            confidence_score=final_score,
                         )
-                        session.add(paper_pos)
-                        await session.commit()
-                        scan_result["trades_opened"] += 1
-                        remaining_capital -= position_value
-                        # Reflect newly opened trade in the in-memory snapshot
-                        # so subsequent sector/direction checks see it.
-                        open_positions_snapshot.append({
-                            "symbol": symbol,
-                            "direction": pattern.direction.value,
-                        })
-                        logger.info(
-                            "Paper trade: %s %s %s(%s) entry=%.2f sl=%.2f conf=%d qty=%d invested=%.0f remaining=%.0f",
-                            symbol, pattern.direction.value, pattern.name, tf_label,
-                            current_price, float(pattern.stop_loss), final_score, quantity,
-                            position_value, remaining_capital,
-                        )
+                        db_live = get_async_session()
+                        async with db_live as session:
+                            exec_result = await execute_live_trade(
+                                fyers_client, live_request, session,
+                            )
+                        if exec_result.success:
+                            scan_result["trades_opened"] += 1
+                            remaining_capital -= position_value
+                            open_positions_snapshot.append({
+                                "symbol": symbol, "direction": pattern.direction.value,
+                            })
+                            logger.warning(
+                                "LIVE TRADE EXECUTED: %s %s entry=%.2f sl=%.2f qty=%d "
+                                "entry_oid=%s sl_oid=%s pos_id=%d",
+                                symbol, pattern.direction.value, current_price,
+                                float(pattern.stop_loss), quantity,
+                                exec_result.entry_order_id, exec_result.sl_order_id,
+                                exec_result.position_id,
+                            )
+                        else:
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol}: live execution failed {exec_result.error_code}"
+                            )
+                            logger.error(
+                                "LIVE TRADE FAILED: %s reason=%s msg=%s",
+                                symbol, exec_result.error_code, exec_result.error_message,
+                            )
+                    else:
+                        # ====== PAPER PATH (default) ======
+                        db_trade = get_async_session()
+                        async with db_trade as session:
+                            paper_pos = PaperPosition(
+                                account_id=1,
+                                symbol=symbol,
+                                timeframe=tf_label,
+                                direction=pattern.direction.value,
+                                quantity=quantity,
+                                entry_price=current_price,
+                                current_price=current_price,
+                                stop_loss=float(pattern.stop_loss),
+                                confidence_score=final_score,
+                                pattern_name=f"{pattern.name} ({tf_label})",
+                                status="OPEN",
+                                pnl=0.0,
+                                pnl_percent=0.0,
+                                slippage_applied=0.05,
+                            )
+                            session.add(paper_pos)
+                            await session.commit()
+                            scan_result["trades_opened"] += 1
+                            remaining_capital -= position_value
+                            open_positions_snapshot.append({
+                                "symbol": symbol,
+                                "direction": pattern.direction.value,
+                            })
+                            logger.info(
+                                "Paper trade: %s %s %s(%s) entry=%.2f sl=%.2f conf=%d qty=%d invested=%.0f remaining=%.0f",
+                                symbol, pattern.direction.value, pattern.name, tf_label,
+                                current_price, float(pattern.stop_loss), final_score, quantity,
+                                position_value, remaining_capital,
+                            )
                     break  # One trade per symbol
 
             except Exception as e:
