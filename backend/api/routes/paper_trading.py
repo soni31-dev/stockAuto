@@ -547,7 +547,7 @@ async def _execute_paper_scan():
 
         # Market calendar gate — skip the entire scan on weekends/NSE holidays.
         # Phantom trades on closed days (data artifacts) won't be created.
-        from datetime import datetime as _dt_now
+        from datetime import datetime as _dt_now, time as _dt_time
         now_ist_check = _dt_now.now(IST)
         if not is_trading_day(now_ist_check):
             scan_result["errors"].append(
@@ -556,6 +556,20 @@ async def _execute_paper_scan():
             logger.info("Paper scan: skipped — non-trading day (%s)",
                         now_ist_check.strftime('%Y-%m-%d %A'))
             return
+
+        # HARDCODED end-of-day cutoff for new entries — independent of the
+        # configurable time_filter. Prevents the race where the 5-min scan
+        # cron (hour=9-15) fires AT 15:20 just as auto_squareoff is closing
+        # everything and opens new trades that immediately get stranded.
+        # New entries cease at 15:00 IST; only the scan's POSITION-UPDATE
+        # phase runs after that.
+        END_OF_DAY_CUTOFF = _dt_time(15, 0)
+        new_entries_blocked_eod = now_ist_check.time() >= END_OF_DAY_CUTOFF
+        if new_entries_blocked_eod:
+            logger.info(
+                "Paper scan at %s IST: past 15:00 cutoff — managing existing only",
+                now_ist_check.strftime('%H:%M:%S'),
+            )
 
         from backend.services.stock_universe import NIFTY_50_FALLBACK
         from backend.core.pattern_detector import PatternDetector
@@ -879,7 +893,10 @@ async def _execute_paper_scan():
         now_ist = datetime.now(IST)
 
         # Skip new-entry phase if global gates already failed
-        if not new_entries_allowed_by_time:
+        if new_entries_blocked_eod:
+            logger.info("Paper scan: skipping new entries (past 15:00 IST cutoff)")
+            symbols = []
+        elif not new_entries_allowed_by_time:
             logger.info("Paper scan: skipping new entries (time filter)")
             symbols = []
         elif not new_entries_allowed_by_drawdown:
