@@ -62,6 +62,26 @@ router = APIRouter(prefix="/paper-trading", tags=["paper-trading"])
 # Track scan state
 _scan_status = {"running": False, "last_run": None, "last_result": None}
 
+# Fallback used only if the system_config row is missing / malformed.
+# In production the row is seeded by migration 043.
+DEFAULT_PAPER_CAPITAL = 100000.0
+
+
+async def _load_paper_capital(db) -> float:
+    """Load paper_capital from system_config; safe fallback on any error."""
+    from sqlalchemy import text
+    try:
+        result = await db.execute(
+            text("SELECT parameter_value FROM system_config WHERE parameter_name = 'paper_capital'")
+        )
+        row = result.scalar()
+        if row is None:
+            return DEFAULT_PAPER_CAPITAL
+        return float(row)
+    except Exception as exc:
+        logger.warning("paper_capital load failed (%s); using default", exc)
+        return DEFAULT_PAPER_CAPITAL
+
 
 @router.get("/positions")
 async def list_paper_positions(
@@ -142,7 +162,7 @@ async def paper_trading_by_day(
     Powers the 'view by date' filter on the Paper Trading page.
     Each row: { date, trades, wins, losses, day_pnl, cumulative_pnl, pct_of_capital }
     """
-    PAPER_CAPITAL = 500000.0
+    PAPER_CAPITAL = await _load_paper_capital(db)
     from sqlalchemy import text
 
     where_clauses = ["status = 'CLOSED'", "exit_time IS NOT NULL"]
@@ -236,7 +256,7 @@ async def paper_trading_summary(
     )
     total_invested = float(invested_result.scalar() or 0)
 
-    PAPER_CAPITAL = 500000  # Must match the scan's capital
+    PAPER_CAPITAL = await _load_paper_capital(db)  # config-driven
 
     return {
         "total_trades": total_count,
@@ -584,7 +604,16 @@ async def _execute_paper_scan():
         symbols = NIFTY_50_FALLBACK[:20]
 
         # --- TRADE-QUALITY FILTERS: load config + compute one-shot decisions ---
-        PAPER_CAPITAL = 500000  # used by drawdown & symbol cooldown
+        # Capital base for sizing, drawdown, cooldown — sourced from system_config
+        # (row paper_capital, migration 043). Default ₹1L if missing.
+        try:
+            db_pc = get_async_session()
+            async with db_pc as pc_session:
+                PAPER_CAPITAL = await _load_paper_capital(pc_session)
+        except Exception as exc:
+            logger.warning("paper_capital load failed (%s); using default", exc)
+            PAPER_CAPITAL = DEFAULT_PAPER_CAPITAL
+        logger.info("Paper scan using capital=₹%.0f", PAPER_CAPITAL)
         tq_cfg = None
         blocklist_decisions: dict = {}
         try:
