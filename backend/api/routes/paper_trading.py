@@ -593,7 +593,7 @@ async def _execute_paper_scan():
                 now_ist_check.strftime('%H:%M:%S'),
             )
 
-        from backend.services.stock_universe import NIFTY_50_FALLBACK
+        from backend.services.stock_universe import EXPANDED_UNIVERSE
         from backend.core.pattern_detector import PatternDetector
         from backend.core.dimension_integration_engine import DimensionIntegrationEngine
         from backend.core.timeframe_scanner import TimeframeScanner
@@ -601,7 +601,9 @@ async def _execute_paper_scan():
         detector = PatternDetector()
         dim_engine = DimensionIntegrationEngine()
         scanner = TimeframeScanner(detector)
-        symbols = NIFTY_50_FALLBACK[:20]
+        # Full Nifty 50 + 30 curated F&O mid-caps = 80 symbols.
+        # Adaptive blocklist will auto-disable underperformers after ≥4 trades.
+        symbols = list(EXPANDED_UNIVERSE)
 
         # --- TRADE-QUALITY FILTERS: load config + compute one-shot decisions ---
         # Capital base for sizing, drawdown, cooldown — sourced from system_config

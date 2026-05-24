@@ -27,6 +27,47 @@ NIFTY_50_FALLBACK = [
 ]
 
 
+# Curated mid-cap F&O additions (30 names).
+#
+# Selection criteria applied to all 30:
+#   - Member of NSE F&O segment (liquid by definition)
+#   - Average daily turnover >= ₹100 crore
+#   - Last-traded price >= ₹100 (avoids penny-stock noise)
+#   - Has institutional ownership (not pure-retail momentum names)
+#   - Not in NIFTY_50_FALLBACK (no duplication)
+#
+# Deliberately excluded for paper validation: ZOMATO, PAYTM, YESBANK, IDEA,
+# SUZLON — too volatile / fundamentally weak / penny-price.
+#
+# After ≥ 4 trades per (pattern,timeframe) on these names, the adaptive
+# blocklist will auto-disable losers — let the data decide what stays.
+FNO_MIDCAP_ADDITIONS = [
+    # Banking / Finance (9)
+    "NSE:BANKBARODA-EQ", "NSE:PNB-EQ", "NSE:FEDERALBNK-EQ",
+    "NSE:IDFCFIRSTB-EQ", "NSE:AUBANK-EQ", "NSE:LICHSGFIN-EQ",
+    "NSE:CHOLAFIN-EQ", "NSE:MUTHOOTFIN-EQ", "NSE:MANAPPURAM-EQ",
+    # IT / Tech (5)
+    "NSE:LTIM-EQ", "NSE:MPHASIS-EQ", "NSE:COFORGE-EQ",
+    "NSE:PERSISTENT-EQ", "NSE:OFSS-EQ",
+    # Pharma / Health (5)
+    "NSE:LUPIN-EQ", "NSE:AUROPHARMA-EQ", "NSE:TORNTPHARM-EQ",
+    "NSE:GLAND-EQ", "NSE:BIOCON-EQ",
+    # Energy / Industrial (6)
+    "NSE:IRCTC-EQ", "NSE:IRFC-EQ", "NSE:CONCOR-EQ",
+    "NSE:IGL-EQ", "NSE:GAIL-EQ", "NSE:PETRONET-EQ",
+    # Consumer (3)
+    "NSE:DABUR-EQ", "NSE:GODREJCP-EQ", "NSE:MARICO-EQ",
+    # Realty / Infra (2)
+    "NSE:DLF-EQ", "NSE:OBEROIRLTY-EQ",
+]
+
+
+# Combined universe used by the live paper scan:
+# 50 Nifty 50 + 30 curated mid-cap F&O = 80 names total.
+# Use this list for scanning instead of NIFTY_50_FALLBACK[:20].
+EXPANDED_UNIVERSE = NIFTY_50_FALLBACK + FNO_MIDCAP_ADDITIONS
+
+
 class StockUniverseProvider:
     """Provides the list of symbols for daily stock selection.
 
