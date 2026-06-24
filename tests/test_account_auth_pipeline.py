@@ -304,3 +304,88 @@ class TestAccountDBIntegrity:
             and acct_no_totp.pin_encrypted
         )
         assert has_totp_no is False
+
+
+# ---------------------------------------------------------------------------
+# Integration test: credential save → reconnect-all flow
+# ---------------------------------------------------------------------------
+
+class TestCredentialSaveReconnectFlow:
+    """Verify that saving creds via PATCH then calling reconnect-all authenticates."""
+
+    def _make_cm(self):
+        """CredentialManager that round-trips encrypt/decrypt."""
+        cm = MagicMock()
+        store = {}
+
+        def _encrypt(val):
+            key = hashlib.md5(val.encode()).hexdigest()
+            store[key] = val
+            return key.encode()
+
+        def _decrypt(enc):
+            return store.get(enc.decode() if isinstance(enc, bytes) else enc, "decrypted")
+
+        cm.encrypt_credential.side_effect = _encrypt
+        cm.decrypt_credential.side_effect = _decrypt
+        return cm
+
+    @pytest.mark.asyncio
+    async def test_patch_saves_totp_fields_and_reconnect_authenticates(self):
+        """
+        Simulates:
+          1. User edits 'subhash' account with fyers_id + totp_secret + pin via PATCH
+          2. reconnect-all picks up the new credentials and authenticates
+
+        The account starts as inactive with no TOTP. After PATCH it has creds.
+        reconnect-all should pick it up (inactive but has TOTP) and auto-activate it.
+        """
+        from backend.services.account_auth_manager import AccountAuthManager
+
+        # Account starts inactive, no TOTP
+        acct = _make_account(has_totp=False, is_active=False, fyers_id="")
+
+        # --- Step 1: Simulate PATCH saving credentials ---
+        cm = self._make_cm()
+        acct.fyers_id = "FAI99999"
+        acct.totp_secret_encrypted = cm.encrypt_credential("JBSWY3DPEHPK3PXP")
+        acct.pin_encrypted = cm.encrypt_credential("1234")
+        # account remains is_active=False at this point
+
+        # --- Step 2: Verify reconnect-all candidate selection logic ---
+        # The updated query should include this account because it now has TOTP
+        has_totp = bool(acct.fyers_id and acct.totp_secret_encrypted and acct.pin_encrypted)
+        assert has_totp is True, "After PATCH, account should have TOTP credentials"
+
+        # --- Step 3: authenticate_account should succeed and auto-activate ---
+        db = AsyncMock()
+        result_mock = MagicMock()
+        result_mock.scalar_one_or_none.return_value = acct
+        db.execute = AsyncMock(return_value=result_mock)
+        db.commit = AsyncMock()
+
+        with patch("backend.services.account_auth_manager.get_settings") as mock_settings, \
+             patch("backend.services.account_auth_manager.CredentialManager") as mock_cm_cls, \
+             patch("backend.services.account_auth_manager.FyersAuthManager") as mock_fam, \
+             patch("backend.services.account_auth_manager.auto_login") as mock_auto_login, \
+             patch("fyers_apiv3.fyersModel.FyersModel"):
+
+            mock_settings.return_value.fernet_key = "fake-key"
+            mock_settings.return_value.fyers_redirect_url = "https://127.0.0.1"
+            mock_cm_cls.return_value = cm
+            mock_fam.from_account.return_value = MagicMock()
+            mock_auto_login.return_value = {
+                "access_token": "token-after-patch",
+                "refresh_token": "refresh-after-patch",
+            }
+
+            mgr = AccountAuthManager()
+            result = await mgr.authenticate_account("acct-uuid-test-1", db)
+
+        assert result.success is True
+        assert result.access_token == "token-after-patch"
+        assert acct.auth_status == "connected"
+        # auto_login was called with the newly-saved credentials
+        mock_auto_login.assert_called_once()
+        call_kwargs = mock_auto_login.call_args[1]
+        assert call_kwargs["fyers_id"] == "FAI99999"

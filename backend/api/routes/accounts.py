@@ -302,19 +302,38 @@ async def reconnect_all_accounts(
     from backend.database import get_async_session as _get_session
 
     mgr = get_account_auth_manager()
-    result = await db.execute(select(Account).where(Account.is_active == True))
-    active_accounts = result.scalars().all()
+    # Include inactive accounts that now have full TOTP credentials — they were
+    # likely just configured and should be auto-activated on first successful auth.
+    result = await db.execute(
+        select(Account).where(
+            (Account.is_active == True)
+            | (
+                (Account.is_active == False)
+                & (Account.fyers_id != "")
+                & (Account.totp_secret_encrypted != "")
+                & (Account.pin_encrypted != "")
+            )
+        )
+    )
+    candidate_accounts = result.scalars().all()
 
     outcomes = []
-    for acct in active_accounts:
+    for acct in candidate_accounts:
         try:
             async with _get_session() as s:
                 auth_result = await mgr.authenticate_account(str(acct.id), s)
+            # Auto-activate account if it authenticated successfully while inactive
+            was_inactive = not acct.is_active
+            if auth_result.success and was_inactive:
+                acct.is_active = True
+                await db.commit()
+                logger.info("Auto-activated account %s after successful TOTP auth", acct.account_name)
             outcomes.append({
                 "account_id": str(acct.id),
                 "account_name": acct.account_name,
                 "success": auth_result.success,
                 "has_totp": bool(acct.totp_secret_encrypted),
+                "auto_activated": auth_result.success and was_inactive,
                 "error": auth_result.error_message if not auth_result.success else None,
             })
         except Exception as exc:
@@ -323,6 +342,7 @@ async def reconnect_all_accounts(
                 "account_name": acct.account_name,
                 "success": False,
                 "has_totp": bool(acct.totp_secret_encrypted),
+                "auto_activated": False,
                 "error": str(exc),
             })
 

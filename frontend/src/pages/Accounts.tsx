@@ -6,7 +6,7 @@ import AccountCard from '@/components/accounts/AccountCard'
 import AddAccountDialog from '@/components/accounts/AddAccountDialog'
 import EditAccountDialog from '@/components/accounts/EditAccountDialog'
 import { MAX_ACCOUNTS } from '@/lib/constants'
-import type { Account } from '@/lib/types'
+import type { Account, AccountUpdatePayload } from '@/lib/types'
 
 export default function Accounts() {
   const {
@@ -150,7 +150,18 @@ export default function Accounts() {
         onOpenChange={(open) => {
           if (!open) setEditAccount(null)
         }}
-        onSubmit={updateAccount}
+        onSubmit={async (id: string, payload: AccountUpdatePayload) => {
+          await updateAccount(id, payload)
+          // If TOTP credentials were updated, auto-reconnect so auth works immediately
+          if (payload.totp_secret || payload.fyers_id || payload.pin) {
+            try {
+              const result = await reconnectAll()
+              setReconnectResult(`Auto-reconnected: ${result.connected}/${result.total} connected`)
+            } catch {
+              setReconnectResult('Saved — click Reconnect All to authenticate')
+            }
+          }
+        }}
       />
     </div>
   )

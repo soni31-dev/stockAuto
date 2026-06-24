@@ -37,6 +37,9 @@ export interface AccountUpdatePayload {
   fyers_app_id?: string
   api_key?: string
   api_secret?: string
+  fyers_id?: string
+  totp_secret?: string
+  pin?: string
   capital_amount?: number
   is_active?: boolean
 }
