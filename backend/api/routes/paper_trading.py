@@ -398,6 +398,32 @@ async def toggle_live_trading(
     return {"live_trading_enabled": new_val == "true", "previous": current}
 
 
+@router.post("/toggle-universe")
+async def toggle_scan_universe(
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Toggle scan_universe_mode between '80' (full) and '30' (F&O midcaps only)."""
+    from sqlalchemy import text
+    row = await db.execute(
+        text("SELECT parameter_value FROM system_config WHERE parameter_name='scan_universe_mode'")
+    )
+    current = (row.scalar() or "80")
+    new_val = "30" if current == "80" else "80"
+    await db.execute(
+        text("UPDATE system_config SET parameter_value=:v WHERE parameter_name='scan_universe_mode'"),
+        {"v": new_val},
+    )
+    await db.commit()
+    logger.info("Scan universe toggled: %s → %s by %s", current, new_val, username)
+    return {
+        "scan_universe_mode": new_val,
+        "previous": current,
+        "symbol_count": int(new_val),
+        "description": "F&O mid-caps only (30)" if new_val == "30" else "Nifty 50 + F&O mid-caps (80)",
+    }
+
+
 @router.post("/run-scan")
 async def run_paper_trading_scan(
     background_tasks: BackgroundTasks,
@@ -652,7 +678,7 @@ async def _execute_paper_scan():
                 now_ist_check.strftime('%H:%M:%S'),
             )
 
-        from backend.services.stock_universe import EXPANDED_UNIVERSE
+        from backend.services.stock_universe import EXPANDED_UNIVERSE, FNO_MIDCAP_ADDITIONS
         from backend.core.pattern_detector import PatternDetector
         from backend.core.dimension_integration_engine import DimensionIntegrationEngine
         from backend.core.timeframe_scanner import TimeframeScanner
@@ -660,10 +686,24 @@ async def _execute_paper_scan():
         detector = PatternDetector()
         dim_engine = DimensionIntegrationEngine()
         scanner = TimeframeScanner(detector)
-        # Full Nifty 50 + 30 curated F&O mid-caps = 80 symbols.
-        # Adaptive blocklist will auto-disable underperformers after ≥4 trades.
-        symbols = [s for s in EXPANDED_UNIVERSE if s not in BANNED_SYMBOLS]
-        logger.info("Symbol universe: %d symbols (%d banned)", len(symbols), len(BANNED_SYMBOLS))
+
+        # Load scan_universe_mode from DB: "30" = F&O midcaps only, "80" = full universe
+        try:
+            _umode_db = get_async_session()
+            async with _umode_db as _umode_session:
+                _umode_row = await _umode_session.execute(
+                    text("SELECT parameter_value FROM system_config WHERE parameter_name='scan_universe_mode'")
+                )
+                scan_universe_mode = (_umode_row.scalar() or "80").strip()
+        except Exception:
+            scan_universe_mode = "80"
+
+        base_universe = FNO_MIDCAP_ADDITIONS if scan_universe_mode == "30" else EXPANDED_UNIVERSE
+        symbols = [s for s in base_universe if s not in BANNED_SYMBOLS]
+        logger.info(
+            "Symbol universe: mode=%s, %d symbols (%d banned)",
+            scan_universe_mode, len(symbols), len(BANNED_SYMBOLS),
+        )
 
         # --- TRADE-QUALITY FILTERS: load config + compute one-shot decisions ---
         # Capital base for sizing, drawdown, cooldown — sourced from system_config

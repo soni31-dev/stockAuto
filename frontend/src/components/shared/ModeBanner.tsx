@@ -8,26 +8,33 @@ interface ModeStatus {
   live_min_confidence: number
   live_entry_start: string
   live_entry_end: string
+  scan_universe_mode: string
 }
 
 export default function ModeBanner() {
   const [status, setStatus] = useState<ModeStatus | null>(null)
   const [toggling, setToggling] = useState(false)
+  const [togglingUniverse, setTogglingUniverse] = useState(false)
   const [showConfirm, setShowConfirm] = useState(false)
 
   const fetchStatus = async () => {
     try {
-      const res = await api.get('/api/v1/config?category=live_trading')
-      const params = res.data?.categories?.live_trading ?? []
-      const get = (name: string): string | undefined =>
-        params.find((p: any) => p.parameter_name === name)?.parameter_value
+      const res = await api.get('/api/v1/config')
+      const cats = res.data?.categories ?? {}
+      const liveParams = cats.live_trading ?? []
+      const paperParams = cats.paper_trading ?? []
+      const getLive = (name: string): string | undefined =>
+        liveParams.find((p: any) => p.parameter_name === name)?.parameter_value
+      const getPaper = (name: string): string | undefined =>
+        paperParams.find((p: any) => p.parameter_name === name)?.parameter_value
       setStatus({
-        live_trading_enabled: get('live_trading_enabled') === 'true',
-        live_max_position_value: parseFloat(get('live_max_position_value') ?? '0'),
-        live_daily_loss_cap: parseFloat(get('live_daily_loss_cap') ?? '0'),
-        live_min_confidence: parseInt(get('live_min_confidence') ?? '65'),
-        live_entry_start: get('live_entry_start') ?? '09:30',
-        live_entry_end: get('live_entry_end') ?? '14:45',
+        live_trading_enabled: getLive('live_trading_enabled') === 'true',
+        live_max_position_value: parseFloat(getLive('live_max_position_value') ?? '0'),
+        live_daily_loss_cap: parseFloat(getLive('live_daily_loss_cap') ?? '0'),
+        live_min_confidence: parseInt(getLive('live_min_confidence') ?? '65'),
+        live_entry_start: getLive('live_entry_start') ?? '09:30',
+        live_entry_end: getLive('live_entry_end') ?? '14:45',
+        scan_universe_mode: getPaper('scan_universe_mode') ?? '80',
       })
     } catch {
       setStatus(null)
@@ -40,7 +47,7 @@ export default function ModeBanner() {
     return () => clearInterval(id)
   }, [])
 
-  const handleToggle = async () => {
+  const handleToggleLive = async () => {
     setToggling(true)
     setShowConfirm(false)
     try {
@@ -53,11 +60,24 @@ export default function ModeBanner() {
     }
   }
 
+  const handleToggleUniverse = async () => {
+    setTogglingUniverse(true)
+    try {
+      await api.post('/api/v1/paper-trading/toggle-universe')
+      await fetchStatus()
+    } catch (e) {
+      console.error('Universe toggle failed', e)
+    } finally {
+      setTogglingUniverse(false)
+    }
+  }
+
   const isLive = status?.live_trading_enabled ?? false
+  const isMidcapOnly = status?.scan_universe_mode === '30'
 
   return (
     <>
-      {/* Confirmation modal */}
+      {/* Confirmation modal for going LIVE */}
       {showConfirm && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
           <div className="bg-gray-900 border border-red-500 rounded-xl p-6 max-w-md w-full mx-4 shadow-2xl">
@@ -80,7 +100,7 @@ export default function ModeBanner() {
                 Cancel
               </button>
               <button
-                onClick={handleToggle}
+                onClick={handleToggleLive}
                 className="flex-1 px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 text-sm font-bold"
               >
                 Yes, Go LIVE
@@ -90,7 +110,35 @@ export default function ModeBanner() {
         </div>
       )}
 
-      {/* Banner */}
+      {/* Universe toggle bar — always visible above the mode banner */}
+      <div className="bg-gray-900 border-b border-gray-700/50 px-4 py-1 text-xs">
+        <div className="flex items-center justify-end gap-3 max-w-7xl mx-auto">
+          <span className="text-gray-400">Scan universe:</span>
+          <span className={isMidcapOnly ? 'text-gray-500' : 'text-blue-300 font-medium'}>
+            80 stocks (Nifty 50 + F&O)
+          </span>
+          {/* Toggle switch */}
+          <button
+            onClick={handleToggleUniverse}
+            disabled={togglingUniverse || !status}
+            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-40 ${
+              isMidcapOnly ? 'bg-amber-500' : 'bg-gray-600'
+            }`}
+            title={isMidcapOnly ? 'Switch to 80 stocks' : 'Switch to 30 F&O mid-caps only'}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                isMidcapOnly ? 'translate-x-4' : 'translate-x-1'
+              }`}
+            />
+          </button>
+          <span className={isMidcapOnly ? 'text-amber-300 font-medium' : 'text-gray-500'}>
+            30 stocks (F&O mid-caps)
+          </span>
+        </div>
+      </div>
+
+      {/* Live / Paper mode banner */}
       {!isLive ? (
         <div className="bg-blue-500/10 border-b border-blue-500/30 px-4 py-1.5 text-xs">
           <div className="flex items-center justify-between max-w-7xl mx-auto">
@@ -129,7 +177,7 @@ export default function ModeBanner() {
               )}
             </div>
             <button
-              onClick={handleToggle}
+              onClick={handleToggleLive}
               disabled={toggling}
               className="px-3 py-1 rounded text-xs font-bold bg-gray-800 text-red-300 hover:bg-gray-700 border border-red-500 disabled:opacity-40 transition-colors"
             >
