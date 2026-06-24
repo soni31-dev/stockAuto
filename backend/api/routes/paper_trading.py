@@ -410,8 +410,14 @@ async def toggle_scan_universe(
     )
     current = (row.scalar() or "80")
     new_val = "30" if current == "80" else "80"
+    # UPSERT — works whether the migration row exists or not
     await db.execute(
-        text("UPDATE system_config SET parameter_value=:v WHERE parameter_name='scan_universe_mode'"),
+        text("""
+            INSERT INTO system_config (parameter_name, parameter_value, data_type, category, default_value, description)
+            VALUES ('scan_universe_mode', :v, 'string', 'paper_trading', '80',
+                    'Stock scan universe: "80" = Nifty50 + F&O midcaps, "30" = F&O midcaps only')
+            ON CONFLICT (parameter_name) DO UPDATE SET parameter_value = :v
+        """),
         {"v": new_val},
     )
     await db.commit()
