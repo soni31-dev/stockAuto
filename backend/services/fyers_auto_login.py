@@ -130,13 +130,22 @@ def auto_login(
     if resp4.get("s") != "ok":
         raise FyersAutoLoginError("get_auth_code", resp4.get("message", str(resp4)))
 
-    auth_code = resp4.get("Url", "")
-    if "auth_code=" in auth_code:
-        auth_code = urllib.parse.parse_qs(urllib.parse.urlparse(auth_code).query).get(
-            "auth_code", [""]
-        )[0]
+    auth_code = ""
+    # Format 1: response contains a redirect URL with auth_code= query param
+    if "auth_code=" in resp4.get("Url", ""):
+        auth_code = urllib.parse.parse_qs(
+            urllib.parse.urlparse(resp4["Url"]).query
+        ).get("auth_code", [""])[0]
+    # Format 2: explicit authorization_code field in data
     elif resp4.get("data", {}).get("authorization_code"):
         auth_code = resp4["data"]["authorization_code"]
+    # Format 3: data.auth contains a JWT that serves as the auth_code (some app types)
+    elif resp4.get("data", {}).get("auth"):
+        auth_code = resp4["data"]["auth"]
+        logger.info("FYERS auto-login step 4: using data.auth as auth_code (JWT format)")
+    # Format 4: top-level code field (non-empty)
+    elif resp4.get("code"):
+        auth_code = resp4["code"]
 
     if not auth_code:
         raise FyersAutoLoginError(
