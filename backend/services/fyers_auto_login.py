@@ -131,6 +131,8 @@ def auto_login(
         raise FyersAutoLoginError("get_auth_code", resp4.get("message", str(resp4)))
 
     auth_code = ""
+    direct_access_token = None
+
     # Format 1: response contains a redirect URL with auth_code= query param
     if "auth_code=" in resp4.get("Url", ""):
         auth_code = urllib.parse.parse_qs(
@@ -139,13 +141,19 @@ def auto_login(
     # Format 2: explicit authorization_code field in data
     elif resp4.get("data", {}).get("authorization_code"):
         auth_code = resp4["data"]["authorization_code"]
-    # Format 3: data.auth contains a JWT that serves as the auth_code (some app types)
-    elif resp4.get("data", {}).get("auth"):
-        auth_code = resp4["data"]["auth"]
-        logger.info("FYERS auto-login step 4: using data.auth as auth_code (JWT format)")
+    # Format 3: data.auth is already a final access_token JWT (sub=access_token).
+    # Some FYERS app types skip the code-exchange step entirely and return the
+    # access_token directly in step 4. Detect by the "eyJ" JWT prefix.
+    elif resp4.get("data", {}).get("auth", "").startswith("eyJ"):
+        direct_access_token = resp4["data"]["auth"]
+        logger.info("FYERS auto-login step 4: data.auth is final access_token — skipping step 5")
     # Format 4: top-level code field (non-empty)
     elif resp4.get("code"):
         auth_code = resp4["code"]
+
+    if direct_access_token:
+        logger.info("FYERS auto-login complete: access_token from step 4 (no exchange needed)")
+        return {"s": "ok", "access_token": direct_access_token, "refresh_token": ""}
 
     if not auth_code:
         raise FyersAutoLoginError(
