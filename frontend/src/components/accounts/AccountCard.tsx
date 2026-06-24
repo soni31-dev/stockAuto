@@ -77,6 +77,13 @@ export default function AccountCard({
         <p className="text-xl font-mono font-semibold text-foreground tabular-nums">
           {formatINR(account.capital_amount)}
         </p>
+        <div className="flex items-center gap-2 mt-1">
+          {account.has_totp && account.fyers_id ? (
+            <span className="text-xs text-profit">✓ auto-login ready</span>
+          ) : (
+            <span className="text-xs text-amber-400">⚠ TOTP missing — edit to add</span>
+          )}
+        </div>
         {actionError && (
           <p className="text-xs text-loss mt-1">{actionError}</p>
         )}

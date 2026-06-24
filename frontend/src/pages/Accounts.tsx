@@ -19,10 +19,26 @@ export default function Accounts() {
     disconnectAccount,
     toggleActive,
     toggleAllActive,
+    reconnectAll,
   } = useAccounts()
 
   const [addDialogOpen, setAddDialogOpen] = useState(false)
   const [editAccount, setEditAccount] = useState<Account | null>(null)
+  const [reconnecting, setReconnecting] = useState(false)
+  const [reconnectResult, setReconnectResult] = useState<string | null>(null)
+
+  async function handleReconnectAll() {
+    setReconnecting(true)
+    setReconnectResult(null)
+    try {
+      const result = await reconnectAll()
+      setReconnectResult(`${result.connected}/${result.total} connected`)
+    } catch {
+      setReconnectResult('Reconnect failed')
+    } finally {
+      setReconnecting(false)
+    }
+  }
 
   if (loading) {
     return (
@@ -53,34 +69,48 @@ export default function Accounts() {
             {accounts.length}/{MAX_ACCOUNTS} accounts configured
           </p>
         </div>
-        <div className="flex gap-2">
-          {accounts.length > 0 && (
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => toggleAllActive(true)}
-                disabled={accounts.every((a) => a.is_active)}
-              >
-                Start All
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => toggleAllActive(false)}
-                disabled={!hasActive}
-                className={hasActive ? 'text-loss border-loss hover:bg-loss/10' : ''}
-              >
-                Stop All
-              </Button>
-            </>
+        <div className="flex flex-col items-end gap-1">
+          {reconnectResult && (
+            <span className="text-xs text-muted-foreground">{reconnectResult}</span>
           )}
-          <Button
-            onClick={() => setAddDialogOpen(true)}
-            disabled={accounts.length >= MAX_ACCOUNTS}
-          >
-            + Add Account
-          </Button>
+          <div className="flex gap-2">
+            {accounts.length > 0 && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleReconnectAll}
+                  disabled={reconnecting}
+                  className="text-profit border-profit hover:bg-profit/10"
+                >
+                  {reconnecting ? 'Connecting…' : 'Reconnect All'}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => toggleAllActive(true)}
+                  disabled={accounts.every((a) => a.is_active)}
+                >
+                  Start All
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => toggleAllActive(false)}
+                  disabled={!hasActive}
+                  className={hasActive ? 'text-loss border-loss hover:bg-loss/10' : ''}
+                >
+                  Stop All
+                </Button>
+              </>
+            )}
+            <Button
+              onClick={() => setAddDialogOpen(true)}
+              disabled={accounts.length >= MAX_ACCOUNTS}
+            >
+              + Add Account
+            </Button>
+          </div>
         </div>
       </div>
 

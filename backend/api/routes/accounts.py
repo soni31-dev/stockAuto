@@ -292,6 +292,45 @@ async def delete_account(
     return {"detail": f"Account '{account.account_name}' deactivated"}
 
 
+@router.post("/reconnect-all")
+async def reconnect_all_accounts(
+    username: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Re-run TOTP auto-login for every active account. Returns per-account outcome."""
+    from backend.services.account_auth_manager import get_account_auth_manager
+    from backend.database import get_async_session as _get_session
+
+    mgr = get_account_auth_manager()
+    result = await db.execute(select(Account).where(Account.is_active == True))
+    active_accounts = result.scalars().all()
+
+    outcomes = []
+    for acct in active_accounts:
+        try:
+            async with _get_session() as s:
+                auth_result = await mgr.authenticate_account(str(acct.id), s)
+            outcomes.append({
+                "account_id": str(acct.id),
+                "account_name": acct.account_name,
+                "success": auth_result.success,
+                "has_totp": bool(acct.totp_secret_encrypted),
+                "error": auth_result.error_message if not auth_result.success else None,
+            })
+        except Exception as exc:
+            outcomes.append({
+                "account_id": str(acct.id),
+                "account_name": acct.account_name,
+                "success": False,
+                "has_totp": bool(acct.totp_secret_encrypted),
+                "error": str(exc),
+            })
+
+    connected = sum(1 for o in outcomes if o["success"])
+    logger.info("reconnect-all: %d/%d accounts connected", connected, len(outcomes))
+    return {"connected": connected, "total": len(outcomes), "outcomes": outcomes}
+
+
 @router.post("/{account_id}/trading/kill")
 async def kill_account_trading(
     account_id: str,

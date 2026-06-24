@@ -105,6 +105,14 @@ export function useAccounts() {
     await Promise.all(accounts.map((a) => updateAccount(a.id, { is_active: isActive })))
   }, [accounts, updateAccount])
 
+  const reconnectAll = useCallback(async () => {
+    const res = await api.post<{ connected: number; total: number; outcomes: any[] }>(
+      `${API_BASE_URL}/accounts/reconnect-all`
+    )
+    await fetchAccounts()
+    return res.data
+  }, [fetchAccounts])
+
   return {
     accounts,
     loading,
@@ -117,5 +125,6 @@ export function useAccounts() {
     disconnectAccount,
     toggleActive,
     toggleAllActive,
+    reconnectAll,
   }
 }

@@ -125,31 +125,34 @@ export default function AddAccountDialog({
           </div>
 
           <div className="border-t border-border pt-4 mt-4">
-            <p className="text-sm text-muted-foreground mb-3">
-              Auto-Login (optional — enables daily auto-connect without browser)
+            <p className="text-sm font-medium mb-1">Auto-Login Credentials</p>
+            <p className="text-xs text-amber-400 mb-3">
+              Required — without these the system cannot auto-reconnect daily.
             </p>
             <div className="space-y-3">
               <div className="space-y-2">
-                <Label htmlFor="add-fyers-id">FYERS Client ID</Label>
+                <Label htmlFor="add-fyers-id">FYERS Client ID <span className="text-loss">*</span></Label>
                 <Input
                   id="add-fyers-id"
                   value={fyersId}
                   onChange={(e) => setFyersId(e.target.value)}
                   placeholder="e.g. FAI46281"
+                  required
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="add-totp">TOTP Secret</Label>
+                <Label htmlFor="add-totp">TOTP Secret <span className="text-loss">*</span></Label>
                 <Input
                   id="add-totp"
                   type="password"
                   value={totpSecret}
                   onChange={(e) => setTotpSecret(e.target.value)}
-                  placeholder="From FYERS 2FA setup"
+                  placeholder="From FYERS 2FA setup — scan QR then copy base32 key"
+                  required
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="add-pin">PIN</Label>
+                <Label htmlFor="add-pin">PIN <span className="text-loss">*</span></Label>
                 <Input
                   id="add-pin"
                   type="password"
@@ -157,6 +160,7 @@ export default function AddAccountDialog({
                   onChange={(e) => setPin(e.target.value)}
                   placeholder="4-digit FYERS PIN"
                   maxLength={4}
+                  required
                 />
               </div>
             </div>
