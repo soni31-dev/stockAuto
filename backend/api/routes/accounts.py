@@ -357,7 +357,7 @@ async def kill_account_trading(
     username: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Stop trading for a specific account (kill switch)."""
+    """Stop trading for a specific account (kill switch) and exit all open positions."""
     result = await db.execute(select(Account).where(Account.id == account_id))
     account = result.scalar_one_or_none()
     if not account:
@@ -367,6 +367,19 @@ async def kill_account_trading(
     ks_result = ks_manager.stop_account(str(account.id))
     await audit_kill_switch_event(ks_result)
     await notify_kill_switch_event(ks_result)
+
+    # Attempt emergency exit of all open FYERS positions for this account
+    try:
+        from backend.services.account_auth_manager import get_account_auth_manager
+        mgr = get_account_auth_manager()
+        manager = mgr._managers.get(str(account.id))
+        if manager and getattr(manager, "_fyers_model", None):
+            await ks_manager.trigger_emergency_exit(
+                str(account.id), manager._fyers_model
+            )
+    except Exception as exc:
+        logger.warning("Emergency exit failed for account %s: %s", account_id, exc)
+
     return _ks_result_to_dict(ks_result)
 
 
@@ -399,3 +412,47 @@ def _ks_result_to_dict(result) -> dict:
         "message": result.message,
         "stopped_accounts": list(result.stopped_accounts),
     }
+
+
+@router.get("/{account_id}/funds")
+async def get_account_funds(
+    account_id: str,
+    username: str = Depends(get_current_user),
+):
+    """Fetch live balance/funds from FYERS for an account."""
+    from backend.services.account_auth_manager import get_account_auth_manager
+    mgr = get_account_auth_manager()
+    manager = mgr._managers.get(account_id)
+    if not manager or not getattr(manager, "_fyers_model", None):
+        raise HTTPException(status_code=404, detail="Account not authenticated")
+    try:
+        result = manager._fyers_model.funds()
+        # FYERS returns: {"s": "ok", "code": 200, "fund_limit": [...], "message": ""}
+        if result.get("s") == "ok":
+            funds = result.get("fund_limit", [])
+            # Extract key fields by fund id
+            # id=1: Available Balance, id=10: Used Margin, id=11: Total Balance
+            available = next(
+                (f["equityAmount"] for f in funds if f.get("id") == 1), 0
+            )
+            used = next(
+                (f["equityAmount"] for f in funds if f.get("id") == 10), 0
+            )
+            total = next(
+                (f["equityAmount"] for f in funds if f.get("id") == 11), 0
+            )
+            return {
+                "account_id": account_id,
+                "available_balance": available,
+                "used_margin": used,
+                "total_balance": total,
+                "raw": funds,
+            }
+        else:
+            raise HTTPException(
+                status_code=502, detail=f"FYERS error: {result.get('message')}"
+            )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import PositionsTable from '@/components/positions/PositionsTable'
+import PaperPositionsPanel from '@/components/positions/PaperPositionsPanel'
 import UpcomingEventsPanel from '@/components/events/UpcomingEventsPanel'
 import { useEvents } from '@/hooks/useEvents'
 
@@ -17,7 +18,10 @@ export default function Dashboard() {
           Manage Accounts
         </Link>
       </div>
+      {/* Live broker positions (from /api/v1/positions via WebSocket) */}
       <PositionsTable />
+      {/* Paper trading positions (from /api/v1/paper-trading/positions) */}
+      <PaperPositionsPanel />
       <UpcomingEventsPanel events={events} isLoading={isLoading} error={error} onRefetch={refetch} />
     </div>
   )

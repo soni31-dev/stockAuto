@@ -277,3 +277,36 @@ export interface BacktestJobListResponse {
   jobs: BacktestJob[]
   count: number
 }
+
+export interface PaperPosition {
+  id: number
+  account_id: number
+  symbol: string
+  timeframe: string
+  direction: 'LONG' | 'SHORT'
+  quantity: number
+  entry_price: number
+  current_price: number | null
+  stop_loss: number | null
+  status: string
+  pnl: number | null
+  pnl_percent: number | null
+  pattern_name: string | null
+  confidence_score: number | null
+  entry_time: string | null
+  exit_time: string | null
+  exit_reason: string | null
+}
+
+export interface PaperPositionListResponse {
+  positions: PaperPosition[]
+  count: number
+}
+
+export interface AccountFunds {
+  account_id: string
+  available_balance: number
+  used_margin: number
+  total_balance: number
+  raw: Array<{ id: number; title: string; equityAmount: number }>
+}

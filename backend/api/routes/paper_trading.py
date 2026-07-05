@@ -50,6 +50,7 @@ from backend.core.volume_profile import (
 )
 from backend.database import get_async_session
 from backend.models.paper_position import PaperPosition
+from backend.models.position import Position
 from backend.services.paper_trading import (
     get_open_paper_positions,
     get_paper_trading_summary,
@@ -634,6 +635,64 @@ def _compute_indicators(candles, direction: str) -> dict:
     }
 
 
+async def _close_live_position(fyers_client, position: Position, reason: str, exit_price: float, db_session) -> bool:
+    """Place a FYERS market close order and update the Position record in DB.
+
+    Returns True if order was placed successfully, False otherwise.
+    """
+    direction = position.direction  # "LONG" or "SHORT"
+    # For LONG position: sell to close (side=-1). For SHORT: buy to close (side=1).
+    close_side = -1 if direction == "LONG" else 1
+
+    close_payload = {
+        "symbol": position.symbol,
+        "qty": position.quantity,
+        "type": 2,           # MARKET order
+        "side": close_side,
+        "productType": "INTRADAY",
+        "limitPrice": 0,
+        "stopPrice": 0,
+        "validity": "DAY",
+        "disclosedQty": 0,
+        "offlineOrder": False,
+    }
+
+    order_placed = False
+    try:
+        response = fyers_client.place_order(data=close_payload)
+        if response.get("s") == "ok":
+            order_placed = True
+            logger.warning(
+                "LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
+                position.symbol, direction, position.quantity, reason,
+                response.get("id", "?"),
+            )
+        else:
+            logger.error(
+                "LIVE CLOSE ORDER failed: %s reason=%s fyers_msg=%s",
+                position.symbol, reason, response.get("message"),
+            )
+    except Exception as exc:
+        logger.error("LIVE CLOSE ORDER exception for %s: %s", position.symbol, exc)
+
+    # Update DB record regardless — mark closed so we don't try again
+    IST = timezone(timedelta(hours=5, minutes=30))
+    if position.direction == "LONG":
+        pnl = round((exit_price - float(position.entry_price)) * position.quantity, 2)
+    else:
+        pnl = round((float(position.entry_price) - exit_price) * position.quantity, 2)
+
+    position.status = "CLOSED"
+    position.exit_price = exit_price
+    position.exit_reason = reason
+    position.exit_time = datetime.now(IST)
+    position.pnl = pnl
+    position.closed_at = datetime.now(IST)
+    await db_session.commit()
+
+    return order_placed
+
+
 async def _execute_paper_scan():
     """Background task: multi-timeframe scan with full indicator scoring."""
     IST = timezone(timedelta(hours=5, minutes=30))
@@ -1030,6 +1089,105 @@ async def _execute_paper_scan():
         except Exception as e:
             scan_result["errors"].append(f"Position update: {str(e)[:100]}")
 
+        # --- PHASE 1B: Update live Position records — check SL, 2R target, trailing ---
+        if live_mode_active and all_live_clients:
+            try:
+                db_live_upd = get_async_session()
+                async with db_live_upd as live_session:
+                    live_pos_result = await live_session.execute(
+                        select(Position).where(Position.status == "OPEN")
+                    )
+                    live_open_pos = live_pos_result.scalars().all()
+
+                    for lpos in live_open_pos:
+                        try:
+                            # Pick the FYERS client for this account
+                            live_fyers = all_live_clients.get(str(lpos.account_id))
+                            if not live_fyers:
+                                # Try any available client
+                                live_fyers = next(iter(all_live_clients.values()), None)
+                            if not live_fyers:
+                                continue
+
+                            quote = live_fyers.quotes(data={"symbols": lpos.symbol})
+                            if quote.get("s") != "ok" or not quote.get("d"):
+                                continue
+
+                            ltp = float(quote["d"][0]["v"]["lp"])
+                            entry = float(lpos.entry_price)
+                            sl = float(lpos.sl_price)
+
+                            if lpos.direction == "LONG":
+                                pnl_per_share = ltp - entry
+                            else:
+                                pnl_per_share = entry - ltp
+
+                            sl_distance = abs(entry - sl)
+                            if sl_distance <= 0:
+                                sl_distance = entry * 0.003
+                            current_r = pnl_per_share / sl_distance if sl_distance > 0 else 0
+
+                            # EXIT CHECK 1: STOP LOSS
+                            sl_hit = (
+                                (lpos.direction == "LONG" and ltp <= sl)
+                                or (lpos.direction == "SHORT" and ltp >= sl)
+                            )
+                            if sl_hit:
+                                await _close_live_position(
+                                    live_fyers, lpos, "STOP_LOSS", sl, live_session
+                                )
+                                scan_result["positions_closed"] += 1
+                                logger.warning(
+                                    "LIVE SL HIT: %s %s ltp=%.2f sl=%.2f",
+                                    lpos.symbol, lpos.direction, ltp, sl,
+                                )
+                                continue
+
+                            # EXIT CHECK 2: TARGET at 2R
+                            if current_r >= 2.0:
+                                await _close_live_position(
+                                    live_fyers, lpos, "TARGET_2R", ltp, live_session
+                                )
+                                scan_result["positions_closed"] += 1
+                                logger.warning(
+                                    "LIVE TARGET 2R: %s %s ltp=%.2f R=%.1f",
+                                    lpos.symbol, lpos.direction, ltp, current_r,
+                                )
+                                continue
+
+                            # TRAILING SL (after 1R)
+                            if current_r >= 1.0:
+                                try:
+                                    trail_data = live_fyers.history(data={
+                                        "symbol": lpos.symbol, "resolution": "5",
+                                        "date_format": "1",
+                                        "range_from": str(date.today()),
+                                        "range_to": str(date.today()),
+                                        "cont_flag": "1",
+                                    })
+                                    trail_candles = trail_data.get("candles", []) or []
+                                    if trail_candles and len(trail_candles) >= 2:
+                                        prev = trail_candles[-2]
+                                        if lpos.direction == "LONG":
+                                            new_sl = prev[3]  # prev candle low
+                                            if new_sl > float(lpos.sl_price):
+                                                lpos.sl_price = new_sl
+                                        else:
+                                            new_sl = prev[2]  # prev candle high
+                                            if new_sl < float(lpos.sl_price):
+                                                lpos.sl_price = new_sl
+                                except Exception:
+                                    pass
+
+                            scan_result["positions_updated"] += 1
+
+                        except Exception as exc:
+                            logger.debug("Live position update failed for %s: %s", lpos.symbol, exc)
+
+                    await live_session.commit()
+            except Exception as exc:
+                scan_result["errors"].append(f"Live position update: {str(exc)[:100]}")
+
         # --- PHASE 2: Check existing open symbols (skip scanning them) ---
         db_check = get_async_session()
         async with db_check as session:
@@ -1064,6 +1222,23 @@ async def _execute_paper_scan():
 
         paper_threshold = 50  # confidence floor — filters out low-quality trades
         now_ist = datetime.now(IST)
+
+        # --- Task 6: Load high-impact event times for 30-min blackout filter ---
+        event_times_today: list = []
+        try:
+            from sqlalchemy import text as _ev_text
+            db_ev_task6 = get_async_session()
+            async with db_ev_task6 as ev_task6_session:
+                ev_result = await ev_task6_session.execute(
+                    _ev_text(
+                        "SELECT event_time FROM upcoming_events "
+                        "WHERE event_date = CURRENT_DATE AND impact = 'HIGH'"
+                    )
+                )
+                event_times_today = [row[0] for row in ev_result.fetchall() if row[0] is not None]
+        except Exception as _ev_exc:
+            logger.debug("Event times load failed (Task 6): %s", _ev_exc)
+            event_times_today = []
 
         # Skip new-entry phase if global gates already failed
         if new_entries_blocked_eod:
@@ -1218,6 +1393,54 @@ async def _execute_paper_scan():
                             )
                             continue
 
+                    # ── Task 4: Volume confirmation filter ───────────────────────────
+                    # Signal candle volume must be >= 1.5× the prior 10-candle average.
+                    volumes_tf = [c.volume for c in tf_candles]
+                    if len(volumes_tf) >= 11:
+                        avg_vol_10 = sum(volumes_tf[-11:-1]) / 10
+                        signal_vol = volumes_tf[-1]
+                        if avg_vol_10 > 0 and signal_vol < 1.5 * avg_vol_10:
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol}: low volume ({signal_vol:.0f} < 1.5x avg {avg_vol_10:.0f})"
+                            )
+                            continue
+
+                    # ── Task 5: Regime as hard directional gate ──────────────────────
+                    # Block counter-trend trades: no SHORT in BULLISH regime, no LONG
+                    # in BEARISH regime.  NEUTRAL = all directions allowed.
+                    if current_regime_dir == "BULLISH" and pattern.direction.value == "SHORT":
+                        scan_result["trades_skipped"] += 1
+                        scan_result["skipped_reasons"].append(
+                            f"{symbol}: SHORT blocked in BULLISH regime"
+                        )
+                        continue
+                    if current_regime_dir == "BEARISH" and pattern.direction.value == "LONG":
+                        scan_result["trades_skipped"] += 1
+                        scan_result["skipped_reasons"].append(
+                            f"{symbol}: LONG blocked in BEARISH regime"
+                        )
+                        continue
+
+                    # ── Task 6: 30-minute event blackout ────────────────────────────
+                    if event_times_today:
+                        now_time_t6 = now_ist_check.time()
+                        near_event = any(
+                            abs(
+                                (
+                                    datetime.combine(date.today(), et)
+                                    - datetime.combine(date.today(), now_time_t6)
+                                ).total_seconds()
+                            ) < 1800
+                            for et in event_times_today
+                        )
+                        if near_event:
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol}: within 30 min of high-impact event"
+                            )
+                            continue
+
                     try:
                         indicators = _compute_indicators(tf_candles, pattern.direction.value)
                     except Exception as e:
@@ -1360,6 +1583,35 @@ async def _execute_paper_scan():
                                 continue
                         except Exception as exc:
                             logger.debug("MTF check failed for %s: %s", symbol, exc)
+
+                    # ── Task 8: 4H trend confirmation for 1H signals ─────────────────
+                    # For 1H signals, require that price is above 20-EMA on the 4H
+                    # chart (LONG) or below (SHORT).  Misaligned signals are skipped.
+                    if tf_label == "1H":
+                        try:
+                            candles_4h = _fetch_candles(fyers_client, symbol, "240", 10)
+                            if len(candles_4h) >= 20:
+                                closes_4h = [float(c.close) for c in candles_4h]
+                                from backend.core.indicators.ema_engine import EMACalculator as _EMACalc4H
+                                ema20_4h_arr = _EMACalc4H().calculate_ema(closes_4h, 20)
+                                if ema20_4h_arr:
+                                    ema20_4h = ema20_4h_arr[-1]
+                                    last_close_4h = closes_4h[-1]
+                                    if pattern.direction.value == "LONG" and last_close_4h < ema20_4h:
+                                        scan_result["trades_skipped"] += 1
+                                        scan_result["skipped_reasons"].append(
+                                            f"{symbol}: 1H LONG rejected — 4H price below EMA20"
+                                        )
+                                        continue
+                                    if pattern.direction.value == "SHORT" and last_close_4h > ema20_4h:
+                                        scan_result["trades_skipped"] += 1
+                                        scan_result["skipped_reasons"].append(
+                                            f"{symbol}: 1H SHORT rejected — 4H price above EMA20"
+                                        )
+                                        continue
+                        except Exception as exc:
+                            logger.debug("4H MTF check failed for %s: %s", symbol, exc)
+                            # If 4H fetch fails, proceed without MTF confirmation
 
                     # Sector concentration limit
                     if tq_cfg.sector.enabled:
@@ -1527,6 +1779,118 @@ async def _execute_paper_scan():
                                 position_value, remaining_capital,
                             )
                     break  # One trade per symbol
+
+                # ── Task 7: ORB breakout signal ──────────────────────────────────
+                # Fires only when symbol is within ORB window (09:45–11:30 IST)
+                # and no pattern-based trade was already opened for this symbol.
+                if symbol not in open_symbols and remaining_capital > 0:
+                    try:
+                        _orb_window_start = datetime.now(IST).replace(hour=9, minute=45, second=0, microsecond=0)
+                        _orb_window_end = datetime.now(IST).replace(hour=11, minute=30, second=0, microsecond=0)
+                        if _orb_window_start <= now_ist <= _orb_window_end:
+                            from sqlalchemy import text as _orb_text
+                            db_orb = get_async_session()
+                            async with db_orb as orb_session:
+                                orb_row = await orb_session.execute(
+                                    _orb_text(
+                                        "SELECT orb_high, orb_low FROM orb_ranges "
+                                        "WHERE symbol = :sym AND trade_date = CURRENT_DATE AND is_valid = TRUE"
+                                    ),
+                                    {"sym": symbol},
+                                )
+                                orb_data = orb_row.fetchone()
+
+                            if orb_data:
+                                orb_high = float(orb_data[0])
+                                orb_low = float(orb_data[1])
+                                # Current price from last 1H candle
+                                orb_cur_price = float(candles_1h[-1].close) if candles_1h else 0.0
+                                if orb_cur_price <= 0:
+                                    raise ValueError("No price for ORB check")
+
+                                orb_direction: str | None = None
+                                # Breakout long: price > ORB high + 0.2%
+                                if orb_cur_price > orb_high * 1.002:
+                                    orb_direction = "LONG"
+                                # Breakdown short: price < ORB low - 0.2%
+                                elif orb_cur_price < orb_low * 0.998:
+                                    orb_direction = "SHORT"
+
+                                if orb_direction:
+                                    # Volume confirmation on 1H: signal candle >= 1.5× avg
+                                    orb_vols = [c.volume for c in candles_1h]
+                                    orb_vol_ok = True
+                                    if len(orb_vols) >= 11:
+                                        orb_avg_vol = sum(orb_vols[-11:-1]) / 10
+                                        if orb_avg_vol > 0 and orb_vols[-1] < 1.5 * orb_avg_vol:
+                                            orb_vol_ok = False
+
+                                    if orb_vol_ok and remaining_capital > 0:
+                                        # ATR for stop loss
+                                        from backend.core.indicators.atr_engine import ATRCalculator as _ATRCalcOrb
+                                        _orb_highs = [float(c.high) for c in candles_1h]
+                                        _orb_lows = [float(c.low) for c in candles_1h]
+                                        _orb_closes = [float(c.close) for c in candles_1h]
+                                        _orb_atr_vals = _ATRCalcOrb().calculate_atr(_orb_highs, _orb_lows, _orb_closes, 14)
+                                        orb_atr = _orb_atr_vals[-1] if _orb_atr_vals else orb_cur_price * 0.01
+
+                                        if orb_direction == "LONG":
+                                            orb_sl = orb_cur_price - orb_atr
+                                        else:
+                                            orb_sl = orb_cur_price + orb_atr
+                                        orb_sl_dist = abs(orb_cur_price - orb_sl)
+                                        if orb_sl_dist <= 0:
+                                            orb_sl_dist = orb_cur_price * 0.005
+
+                                        orb_conf = 70  # Baseline ORB confidence
+                                        # Regime gate applies to ORB too
+                                        if current_regime_dir == "BULLISH" and orb_direction == "SHORT":
+                                            pass
+                                        elif current_regime_dir == "BEARISH" and orb_direction == "LONG":
+                                            pass
+                                        else:
+                                            orb_risk = PAPER_CAPITAL * 0.01
+                                            orb_max_pos = PAPER_CAPITAL * 0.30
+                                            orb_qty = max(1, int(orb_risk / orb_sl_dist))
+                                            orb_pos_val = orb_qty * orb_cur_price
+                                            effective_orb_max = min(orb_max_pos, remaining_capital)
+                                            if orb_pos_val > effective_orb_max:
+                                                orb_qty = max(1, int(effective_orb_max / orb_cur_price))
+                                                orb_pos_val = orb_qty * orb_cur_price
+
+                                            if orb_pos_val >= MIN_POSITION_VALUE:
+                                                db_orb_trade = get_async_session()
+                                                async with db_orb_trade as orb_trade_session:
+                                                    orb_pos = PaperPosition(
+                                                        account_id=1,
+                                                        symbol=symbol,
+                                                        timeframe="1H",
+                                                        direction=orb_direction,
+                                                        quantity=orb_qty,
+                                                        entry_price=orb_cur_price,
+                                                        current_price=orb_cur_price,
+                                                        stop_loss=orb_sl,
+                                                        confidence_score=float(orb_conf),
+                                                        pattern_name="ORB Breakout (1H)",
+                                                        status="OPEN",
+                                                        pnl=0.0,
+                                                        pnl_percent=0.0,
+                                                        slippage_applied=0.05,
+                                                    )
+                                                    orb_trade_session.add(orb_pos)
+                                                    await orb_trade_session.commit()
+                                                scan_result["trades_opened"] += 1
+                                                remaining_capital -= orb_pos_val
+                                                open_positions_snapshot.append({
+                                                    "symbol": symbol, "direction": orb_direction,
+                                                })
+                                                logger.info(
+                                                    "ORB trade: %s %s entry=%.2f sl=%.2f qty=%d invested=%.0f",
+                                                    symbol, orb_direction, orb_cur_price,
+                                                    orb_sl, orb_qty, orb_pos_val,
+                                                )
+                    except Exception as _orb_exc:
+                        logger.debug("ORB check failed for %s: %s", symbol, _orb_exc)
 
             except Exception as e:
                 scan_result["errors"].append(f"{symbol}: {str(e)[:80]}")

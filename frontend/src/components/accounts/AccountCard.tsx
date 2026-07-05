@@ -1,10 +1,12 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
+import api from '@/lib/api'
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import StatusBadge from '@/components/shared/StatusBadge'
 import { formatINR, cn } from '@/lib/utils'
-import type { Account } from '@/lib/types'
+import { API_BASE_URL } from '@/lib/constants'
+import type { Account, AccountFunds } from '@/lib/types'
 
 interface AccountCardProps {
   account: Account
@@ -30,6 +32,18 @@ export default function AccountCard({
   const [toggling, setToggling] = useState(false)
   const [connecting, setConnecting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [funds, setFunds] = useState<AccountFunds | null>(null)
+  const [fundsLoading, setFundsLoading] = useState(false)
+
+  useEffect(() => {
+    if (account.auth_status !== 'connected') return
+    setFundsLoading(true)
+    api
+      .get<AccountFunds>(`${API_BASE_URL}/accounts/${account.id}/funds`)
+      .then((r) => setFunds(r.data))
+      .catch(() => setFunds(null))
+      .finally(() => setFundsLoading(false))
+  }, [account.id, account.auth_status])
 
   async function handleToggle(checked: boolean) {
     setToggling(true)
@@ -74,14 +88,41 @@ export default function AccountCard({
         <StatusBadge status={account.auth_status} />
       </CardHeader>
       <CardContent className="pb-3">
-        <p className="text-xl font-mono font-semibold text-foreground tabular-nums">
-          {formatINR(account.capital_amount)}
-        </p>
-        <div className="flex items-center gap-2 mt-1">
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-muted-foreground">Configured Capital</span>
+            <p className="text-xl font-mono font-semibold text-foreground tabular-nums">
+              {formatINR(account.capital_amount)}
+            </p>
+          </div>
+          {account.auth_status === 'connected' && (
+            <div className="space-y-0.5 pt-1 border-t border-border/40 mt-1">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-muted-foreground">Live Balance (FYERS)</span>
+                <span className="text-sm font-mono font-semibold text-foreground tabular-nums">
+                  {fundsLoading
+                    ? 'Loading...'
+                    : funds !== null
+                      ? formatINR(funds.available_balance)
+                      : '\u2014'}
+                </span>
+              </div>
+              {funds !== null && !fundsLoading && (
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-muted-foreground">Used Margin</span>
+                  <span className="text-xs font-mono text-loss tabular-nums">
+                    {formatINR(funds.used_margin)}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="flex items-center gap-2 mt-2">
           {account.has_totp && account.fyers_id ? (
-            <span className="text-xs text-profit">✓ auto-login ready</span>
+            <span className="text-xs text-profit">&#10003; auto-login ready</span>
           ) : (
-            <span className="text-xs text-amber-400">⚠ TOTP missing — edit to add</span>
+            <span className="text-xs text-amber-400">&#9888; TOTP missing — edit to add</span>
           )}
         </div>
         {actionError && (
