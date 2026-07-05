@@ -97,10 +97,12 @@ class AccountAuthManager:
                     manager._refresh_token = refresh_token
 
                 from fyers_apiv3 import fyersModel as fm
+                # FYERS SDK v3 expects token as "{app_id}:{access_token}"
+                fyers_token = f"{account.fyers_app_id}:{access_token}"
                 manager._fyers_model = fm.FyersModel(
                     client_id=account.fyers_app_id,
                     is_async=False,
-                    token=access_token,
+                    token=fyers_token,
                     log_path="",
                 )
 
