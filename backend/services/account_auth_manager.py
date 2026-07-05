@@ -97,8 +97,14 @@ class AccountAuthManager:
                     manager._refresh_token = refresh_token
 
                 from fyers_apiv3 import fyersModel as fm
-                # FYERS SDK v3 expects token as "{app_id}:{access_token}"
-                fyers_token = f"{account.fyers_app_id}:{access_token}"
+                # FYERS SDK v3 normally expects "{app_id}:{access_token}".
+                # Exception: when the token is a raw JWT from the implicit flow
+                # (data.auth path, starts with "eyJ" and is already complete),
+                # use it as-is — prefixing breaks it.
+                if access_token and access_token.startswith("eyJ"):
+                    fyers_token = access_token  # implicit-flow JWT, no prefix
+                else:
+                    fyers_token = f"{account.fyers_app_id}:{access_token}"
                 manager._fyers_model = fm.FyersModel(
                     client_id=account.fyers_app_id,
                     is_async=False,

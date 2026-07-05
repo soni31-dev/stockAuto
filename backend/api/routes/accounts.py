@@ -302,8 +302,10 @@ async def reconnect_all_accounts(
     from backend.database import get_async_session as _get_session
 
     mgr = get_account_auth_manager()
-    # Include inactive accounts that now have full TOTP credentials — they were
-    # likely just configured and should be auto-activated on first successful auth.
+    # Include inactive accounts that have full TOTP credentials AND have never
+    # been explicitly blocked (auth_status != 'error'/'blocked').
+    # This auto-activates newly-configured accounts on first successful auth,
+    # but skips accounts that were deliberately disabled or have bad credentials.
     result = await db.execute(
         select(Account).where(
             (Account.is_active == True)
@@ -312,6 +314,7 @@ async def reconnect_all_accounts(
                 & (Account.fyers_id != "")
                 & (Account.totp_secret_encrypted != "")
                 & (Account.pin_encrypted != "")
+                & (Account.auth_status == "disconnected")  # never tried yet
             )
         )
     )
