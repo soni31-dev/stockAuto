@@ -97,20 +97,47 @@ class AccountAuthManager:
                     manager._refresh_token = refresh_token
 
                 from fyers_apiv3 import fyersModel as fm
-                # FYERS SDK v3 normally expects "{app_id}:{access_token}".
-                # Exception: when the token is a raw JWT from the implicit flow
-                # (data.auth path, starts with "eyJ" and is already complete),
-                # use it as-is — prefixing breaks it.
-                if access_token and access_token.startswith("eyJ"):
-                    fyers_token = access_token  # implicit-flow JWT, no prefix
-                else:
-                    fyers_token = f"{account.fyers_app_id}:{access_token}"
+                # FYERS SDK v3 expects "{app_id}:{access_token}".
+                # For implicit-flow JWTs (data.auth path), also try prefixed format.
+                fyers_token = f"{account.fyers_app_id}:{access_token}"
                 manager._fyers_model = fm.FyersModel(
                     client_id=account.fyers_app_id,
                     is_async=False,
                     token=fyers_token,
                     log_path="",
                 )
+                # Quick validation: try a lightweight API call to confirm token works
+                try:
+                    _profile = manager._fyers_model.get_profile()
+                    if _profile.get("s") != "ok":
+                        # Try without prefix (some FYERS app types use bare JWT)
+                        logger.warning(
+                            "FYERS token with prefix failed (%s), trying bare JWT",
+                            _profile.get("message", "unknown")
+                        )
+                        manager._fyers_model = fm.FyersModel(
+                            client_id=account.fyers_app_id,
+                            is_async=False,
+                            token=access_token,
+                            log_path="",
+                        )
+                        _profile2 = manager._fyers_model.get_profile()
+                        if _profile2.get("s") != "ok":
+                            logger.error(
+                                "Both token formats rejected by FYERS for %s — "
+                                "data.auth JWT may not be a trading token. "
+                                "Response: %s",
+                                account.account_name, _profile2
+                            )
+                        else:
+                            logger.info(
+                                "FYERS bare JWT works for %s (app may use implicit flow)",
+                                account.account_name
+                            )
+                    else:
+                        logger.info("FYERS prefixed token validated for %s", account.account_name)
+                except Exception as _ve:
+                    logger.warning("Token validation skipped for %s: %s", account.account_name, _ve)
 
                 self._managers[account_id] = manager
                 account.auth_status = "connected"

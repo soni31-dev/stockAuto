@@ -141,12 +141,33 @@ def auto_login(
     # Format 2: explicit authorization_code field in data
     elif resp4.get("data", {}).get("authorization_code"):
         auth_code = resp4["data"]["authorization_code"]
-    # Format 3: data.auth is already a final access_token JWT (sub=access_token).
-    # Some FYERS app types skip the code-exchange step entirely and return the
-    # access_token directly in step 4. Detect by the "eyJ" JWT prefix.
+    # Format 3: data.auth is a JWT. Decode claims to determine token type.
+    # FYERS may return either (a) the actual access_token directly (implicit flow)
+    # or (b) a short-lived auth code in JWT format. We log the claims to diagnose.
     elif resp4.get("data", {}).get("auth", "").startswith("eyJ"):
-        direct_access_token = resp4["data"]["auth"]
-        logger.info("FYERS auto-login step 4: data.auth is final access_token — skipping step 5")
+        jwt_token = resp4["data"]["auth"]
+        try:
+            import base64, json as _json
+            _payload_b64 = jwt_token.split(".")[1]
+            _payload_b64 += "=" * (-len(_payload_b64) % 4)
+            _claims = _json.loads(base64.urlsafe_b64decode(_payload_b64))
+            logger.info(
+                "FYERS auto-login step 4: data.auth JWT claims: sub=%s exp=%s iat=%s",
+                _claims.get("sub"), _claims.get("exp"), _claims.get("iat"),
+            )
+            # sub="access_token" or sub="trading_access_token" → direct use
+            # sub="auth_code" or missing → needs step 5 exchange (use as auth_code)
+            _sub = str(_claims.get("sub", "")).lower()
+            if "access" in _sub:
+                direct_access_token = jwt_token
+                logger.info("FYERS auto-login step 4: JWT sub=%s → use as access_token", _sub)
+            else:
+                # Use as auth_code in step 5
+                auth_code = jwt_token
+                logger.info("FYERS auto-login step 4: JWT sub=%s → use as auth_code in step 5", _sub)
+        except Exception as _e:
+            logger.warning("FYERS auto-login step 4: could not decode JWT: %s — treating as access_token", _e)
+            direct_access_token = jwt_token
     # Format 4: top-level code field (non-empty)
     elif resp4.get("code"):
         auth_code = resp4["code"]

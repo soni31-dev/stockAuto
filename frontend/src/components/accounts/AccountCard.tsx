@@ -34,14 +34,20 @@ export default function AccountCard({
   const [actionError, setActionError] = useState<string | null>(null)
   const [funds, setFunds] = useState<AccountFunds | null>(null)
   const [fundsLoading, setFundsLoading] = useState(false)
+  const [fundsError, setFundsError] = useState(false)
 
   useEffect(() => {
-    if (account.auth_status !== 'connected') return
+    if (account.auth_status !== 'connected') {
+      setFunds(null)
+      setFundsError(false)
+      return
+    }
     setFundsLoading(true)
+    setFundsError(false)
     api
       .get<AccountFunds>(`${API_BASE_URL}/accounts/${account.id}/funds`)
       .then((r) => setFunds(r.data))
-      .catch(() => setFunds(null))
+      .catch(() => { setFunds(null); setFundsError(true) })
       .finally(() => setFundsLoading(false))
   }, [account.id, account.auth_status])
 
@@ -99,15 +105,17 @@ export default function AccountCard({
             <div className="space-y-0.5 pt-1 border-t border-border/40 mt-1">
               <div className="flex items-center justify-between">
                 <span className="text-xs text-muted-foreground">Live Balance (FYERS)</span>
-                <span className="text-sm font-mono font-semibold text-foreground tabular-nums">
+                <span className="text-sm font-mono font-semibold tabular-nums" style={{ color: fundsError ? 'var(--color-muted-foreground)' : 'var(--color-foreground)' }}>
                   {fundsLoading
                     ? 'Loading...'
-                    : funds !== null
-                      ? formatINR(funds.available_balance)
-                      : '\u2014'}
+                    : fundsError
+                      ? 'Unavailable'
+                      : funds !== null
+                        ? formatINR(funds.available_balance)
+                        : '\u2014'}
                 </span>
               </div>
-              {funds !== null && !fundsLoading && (
+              {funds !== null && !fundsLoading && !fundsError && (
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-muted-foreground">Used Margin</span>
                   <span className="text-xs font-mono text-loss tabular-nums">
