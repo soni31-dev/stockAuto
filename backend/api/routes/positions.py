@@ -132,39 +132,25 @@ async def get_positions(
 def _fetch_broker_positions() -> list[PositionResponse]:
     """Fetch open positions from FYERS for all connected accounts."""
     from backend.services.account_auth_manager import get_account_auth_manager
-    from backend.models.account import Account as AccountModel
 
     mgr = get_account_auth_manager()
     positions = []
 
-    # If no managers in this worker, try to create them from DB tokens
+    # No lazy re-authentication here on purpose.
+    #
+    # This used to run authenticate_account() via asyncio.run() on a worker
+    # thread when no manager was registered. Two problems: it drove a full TOTP
+    # broker login from a read path hit on every dashboard poll and every
+    # WebSocket tick (a rate-limit hazard), and it used the module-global async
+    # engine from a second event loop, which corrupted the shared asyncpg pool
+    # ("attached to a different loop", then InternalClientError on unrelated
+    # queries).
+    #
+    # Authentication belongs to startup and the explicit reconnect endpoint. If
+    # nothing is authenticated we simply report no broker positions.
     if not mgr.authenticated_account_ids:
-        try:
-            import asyncio
-            from backend.database import get_async_session
-
-            async def _quick_auth():
-                db = get_async_session()
-                async with db as session:
-                    result = await session.execute(
-                        select(AccountModel).where(
-                            AccountModel.is_active == True,
-                            AccountModel.auth_status == "connected",
-                        )
-                    )
-                    for acct in result.scalars().all():
-                        await mgr.authenticate_account(str(acct.id), session)
-
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # We're inside an async context — use a new task
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor() as pool:
-                    pool.submit(lambda: asyncio.run(_quick_auth())).result(timeout=15)
-            else:
-                asyncio.run(_quick_auth())
-        except Exception as e:
-            logger.warning("Quick auth for broker positions failed: %s", e)
+        logger.debug("No authenticated accounts — skipping broker position fetch")
+        return positions
 
     for account_id in (mgr.authenticated_account_ids or []):
         fyers_model = mgr._managers.get(account_id)
