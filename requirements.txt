@@ -37,6 +37,9 @@ fyers-apiv3==3.1.11          # FYERS API v3 SDK (primary broker)
 
 # HTTP & WebSocket
 aiohttp==3.9.3               # Async HTTP client/server
+Brotli==1.1.0                # aiohttp cannot decode Content-Encoding: br
+                             # without it, and NSE serves the FII/DII API
+                             # brotli-compressed — the request fails outright
 websockets==16.0             # WebSocket client for broker APIs
 
 # API Framework (for dashboard backend)
