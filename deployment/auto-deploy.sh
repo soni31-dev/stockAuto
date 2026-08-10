@@ -45,21 +45,41 @@ fi
 # column was added in migration 047, the ORM expected it, and every query
 # against Position failed until it was applied by hand.
 #
-# Migrations are numbered, idempotent (IF NOT EXISTS) and safe to re-run, so
-# applying all of them on every deploy is cheap and keeps the DB converged.
+# Each migration is applied exactly once and recorded in schema_migrations.
+# Do NOT re-run the whole directory every deploy: despite what the migrations
+# README claims, the older files are not all idempotent (009 re-adds a CHECK
+# constraint, 037/038 target long-renamed columns), so a blanket re-run fails
+# and would block every future deploy.
 if ls "$MIGRATIONS_DIR"/*.sql >/dev/null 2>&1; then
     echo "[$(date)] Applying migrations from $MIGRATIONS_DIR" >> $LOG_FILE
+
+    sudo -u postgres psql -d "$DB_NAME" -q -c "
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            filename   TEXT PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );" >> $LOG_FILE 2>&1
+
     MIGRATION_FAILED=0
     for f in $(ls "$MIGRATIONS_DIR"/*.sql | sort); do
+        base=$(basename "$f")
+        already=$(sudo -u postgres psql -d "$DB_NAME" -tAc \
+            "SELECT 1 FROM schema_migrations WHERE filename = '$base';")
+        if [ "$already" = "1" ]; then
+            continue
+        fi
         if sudo -u postgres psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -f "$f" \
             >> $LOG_FILE 2>&1; then
-            echo "[$(date)]   ok   $(basename "$f")" >> $LOG_FILE
+            sudo -u postgres psql -d "$DB_NAME" -q -c \
+                "INSERT INTO schema_migrations (filename) VALUES ('$base')
+                 ON CONFLICT DO NOTHING;" >> $LOG_FILE 2>&1
+            echo "[$(date)]   applied $base" >> $LOG_FILE
         else
-            echo "[$(date)]   FAIL $(basename "$f")" >> $LOG_FILE
+            echo "[$(date)]   FAILED  $base" >> $LOG_FILE
             MIGRATION_FAILED=1
             break
         fi
     done
+
     if [ "$MIGRATION_FAILED" = "1" ]; then
         echo "[$(date)] Deploy ABORTED - migration failed, service left running on old code" >> $LOG_FILE
         echo "Deploy failed: migration error (see $LOG_FILE)" >&2
