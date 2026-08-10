@@ -237,29 +237,66 @@ export interface EquityCurvePoint {
   capital: number
 }
 
-export interface BacktestResults {
-  // API returns nested structure with 'overall', 'per_pattern', etc.
-  overall?: Record<string, any>
-  per_pattern?: Record<string, any>
-  per_timeframe?: Record<string, any>
-  by_pattern?: Record<string, any>
-  by_symbol?: Record<string, any>
-  equity_curve?: EquityCurvePoint[]
-  // Legacy flat fields (kept for backward compat)
+/** One account's result from POST /accounts/reconnect-all. */
+export interface ReconnectOutcome {
+  account_id: string
+  account_name: string
+  success: boolean
+  has_totp: boolean
+  auto_activated: boolean
+  error: string | null
+}
+
+/** Summary returned by the paper-trading scan endpoint. */
+export interface PaperScanResult {
+  symbols_scanned?: number
+  patterns_found?: number
+  trades_opened?: number
+  trades_skipped?: number
+  skipped_reasons?: string[]
+  positions_updated?: number
+  positions_closed?: number
+  errors?: string[]
+}
+
+/** Headline metrics — returned nested under `overall` or flat at the top level. */
+export interface BacktestOverallStats {
   total_trades?: number
   winning_trades?: number
   losing_trades?: number
   win_rate?: number
   total_pnl?: number
   avg_pnl?: number
+  avg_pnl_per_trade?: number
+  max_drawdown?: number
   max_drawdown_pct?: number
   max_drawdown_amount?: number
   sharpe_ratio?: number
   max_consecutive_wins?: number
   max_consecutive_losses?: number
+}
+
+/** One row of a per-pattern / per-symbol / per-timeframe breakdown. Field names
+ *  vary across backend versions, hence the several optional aliases. */
+export interface BacktestStatBucket {
+  total_trades?: number
+  trades?: number
+  win_rate?: number
+  avg_pnl?: number
+  avg_pnl_per_trade?: number
+  total_pnl?: number
+}
+
+export interface BacktestResults extends BacktestOverallStats {
+  // API returns nested structure with 'overall', 'per_pattern', etc.
+  overall?: BacktestOverallStats
+  per_pattern?: Record<string, BacktestStatBucket>
+  per_timeframe?: Record<string, BacktestStatBucket>
+  by_pattern?: Record<string, BacktestStatBucket>
+  by_symbol?: Record<string, BacktestStatBucket>
+  equity_curve?: EquityCurvePoint[]
   pattern_stats?: PatternStats[]
   symbol_stats?: SymbolStats[]
-  [key: string]: any
 }
 
 export interface BacktestJob {

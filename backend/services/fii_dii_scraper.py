@@ -194,11 +194,19 @@ class FIIDIIScraper:
             before_sleep=before_sleep_log(logger, logging.INFO),
         )
         async def _do_fetch() -> list[dict]:
-            # Step 1: Get session cookies
+            # Step 1: Prime the session with NSE's cookies.
+            #
+            # NSE's bot protection answers 403 to this request from datacenter
+            # IPs, but it still issues the Set-Cookie headers the API needs.
+            # Treating a non-200 here as fatal aborted every run before the API
+            # was ever tried — which is why no FII/DII data was ever collected.
+            # The API response below is the only status that actually matters.
             async with session.get("https://www.nseindia.com/") as resp:
                 if resp.status != 200:
-                    raise aiohttp.ClientError(
-                        f"NSE homepage returned status {resp.status}"
+                    logger.debug(
+                        "NSE homepage returned %s (cookies still set) — "
+                        "continuing to API",
+                        resp.status,
                     )
 
             # Step 2: Fetch API data with cookies
@@ -207,7 +215,7 @@ class FIIDIIScraper:
                     raise aiohttp.ClientError(
                         f"NSE API returned status {resp.status}"
                     )
-                return await resp.json()
+                return await resp.json(content_type=None)
 
         return await _do_fetch()
 

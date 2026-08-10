@@ -22,7 +22,7 @@ router = APIRouter(prefix="/deployment", tags=["deployment"])
 
 @router.get("/{account_id}/status")
 async def deployment_status(
-    account_id: int,
+    account_id: str,
     username: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -33,7 +33,7 @@ async def deployment_status(
 
 @router.post("/{account_id}/advance")
 async def advance_deployment(
-    account_id: int,
+    account_id: str,
     username: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -50,7 +50,7 @@ async def advance_deployment(
 
 @router.post("/{account_id}/revert")
 async def revert_deployment(
-    account_id: int,
+    account_id: str,
     username: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):

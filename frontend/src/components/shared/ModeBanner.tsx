@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import api from '@/lib/api'
+import type { ConfigParameter } from '@/lib/types'
 
 interface ModeStatus {
   live_trading_enabled: boolean
@@ -19,14 +20,16 @@ export default function ModeBanner() {
 
   const fetchStatus = async () => {
     try {
-      const res = await api.get('/api/v1/config')
+      const res = await api.get<{ categories?: Record<string, ConfigParameter[]> }>(
+        '/api/v1/config'
+      )
       const cats = res.data?.categories ?? {}
       const liveParams = cats.live_trading ?? []
       const paperParams = cats.paper_trading ?? []
       const getLive = (name: string): string | undefined =>
-        liveParams.find((p: any) => p.parameter_name === name)?.parameter_value
+        liveParams.find((p: ConfigParameter) => p.parameter_name === name)?.parameter_value
       const getPaper = (name: string): string | undefined =>
-        paperParams.find((p: any) => p.parameter_name === name)?.parameter_value
+        paperParams.find((p: ConfigParameter) => p.parameter_name === name)?.parameter_value
       setStatus({
         live_trading_enabled: getLive('live_trading_enabled') === 'true',
         live_max_position_value: parseFloat(getLive('live_max_position_value') ?? '0'),

@@ -1,67 +1,72 @@
 # Stock Automation Trading System - Python Dependencies
-# Generated: 2026-03-07
-# Python 3.11+ required
+# Regenerated: 2026-08-10 from the versions actually running in production.
+#
+# The previous pins had drifted years behind the deployed venv (FastAPI 0.108
+# vs 0.135, pandas 2.1 vs 3.0, cryptography 41 vs 46). Because auto-deploy.sh
+# only runs `pip install -r requirements.txt` when this file changes, editing
+# it would have silently rolled production back onto untested versions.
+# Keep these pins in step with the server — verify with `pip freeze` there.
+#
+# Production runs Python 3.12.
 
 # Database
-asyncpg==0.29.0              # Async PostgreSQL driver
-SQLAlchemy[asyncio]==2.0.23  # ORM with async support
-alembic==1.13.1              # Database migrations
+asyncpg==0.31.0              # Async PostgreSQL driver
+SQLAlchemy[asyncio]==2.0.48  # ORM with async support
+alembic==1.18.4              # Installed, but migrations are hand-applied SQL
+                             # under database/schemas/migrations/
 
 # Security & Encryption
-cryptography==41.0.7         # Fernet encryption for credentials
+cryptography==46.0.5         # Fernet encryption for credentials
 passlib[bcrypt]==1.7.4       # Password hashing with bcrypt
-python-dotenv==1.0.0         # Environment variable management
+bcrypt==4.0.1                # Pinned: passlib reads bcrypt.__about__, which
+                             # bcrypt 4.1+ removed (noisy traceback on boot)
+python-dotenv==1.2.2         # Environment variable management
 
 # Data Validation
-pydantic==2.5.3              # Data validation and settings
-pydantic-settings==2.1.0     # Settings management
+pydantic==2.12.5             # Data validation and settings
+pydantic-settings==2.13.1    # Settings management
 
 # Redis (Caching)
-redis[hiredis]==5.0.1        # Redis client with hiredis C parser
+redis[hiredis]==7.3.0        # Redis client with hiredis C parser
 
 # Broker SDKs
-fyers-apiv3>=3.0.0           # FYERS API v3 SDK (primary broker)
-kiteconnect>=4.0.0           # Zerodha Kite Connect SDK (failover broker)
+fyers-apiv3==3.1.11          # FYERS API v3 SDK (primary broker)
+# kiteconnect — Zerodha failover. Deliberately NOT installed in production;
+# zerodha_client.py imports it lazily and raises a clean AuthenticationError
+# when absent. Install it only if you intend to enable the failover broker.
 
 # HTTP & WebSocket
-aiohttp==3.9.1               # Async HTTP client/server
-websockets==12.0             # WebSocket client for broker APIs
+aiohttp==3.9.3               # Async HTTP client/server
+websockets==16.0             # WebSocket client for broker APIs
 
 # API Framework (for dashboard backend)
-fastapi==0.108.0             # Modern async web framework
-uvicorn[standard]==0.25.0    # ASGI server
-python-multipart==0.0.6      # Form data parsing
-pyjwt==2.8.0                 # JWT authentication
+fastapi==0.135.1             # Modern async web framework
+uvicorn[standard]==0.42.0    # ASGI server
+python-multipart==0.0.22     # Form data parsing
+pyjwt==2.12.1                # JWT authentication
 
 # Data Processing
-pandas==2.1.4                # Time series and data analysis
-numpy==1.26.2                # Numerical computing
-pytz==2023.3                 # Timezone handling
+pandas==3.0.1                # Time series and data analysis
+numpy==2.4.3                 # Numerical computing
+pytz==2026.1.post1           # Timezone handling
 
 # Logging & Monitoring
-structlog==23.3.0            # Structured logging
-python-json-logger==2.0.7    # JSON log formatting
+structlog==25.5.0            # Structured logging
+python-json-logger==4.0.0    # JSON log formatting
 
 # Alerting
-python-telegram-bot==20.7    # Telegram bot API
-discord-webhook==1.3.0       # Discord webhooks
-
-# Testing
-pytest==7.4.3                # Testing framework
-pytest-asyncio==0.21.1       # Async test support
-pytest-cov==4.1.0            # Coverage reporting
-pytest-mock==3.12.0          # Mocking support
-httpx==0.25.2                # HTTP client for testing
-
-# Development Tools
-black==23.12.1               # Code formatter
-flake8==6.1.0                # Linter
-mypy==1.7.1                  # Type checker
-isort==5.13.2                # Import sorter
+python-telegram-bot==22.7    # Telegram bot API
+discord-webhook==1.4.1       # Discord webhooks
 
 # Utilities
-click==8.1.7                 # CLI framework
-python-dateutil==2.8.2       # Date utilities
-tenacity==8.2.3              # Retry logic
-apscheduler>=3.10.0          # Task scheduling for trading orchestrator
-pyotp>=2.9.0
+click==8.3.1                 # CLI framework
+python-dateutil==2.9.0.post0 # Date utilities
+tenacity==9.1.4              # Retry logic
+apscheduler==3.11.2          # Task scheduling for trading orchestrator
+pyotp==2.9.0                 # TOTP codes for FYERS auto-login
+
+# ---------------------------------------------------------------------------
+# Development / test only — not installed on the production server.
+# Install with: pip install -r requirements-dev.txt
+# ---------------------------------------------------------------------------
+httpx==0.28.1                # HTTP client (used by tests and TestClient)

@@ -39,9 +39,6 @@ export function useWebSocket<T>({
   const urlRef = useRef(url)
   const tokenRef = useRef(token)
   const fallbackRef = useRef(fallbackRestUrl)
-  urlRef.current = url
-  tokenRef.current = token
-  fallbackRef.current = fallbackRestUrl
 
   const cleanup = useCallback(() => {
     if (wsRef.current) {
@@ -77,6 +74,10 @@ export function useWebSocket<T>({
     poll()
     pollTimerRef.current = setInterval(poll, POLL_INTERVAL)
   }, [])
+
+  // Holds the latest connect() so the reconnect timer can call it without
+  // referencing connect inside its own initializer.
+  const connectRef = useRef<() => void>(() => {})
 
   const connect = useCallback(() => {
     const currentToken = tokenRef.current
@@ -114,7 +115,7 @@ export function useWebSocket<T>({
         )
         reconnectAttemptsRef.current++
         setStatus('disconnected')
-        reconnectTimerRef.current = setTimeout(connect, delay)
+        reconnectTimerRef.current = setTimeout(() => connectRef.current(), delay)
       } else {
         startPolling()
       }
@@ -125,8 +126,19 @@ export function useWebSocket<T>({
     }
   }, [enabled, cleanup, startPolling])
 
+  // Refs must be written after render, not during it.
+  useEffect(() => {
+    urlRef.current = url
+    tokenRef.current = token
+    fallbackRef.current = fallbackRestUrl
+    connectRef.current = connect
+  })
+
   useEffect(() => {
     if (token && enabled) {
+      // Opening the socket on mount is the point of this hook; connect() marks
+      // the status 'connecting', which is a deliberate one-off render.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       connect()
     }
     return cleanup

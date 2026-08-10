@@ -125,7 +125,7 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
                       </tr>
                     </thead>
                     <tbody>
-                      {Object.entries(perPattern).map(([pattern, ps]: [string, any]) => (
+                      {Object.entries(perPattern).map(([pattern, ps]) => (
                         <tr key={pattern} className="border-b border-border/50 hover:bg-muted/50">
                           <td className="py-1.5 px-2">{pattern}</td>
                           <td className="text-right py-1.5 px-2">{ps.total_trades ?? ps.trades ?? 0}</td>
@@ -163,7 +163,7 @@ export default function BacktestResults({ job }: BacktestResultsProps) {
                       </tr>
                     </thead>
                     <tbody>
-                      {Object.entries(perSymbol).map(([symbol, ss]: [string, any]) => (
+                      {Object.entries(perSymbol).map(([symbol, ss]) => (
                         <tr key={symbol} className="border-b border-border/50 hover:bg-muted/50">
                           <td className="py-1.5 px-2 font-mono">{symbol}</td>
                           <td className="text-right py-1.5 px-2">{ss.total_trades ?? ss.trades ?? 0}</td>

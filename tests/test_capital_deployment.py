@@ -45,7 +45,7 @@ class TestPhaseConfiguration:
 class TestDeploymentStatus:
     def test_to_dict(self):
         status = DeploymentStatus(
-            account_id=1,
+            account_id="fba468a9-9f2a-4a90-9828-b801e7d4d592",
             current_phase=2,
             capital_pct=40.0,
             max_positions=2,
@@ -57,7 +57,7 @@ class TestDeploymentStatus:
             days_in_phase=14,
         )
         d = status.to_dict()
-        assert d["account_id"] == 1
+        assert d["account_id"] == "fba468a9-9f2a-4a90-9828-b801e7d4d592"
         assert d["current_phase"] == 2
         assert d["capital_pct"] == 40.0
         assert d["can_advance"] is True
@@ -65,7 +65,7 @@ class TestDeploymentStatus:
 
     def test_cannot_advance_at_phase_4(self):
         status = DeploymentStatus(
-            account_id=1,
+            account_id="fba468a9-9f2a-4a90-9828-b801e7d4d592",
             current_phase=4,
             capital_pct=100.0,
             max_positions=3,

@@ -256,6 +256,39 @@ class TestFIIDIIScraperFetch:
         assert result.dii_net_cr == Decimal("-358.02")
 
     @pytest.mark.asyncio
+    async def test_homepage_403_still_fetches_api(self):
+        """A 403 on the NSE homepage must not abort the fetch.
+
+        Regression: NSE bot-blocks the homepage from datacenter IPs but still
+        returns the Set-Cookie headers the API needs. Treating that 403 as
+        fatal meant the API was never called and no FII/DII data was ever
+        collected in production.
+        """
+        from backend.services.fii_dii_scraper import FIIDIIScraper, FIIDIIScraperConfig
+
+        config = FIIDIIScraperConfig(
+            enabled=True, fetch_time="19:00", timeout_seconds=30,
+            retry_attempts=1, data_source_url="https://www.nseindia.com/api/fiidiiTradeReact",
+        )
+        scraper = FIIDIIScraper(config)
+
+        mock_session = AsyncMock()
+        mock_homepage_resp = _make_async_cm(AsyncMock(status=403))  # bot-blocked
+        mock_api_resp = _make_async_cm(AsyncMock(status=200))
+        mock_api_resp.json = AsyncMock(return_value=self.SAMPLE_RESPONSE)
+
+        mock_session.get = MagicMock(side_effect=[mock_homepage_resp, mock_api_resp])
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("aiohttp.ClientSession", return_value=mock_session):
+            result = await scraper.fetch_fii_dii(date(2026, 3, 11))
+
+        assert result.success is True
+        assert result.fii_net_cr == Decimal("1111.11")
+        assert mock_session.get.call_count == 2  # homepage AND api were called
+
+    @pytest.mark.asyncio
     async def test_negative_net_values(self):
         from backend.services.fii_dii_scraper import FIIDIIScraper, FIIDIIScraperConfig
 

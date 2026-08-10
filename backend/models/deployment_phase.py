@@ -3,7 +3,8 @@
 Story 17.3: Gradual Capital Deployment (20%->40%->70%->100%)
 """
 
-from sqlalchemy import Boolean, Date, DateTime, Double, Integer, String, func
+from sqlalchemy import Boolean, Date, DateTime, Double, ForeignKey, Integer, String, func
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.models.base import Base
@@ -13,7 +14,14 @@ class DeploymentPhase(Base):
     __tablename__ = "deployment_phases"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    account_id: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    # UUID, matching accounts.id — see migration 049. This was INTEGER, which
+    # made every /deployment/{account_id} call 422 on the real account UUID.
+    account_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
     current_phase: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     capital_pct: Mapped[float] = mapped_column(Double, nullable=False, default=20.0)
     max_positions: Mapped[int] = mapped_column(Integer, nullable=False, default=1)

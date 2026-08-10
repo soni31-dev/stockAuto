@@ -13,7 +13,10 @@ sessions are not included since they are special evening sessions.
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -38,22 +41,48 @@ NSE_HOLIDAYS_2026: frozenset[date] = frozenset({
 })
 
 
-# 2027 holidays — placeholder. Replace once NSE publishes.
+# 2027 holidays — NOT YET PUBLISHED by NSE at the time of writing.
+#
+# Deliberately left empty rather than guessed: a wrong entry makes the system
+# trade on a closed exchange (orders rejected) or sit out a real session. Fill
+# this from NSE's official calendar once released, then add 2027 to
+# _YEARS_WITH_HOLIDAY_DATA below.
 NSE_HOLIDAYS_2027: frozenset[date] = frozenset()
+
+# Years whose holiday list has actually been populated and reviewed.
+_YEARS_WITH_HOLIDAY_DATA: frozenset[int] = frozenset({2026})
+
+_HOLIDAYS_BY_YEAR: dict[int, frozenset[date]] = {
+    2026: NSE_HOLIDAYS_2026,
+    2027: NSE_HOLIDAYS_2027,
+}
+
+
+def has_holiday_data(year: int) -> bool:
+    """Return True if a reviewed NSE holiday list exists for this year.
+
+    When False, is_trading_day() falls back to weekend-only detection and will
+    treat exchange holidays as trading days.
+    """
+    return year in _YEARS_WITH_HOLIDAY_DATA
 
 
 def _holiday_set_for_year(year: int) -> frozenset[date]:
     """Return the holiday set for the requested year.
 
-    Returns an empty frozenset for years without a maintained list — caller
-    will fall back to weekend-only detection. Log a warning so operators
-    notice missing data.
+    Returns an empty frozenset for years without a maintained list — the caller
+    then falls back to weekend-only detection, so warn loudly: silently
+    treating every holiday as a trading day is how bad orders get placed.
     """
-    if year == 2026:
-        return NSE_HOLIDAYS_2026
-    if year == 2027:
-        return NSE_HOLIDAYS_2027
-    return frozenset()
+    if not has_holiday_data(year):
+        logger.warning(
+            "No reviewed NSE holiday list for %d — falling back to weekend-only "
+            "detection. Exchange holidays will be treated as trading days until "
+            "NSE_HOLIDAYS_%d is populated in backend/core/market_calendar.py",
+            year, year,
+        )
+        return frozenset()
+    return _HOLIDAYS_BY_YEAR.get(year, frozenset())
 
 
 def is_trading_day(d: date | datetime) -> bool:

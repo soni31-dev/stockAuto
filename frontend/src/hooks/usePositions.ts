@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { useAuth } from '@/hooks/useAuth'
 import { useWebSocket, type ConnectionStatus } from '@/hooks/useWebSocket'
 import type { Position, PositionsWebSocketMessage } from '@/lib/types'
@@ -10,7 +10,6 @@ export interface PnlFlash {
 
 export function usePositions() {
   const { token } = useAuth()
-  const [positions, setPositions] = useState<Position[]>([])
   const [pnlFlashes, setPnlFlashes] = useState<PnlFlash>({})
   const prevPnlRef = useRef<Record<number, number | null>>({})
 
@@ -19,6 +18,10 @@ export function usePositions() {
     token,
     fallbackRestUrl: `${API_BASE_URL}/positions`,
   })
+
+  // Positions are pure derived state — mirroring them into useState inside an
+  // effect would cost an extra render pass on every WebSocket frame.
+  const positions = useMemo<Position[]>(() => data?.positions ?? [], [data])
 
   useEffect(() => {
     if (!data?.positions) return
@@ -41,12 +44,15 @@ export function usePositions() {
       prevPnlRef.current[pos.id] = currentPnl
     }
 
-    setPositions(newPositions)
-
     if (Object.keys(flashes).length > 0) {
-      setPnlFlashes(flashes)
+      // Paint the flash on the next frame rather than synchronously here —
+      // it is a purely visual cue and must not force an extra render pass.
+      const frame = requestAnimationFrame(() => setPnlFlashes(flashes))
       const timer = setTimeout(() => setPnlFlashes({}), 500)
-      return () => clearTimeout(timer)
+      return () => {
+        cancelAnimationFrame(frame)
+        clearTimeout(timer)
+      }
     }
   }, [data])
 

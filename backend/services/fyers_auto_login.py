@@ -32,6 +32,19 @@ class FyersAutoLoginError(Exception):
         super().__init__(f"Auto-login failed at {step}: {message}")
 
 
+def _decode_jwt_claims(token: str) -> dict:
+    """Best-effort decode of a JWT payload. Returns {} if it is not a JWT."""
+    try:
+        import base64
+        import json as _json
+
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return _json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:  # noqa: BLE001 — diagnostics only, never fatal
+        return {}
+
+
 def auto_login(
     fyers_id: str,
     totp_secret: str,
@@ -131,7 +144,6 @@ def auto_login(
         raise FyersAutoLoginError("get_auth_code", resp4.get("message", str(resp4)))
 
     auth_code = ""
-    direct_access_token = None
 
     # Format 1: response contains a redirect URL with auth_code= query param
     if "auth_code=" in resp4.get("Url", ""):
@@ -141,40 +153,28 @@ def auto_login(
     # Format 2: explicit authorization_code field in data
     elif resp4.get("data", {}).get("authorization_code"):
         auth_code = resp4["data"]["authorization_code"]
-    # Format 3: data.auth is a JWT. Decode claims to determine token type.
-    # FYERS may return either (a) the actual access_token directly (implicit flow)
-    # or (b) a short-lived auth code in JWT format. We log the claims to diagnose.
+    # Format 3: data.auth is a JWT authorisation grant.
+    #
+    # Do NOT be fooled by its sub claim: FYERS issues this JWT with
+    # sub="access_token" even though it is only a ~5-minute grant carrying an
+    # at_hash (an OpenID ID-token marker) and the app's permission scopes. Used
+    # directly as a bearer token every FYERS endpoint rejects it with -16
+    # "Could not authenticate the user", which is silent — the scheduler keeps
+    # running and simply never sees any market data. It must go through the
+    # step-5 exchange to become a real trading token.
     elif resp4.get("data", {}).get("auth", "").startswith("eyJ"):
         jwt_token = resp4["data"]["auth"]
-        try:
-            import base64, json as _json
-            _payload_b64 = jwt_token.split(".")[1]
-            _payload_b64 += "=" * (-len(_payload_b64) % 4)
-            _claims = _json.loads(base64.urlsafe_b64decode(_payload_b64))
-            logger.info(
-                "FYERS auto-login step 4: data.auth JWT claims: sub=%s exp=%s iat=%s",
-                _claims.get("sub"), _claims.get("exp"), _claims.get("iat"),
-            )
-            # sub="access_token" or sub="trading_access_token" → direct use
-            # sub="auth_code" or missing → needs step 5 exchange (use as auth_code)
-            _sub = str(_claims.get("sub", "")).lower()
-            if "access" in _sub:
-                direct_access_token = jwt_token
-                logger.info("FYERS auto-login step 4: JWT sub=%s → use as access_token", _sub)
-            else:
-                # Use as auth_code in step 5
-                auth_code = jwt_token
-                logger.info("FYERS auto-login step 4: JWT sub=%s → use as auth_code in step 5", _sub)
-        except Exception as _e:
-            logger.warning("FYERS auto-login step 4: could not decode JWT: %s — treating as access_token", _e)
-            direct_access_token = jwt_token
+        auth_code = jwt_token
+        _claims = _decode_jwt_claims(jwt_token)
+        logger.info(
+            "FYERS auto-login step 4: grant JWT sub=%s lifetime=%ss permissions=%s",
+            _claims.get("sub"),
+            (_claims.get("exp", 0) - _claims.get("iat", 0)) or "unknown",
+            resp4.get("data", {}).get("permissions"),
+        )
     # Format 4: top-level code field (non-empty)
     elif resp4.get("code"):
         auth_code = resp4["code"]
-
-    if direct_access_token:
-        logger.info("FYERS auto-login complete: access_token from step 4 (no exchange needed)")
-        return {"s": "ok", "access_token": direct_access_token, "refresh_token": ""}
 
     if not auth_code:
         raise FyersAutoLoginError(
@@ -202,6 +202,18 @@ def auto_login(
             if isinstance(token_response, dict)
             else str(token_response)
         )
+        # -437 means FYERS would not turn the grant into a token. In practice
+        # that is the app not having been consented to for this account: the
+        # TOTP flow can log in, but only a one-time browser authorisation can
+        # approve the app's permission scopes. Say so instead of failing blank.
+        if "invalid auth code" in error_msg.lower() or "-437" in error_msg:
+            raise FyersAutoLoginError(
+                "generate_token",
+                f"{error_msg} — FYERS refused to exchange the grant. This "
+                f"usually means app {app_id} has not been authorised for this "
+                f"account yet. Connect once via the browser OAuth flow "
+                f"(Accounts → Connect), after which TOTP auto-login works.",
+            )
         raise FyersAutoLoginError("generate_token", error_msg)
 
     logger.info("FYERS auto-login complete: got access_token")

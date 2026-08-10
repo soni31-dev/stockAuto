@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Algorithmic trading system for Indian stock markets (NSE/BSE). FastAPI backend with React/TypeScript frontend, PostgreSQL database, and multi-broker support (FYERS primary, Zerodha failover).
+Algorithmic intraday trading system for Indian stock markets (NSE/BSE). FastAPI backend with React/TypeScript frontend, PostgreSQL database, and multi-broker support (FYERS primary, Zerodha failover). All market logic runs in IST (UTC+5:30).
 
 ## Commands
 
@@ -12,77 +12,110 @@ Algorithmic trading system for Indian stock markets (NSE/BSE). FastAPI backend w
 ```bash
 # Run dev server (from repo root)
 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
-
-# Run as module (alternative)
-python -m uvicorn backend.main:app --reload --port 8000
 ```
 
 ### Frontend
 ```bash
 cd frontend
 npm run dev       # Dev server on port 3000 (proxies /api and /ws to :8000)
-npm run build     # TypeScript check + Vite build
+npm run build     # tsc -b + Vite build
 npm run lint      # ESLint
 ```
 
 ### Tests
 ```bash
 pytest tests/ -v                        # All tests
-pytest tests/test_database.py -v        # Single file
+pytest tests/test_risk_manager.py -v    # Single file
+pytest tests/test_risk_manager.py::TestPositionSizing::test_caps_at_limit -v  # Single test
 pytest -m "not broker_api"              # Skip live broker API tests
-pytest --cov=src --cov-report=html      # With coverage
+pytest --cov=backend --cov-report=html  # With coverage (NOT --cov=src; pytest.ini's
+                                        # coverage source=src is stale — code is in backend/)
 ```
 
-Test markers: `unit`, `integration`, `e2e`, `slow`, `database`, `redis`, `broker_api`
+- `asyncio_mode = auto` in `pytest.ini` — async tests need no `@pytest.mark.asyncio`.
+- Many tests hit a real PostgreSQL instance. `tests/conftest.py` loads `config/.env` if present, else falls back to `localhost:5432/stock_automation`. Tests marked `database` / `broker_api` will fail without those services.
+- Markers: `unit`, `integration`, `e2e`, `slow`, `database`, `redis`, `broker_api`.
 
-### Python Linting (tools in requirements.txt)
+### E2E (Playwright)
 ```bash
-black backend/        # Format
-flake8 backend/       # Lint
-mypy backend/         # Type check
-isort backend/        # Sort imports
+cd frontend && npx playwright test e2e/full-system.spec.ts
+```
+⚠️ `frontend/playwright.config.ts` sets `baseURL` to the **production** host (`stockauto.duckdns.org`), not localhost. Override with `--config` or `PLAYWRIGHT_BASE_URL` before running against a dev server.
+
+### Python Linting
+```bash
+black backend/ ; flake8 backend/ ; mypy backend/ ; isort backend/
 ```
 
 ## Architecture
 
-### Backend (`backend/`)
-- **Entry point:** `backend/main.py` — FastAPI app with lifespan manager that auto-authenticates all active broker accounts on startup
-- **API routes:** `backend/api/routes/` — All mounted under `/api/v1` prefix. Health check at `/health` (root level)
-- **Core trading:** `backend/core/` — Pattern detection (38+ patterns), confidence scoring (6 dimensions), risk management, ORB breakout detection, market regime analysis, FII/DII bias, exit strategies
-- **Services:** `backend/services/` — Broker clients (`fyers_client.py`, `zerodha_client.py`), auto-login (`fyers_auto_login.py`), WebSocket managers, notification service
-- **Models:** `backend/models/` — SQLAlchemy 2.0 async ORM models
-- **Schemas:** `backend/schemas/` — Pydantic v2 request/response schemas
-- **Database:** `backend/database.py` — Async session factory using asyncpg
+### Request/startup flow (`backend/main.py`)
+The lifespan manager performs an ordered startup, guarded by an `fcntl` lock on `/tmp/stock_automation_startup.lock` so only one uvicorn worker runs it:
+1. Auto-authenticate every `Account` where `is_active` — failures are per-account and non-fatal.
+2. Seed `system_config` defaults if the table is empty (`backend/utils/seed_config.py`).
+3. Crash recovery — reconcile DB positions against the broker (`core/crash_recovery.py`).
+4. Build the `TradingOrchestrator`, restore kill-switch state from DB, and wire callbacks.
 
-### Frontend (`frontend/`)
-- **Stack:** React 19 + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui
-- **Path alias:** `@/` maps to `frontend/src/`
-- **Auth:** JWT stored in localStorage, `AuthContext` provider, `ProtectedRoute` wrapper
-- **API client:** Axios with proxy — Vite dev server proxies `/api` to backend at `:8000`
-- **WebSocket:** `/ws` endpoint for real-time dashboard updates (also proxied)
+Routes mount under `/api/v1`; `/health` and `/ws` are at root level.
+
+### The trading pipeline
+`core/trading_orchestrator.py` is an APScheduler-driven loop, but it **does not contain the scan itself**. It delegates via injected callbacks that `main.py` wires to functions in `backend/api/routes/paper_trading.py`:
+
+| Orchestrator hook | Implementation |
+|---|---|
+| `set_run_live_scan` | `_execute_paper_scan` |
+| `set_auto_square_off` | `_execute_auto_squareoff` |
+| `set_run_stock_selection` | `_execute_stock_selection` |
+| `set_run_regime_check` | `_execute_regime_check` |
+| `set_run_fii_dii` | `_execute_fii_dii_scrape` |
+
+So when tracing "what happens on a scan," start at `_execute_paper_scan` in the route module, not in `core/`.
+
+Daily schedule (IST): 9:10 stock selection → 9:15 WS subscribe → 9:15–9:45 ORB capture → regime check every 15 min → full scan on each candle close → continuous exit monitoring → 15:00 new-entry cutoff (hardcoded in `_execute_paper_scan`, independent of the configurable time filter) → 15:20 auto square-off → 19:00 FII/DII scrape.
+
+Per-candidate path: pattern detection → regime filter → 6-dimension scoring → risk check → (live only) preflight → order.
+
+### Confidence scoring
+`core/dimension_integration_engine.py` is the **sole trade-gating engine**: a 100-point score from Order Flow (30%), EMA (20%), RSI (15%), MACD (15%), S/R+VWAP (10%), FII/DII (10%). Weights are overridable from `system_config`. Gating: ≥70 HIGH, 60–69 MODERATE, <60 NO_TRADE. `core/confidence_engine.py` is a legacy shim that delegates here — do not add scoring logic to it. Individual dimension scorers live in `core/indicators/`.
+
+### Paper vs live trading
+Two parallel worlds share the same scan pipeline:
+- **Paper:** `models/paper_position.py` (`PaperPosition`), simulated fills, entry window 09:30–15:00.
+- **Live:** `models/position.py` (`Position`), real FYERS orders. Every live trade must clear `core/live_preflight.py` (7 short-circuiting checks: `live_trading_enabled` flag, higher confidence floor, per-trade value cap, daily realised-loss cap, kill switch, broker auth, narrower 09:30–14:45 window) before reaching `core/live_executor.py`, which places a market entry + protective SL-MKT pair and writes the `Position` row. If the SL leg fails, the executor emergency-closes the entry.
+
+Live trading is off unless `live_trading_enabled=true` in `system_config` (toggled via the paper-trading route). `core/kill_switch.py` state is persisted to `system_config` so a halt survives restarts. `core/capital_deployment.py` ramps capital 20%→40%→70%→100% across phases, each requiring profitability plus manual dashboard approval.
+
+### Configuration hierarchy
+Two levels, resolved by `services/config_resolver.py`:
+- `system_config` table — shared analysis/pattern/indicator params (150+ rows, seeded from `database/seeds/`).
+- `account_config` table — per-account overrides, limited to the explicit `PER_ACCOUNT_PARAMETERS` allowlist in `config_resolver.py` (capital, risk %, loss limits, SL multipliers, square-off times). Adding a per-account knob means adding it to that list.
+
+Process-level config (DB creds, Fernet key, broker keys) lives in `config/.env` (template: `config/.env.template`), read via `backend/core/config.py`.
+
+### Multi-account & brokers
+`services/account_auth_manager.py` manages up to 5 independent FYERS accounts — each authenticates on its own, one failure never blocks the others; it caches a `FyersAuthManager` per account ID. `services/broker_manager.py` is the FYERS→Zerodha failover wrapper over the `BrokerAPI` interface in `services/broker_api.py`. FYERS supports TOTP auto-login (`fyers_auto_login.py`) or OAuth2. Credentials are Fernet-encrypted at rest (`utils/encryption.py`). Account ID threads through nearly every API operation.
 
 ### Database
-- PostgreSQL 15+ with asyncpg driver
-- Schemas in `database/schemas/` (16 SQL files)
-- Migrations via Alembic in `database/migrations/`
-- Credentials encrypted with Fernet (`backend/utils/encryption.py`)
+PostgreSQL 15+ with asyncpg via SQLAlchemy 2.0 async ORM. `backend/database.py` exposes `get_async_session()` (lazy engine, pool_size 10).
 
-### Deployment
-- GitHub Actions: push to `main` triggers SSH deploy via `deployment/auto-deploy.sh`
-- Production: systemd service + Nginx reverse proxy + Certbot SSL
-- Server setup scripts in `deployment/` and `scripts/`
+**Migrations are hand-applied raw SQL, not Alembic.** Although `alembic` is in `requirements.txt`, there is no `alembic.ini` or migration env. The real flow:
+- `database/schemas/*.sql` — initial table definitions.
+- `database/schemas/migrations/NNN_*.sql` — numbered incremental changes, applied in order with `psql -U trading_user -d stock_automation -f <file>`. All are idempotent (`IF NOT EXISTS`). See that directory's `README.md`.
+- `database/seeds/*.sql` — config defaults, one file per feature.
 
-## Key Patterns
+A schema change therefore means: new numbered migration file + matching SQLAlchemy model + (if it adds config) a seed file and an entry in `utils/seed_config.py`.
 
-- **Async everywhere:** Backend uses async/await throughout — database sessions, broker API calls, route handlers. Use `async def` for new endpoints.
-- **Multi-account:** System manages multiple broker accounts. Account ID flows through most API operations.
-- **Broker abstraction:** `services/broker_manager.py` abstracts over FYERS and Zerodha clients. FYERS uses TOTP-based auto-login or OAuth2 flow.
-- **Configuration:** Environment config in `config/.env` (template at `config/.env.template`). System config also stored in database via `/api/v1/config` endpoints.
-- **Rate limiting:** Custom middleware at 100 req/min per IP. CORS restricted to `localhost:3000`.
+### Frontend (`frontend/`)
+React 19 + TypeScript + Vite + Tailwind v4 + shadcn/Base UI. `@/` aliases `frontend/src/`. JWT in localStorage via `AuthContext`, routes wrapped in `ProtectedRoute`. Axios talks to relative `/api` paths; the Vite dev server proxies `/api` and `/ws` to `:8000`. Pages in `src/pages/` map roughly 1:1 to backend route modules.
 
-## Config
+## Conventions
 
-- Environment: `config/.env` (not committed). Template: `config/.env.template`
-- Frontend dev port: 3000 (configured in `frontend/vite.config.ts`)
-- Backend port: 8000
-- Database: localhost:5432, database `stock_automation`
+- **Async everywhere.** Route handlers, DB sessions, broker calls. New endpoints are `async def`.
+- **IST is explicit.** Modules define their own `IST = timezone(timedelta(hours=5, minutes=30))`; market constants (`MARKET_OPEN` 9:15, `MARKET_CLOSE` 15:30, `NEW_TRADE_CUTOFF` 15:00, `AUTO_SQUAREOFF_TIME` 15:20) live in `trading_orchestrator.py`. Never compare naive datetimes against market times.
+- **Non-fatal degradation at startup.** Startup sub-steps catch and log rather than aborting boot — keep that pattern; a broken scraper must not prevent the API from serving.
+- **Core engines are pure-ish.** Files in `core/` take config/data in and return frozen dataclasses; DB and broker I/O lives in `services/` and route modules. Follow this when adding engines — it's what makes them unit-testable without a DB.
+- **Rate limiting:** 100 req/min per IP (`api/middleware/rate_limit.py`). CORS restricted to `localhost:3000`.
+
+## Deployment
+
+Pushing to `main` triggers a GitHub Action that SSHes to production and runs `/opt/stock_automation/deployment/auto-deploy.sh`. **There is no staging gate** — verify locally first, and only push when the change is intended to go live. Production runs systemd + Nginx + Certbot.

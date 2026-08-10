@@ -36,7 +36,15 @@ export function useSystemStatus() {
   }, [fetchStatus, fetchAlerts])
 
   useEffect(() => {
-    fetchAll()
+    // isLoading already starts true, so the initial load must not set it
+    // synchronously here — that would trigger a cascading render.
+    let cancelled = false
+    // These only setState after awaiting the network, so no cascading render
+    // actually occurs — the rule cannot see past the async boundary.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    Promise.all([fetchStatus(), fetchAlerts()]).then(() => {
+      if (!cancelled) setIsLoading(false)
+    })
 
     // Auto-refresh every 5 seconds
     intervalRef.current = setInterval(() => {
@@ -44,11 +52,12 @@ export function useSystemStatus() {
     }, 5000)
 
     return () => {
+      cancelled = true
       if (intervalRef.current) {
         clearInterval(intervalRef.current)
       }
     }
-  }, [fetchAll, fetchStatus])
+  }, [fetchStatus, fetchAlerts])
 
   return { status, alerts, isLoading, refresh: fetchAll }
 }

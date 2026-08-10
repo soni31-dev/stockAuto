@@ -106,7 +106,13 @@ class AccountAuthManager:
                     token=fyers_token,
                     log_path="",
                 )
-                # Quick validation: try a lightweight API call to confirm token works
+                # Validate the token against FYERS before reporting success.
+                # This check is authoritative: a token that FYERS rejects must
+                # never be recorded as "connected". Reporting success for a dead
+                # token hides the failure completely — the scheduler keeps
+                # running, every market-data call returns -16, and the system
+                # silently stops trading while the dashboard shows green.
+                validation_error = None
                 try:
                     _profile = manager._fyers_model.get_profile()
                     if _profile.get("s") != "ok":
@@ -123,11 +129,12 @@ class AccountAuthManager:
                         )
                         _profile2 = manager._fyers_model.get_profile()
                         if _profile2.get("s") != "ok":
+                            validation_error = str(
+                                _profile2.get("message") or _profile2
+                            )
                             logger.error(
-                                "Both token formats rejected by FYERS for %s — "
-                                "data.auth JWT may not be a trading token. "
-                                "Response: %s",
-                                account.account_name, _profile2
+                                "Both token formats rejected by FYERS for %s: %s",
+                                account.account_name, _profile2,
                             )
                         else:
                             logger.info(
@@ -136,8 +143,24 @@ class AccountAuthManager:
                             )
                     else:
                         logger.info("FYERS prefixed token validated for %s", account.account_name)
-                except Exception as _ve:
-                    logger.warning("Token validation skipped for %s: %s", account.account_name, _ve)
+                except Exception as _ve:  # noqa: BLE001 — network/SDK failure
+                    validation_error = f"validation call failed: {_ve}"
+                    logger.error(
+                        "FYERS token validation errored for %s: %s",
+                        account.account_name, _ve,
+                    )
+
+                if validation_error:
+                    manager._fyers_model = None
+                    account.auth_status = "error"
+                    await db.commit()
+                    return AuthResult(
+                        success=False,
+                        error_message=(
+                            f"FYERS rejected the access token: {validation_error}"
+                        ),
+                        broker=BrokerName.FYERS,
+                    )
 
                 self._managers[account_id] = manager
                 account.auth_status = "connected"

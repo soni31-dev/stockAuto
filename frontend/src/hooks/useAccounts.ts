@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import api from '@/lib/api'
 import { API_BASE_URL } from '@/lib/constants'
-import type { Account, AccountListResponse, AccountCreatePayload, AccountUpdatePayload } from '@/lib/types'
+import type { ReconnectOutcome, Account, AccountListResponse, AccountCreatePayload, AccountUpdatePayload } from '@/lib/types'
 
 export function useAccounts() {
   const [accounts, setAccounts] = useState<Account[]>([])
@@ -106,7 +106,7 @@ export function useAccounts() {
   }, [accounts, updateAccount])
 
   const reconnectAll = useCallback(async () => {
-    const res = await api.post<{ connected: number; total: number; outcomes: any[] }>(
+    const res = await api.post<{ connected: number; total: number; outcomes: ReconnectOutcome[] }>(
       `${API_BASE_URL}/accounts/reconnect-all`
     )
     await fetchAccounts()

@@ -10,6 +10,20 @@ export default defineConfig({
       '@': path.resolve(__dirname, './src'),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        // Split the vendor libraries out of the app bundle. They change far
+        // less often than app code, so browsers keep them cached across
+        // deploys instead of re-downloading ~500 kB every release.
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+          'ui-vendor': ['@base-ui/react', 'lucide-react', 'sonner', 'next-themes'],
+          'util-vendor': ['axios', 'clsx', 'tailwind-merge', 'class-variance-authority'],
+        },
+      },
+    },
+  },
   server: {
     port: 3000,
     proxy: {

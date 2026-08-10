@@ -10,7 +10,15 @@ interface WatchlistStock {
   composite_score: number
   rank: number
   selection_date: string
-  [key: string]: any
+  [key: string]: string | number | null
+}
+
+interface WatchlistFilterConfig {
+  min_rs: number
+  min_liquidity_cr: number
+  atr_range_min: number
+  atr_range_max: number
+  market_cap_filter?: string[]
 }
 
 interface WatchlistResponse {
@@ -23,7 +31,7 @@ export default function Watchlist() {
   const [stocks, setStocks] = useState<WatchlistStock[]>([])
   const [generatedAt, setGeneratedAt] = useState('')
   const [universeSize, setUniverseSize] = useState(0)
-  const [filterConfig, setFilterConfig] = useState<any>(null)
+  const [filterConfig, setFilterConfig] = useState<WatchlistFilterConfig | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [sortField, setSortField] = useState<keyof WatchlistStock>('composite_score')

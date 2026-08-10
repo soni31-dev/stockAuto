@@ -40,7 +40,7 @@ PHASES = {
 class DeploymentStatus:
     """Current deployment status for an account."""
 
-    account_id: int
+    account_id: str
     current_phase: int
     capital_pct: float
     max_positions: int
@@ -67,7 +67,7 @@ class DeploymentStatus:
 
 
 async def get_deployment_status(
-    db: AsyncSession, account_id: int
+    db: AsyncSession, account_id: str
 ) -> DeploymentStatus:
     """Get current deployment phase status for an account."""
     result = await db.execute(
@@ -120,7 +120,7 @@ async def get_deployment_status(
 
 
 async def advance_phase(
-    db: AsyncSession, account_id: int, approved_by: str
+    db: AsyncSession, account_id: str, approved_by: str
 ) -> DeploymentStatus:
     """Advance an account to the next deployment phase.
 
@@ -162,7 +162,7 @@ async def advance_phase(
 
 
 async def revert_phase(
-    db: AsyncSession, account_id: int, reason: str = "unprofitable"
+    db: AsyncSession, account_id: str, reason: str = "unprofitable"
 ) -> DeploymentStatus:
     """Revert an account to the previous deployment phase.
 
@@ -198,7 +198,7 @@ async def revert_phase(
 
 
 async def update_phase_pnl(
-    db: AsyncSession, account_id: int, trade_pnl: float
+    db: AsyncSession, account_id: str, trade_pnl: float
 ) -> None:
     """Update the cumulative P&L for the current deployment phase.
 

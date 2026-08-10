@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import api from '@/lib/api'
+import { getErrorDetail } from '@/lib/utils'
+import type { PaperScanResult } from '@/lib/types'
 
 interface PaperPosition {
   id: string
@@ -86,7 +88,7 @@ export default function PaperTrading() {
   const [criteriaData, setCriteriaData] = useState<CriteriaResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [scanning, setScanning] = useState(false)
-  const [scanResult, setScanResult] = useState<any>(null)
+  const [scanResult, setScanResult] = useState<PaperScanResult | null>(null)
   const [activeTab, setActiveTab] = useState<'open' | 'closed' | 'daily'>('open')
   const [byDay, setByDay] = useState<ByDayResponse | null>(null)
   const [fromDate, setFromDate] = useState<string>('')
@@ -152,9 +154,9 @@ export default function PaperTrading() {
           setScanning(false)
         }
       }, 2000)
-    } catch (err: any) {
+    } catch (err) {
       setScanning(false)
-      setScanResult({ errors: [err?.response?.data?.detail || 'Scan failed'] })
+      setScanResult({ errors: [getErrorDetail(err) ?? 'Scan failed'] })
     }
   }
 
@@ -189,7 +191,7 @@ export default function PaperTrading() {
       {/* Scan Result Banner */}
       {scanResult && (
         <div className={`border rounded-lg p-3 text-sm ${
-          scanResult.errors?.length > 0 ? 'border-loss/40 bg-loss/10' : 'border-profit/40 bg-profit/10'
+          (scanResult.errors?.length ?? 0) > 0 ? 'border-loss/40 bg-loss/10' : 'border-profit/40 bg-profit/10'
         }`}>
           <div className="flex items-center justify-between">
             <span className="font-medium">
@@ -201,7 +203,7 @@ export default function PaperTrading() {
             </span>
             <button onClick={() => setScanResult(null)} className="text-muted-foreground hover:text-foreground">✕</button>
           </div>
-          {scanResult.skipped_reasons?.length > 0 && (
+          {scanResult.skipped_reasons && scanResult.skipped_reasons.length > 0 && (
             <div className="mt-2 text-xs text-muted-foreground">
               Skipped: {scanResult.skipped_reasons.slice(0, 3).join(' | ')}
               {scanResult.skipped_reasons.length > 3 && ` ... +${scanResult.skipped_reasons.length - 3} more`}

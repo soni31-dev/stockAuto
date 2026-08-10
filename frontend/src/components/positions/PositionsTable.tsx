@@ -197,7 +197,7 @@ function PositionRow({ position: p, flash, isExpanded, onToggle, confidenceData 
 }
 
 export default function PositionsTable() {
-  const { positions, pnlFlashes, isLoading, connectionStatus, error: _posError } = usePositions()
+  const { positions, pnlFlashes, isLoading, connectionStatus } = usePositions()
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const { breakdown, isLoading: confidenceLoading, error: confidenceError, fetchBreakdown, clearBreakdown } = useConfidenceBreakdown()
 

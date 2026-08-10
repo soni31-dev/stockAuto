@@ -177,7 +177,7 @@ class TestAccountAuthManager:
         with patch("backend.services.account_auth_manager.get_settings") as mock_settings, \
              patch("backend.services.account_auth_manager.CredentialManager") as mock_cm_cls, \
              patch("backend.services.account_auth_manager.FyersAuthManager") as mock_fam, \
-             patch("backend.services.account_auth_manager.auto_login") as mock_auto_login, \
+             patch("backend.services.fyers_auto_login.auto_login") as mock_auto_login, \
              patch("fyers_apiv3.fyersModel.FyersModel") as mock_fyers_model:
 
             mock_settings.return_value.fernet_key = "fake-key"
@@ -188,7 +188,11 @@ class TestAccountAuthManager:
                 "access_token": "live-token-abc",
                 "refresh_token": "live-refresh-xyz",
             }
-            mock_fyers_model.return_value = MagicMock()
+            # Auth is only reported successful if FYERS accepts the token, so
+            # the validation probe has to answer like a live account would.
+            _validated = MagicMock()
+            _validated.get_profile.return_value = {"s": "ok"}
+            mock_fyers_model.return_value = _validated
 
             mgr = AccountAuthManager()
             result = await mgr.authenticate_account("acct-uuid-test-1", db)
@@ -201,6 +205,51 @@ class TestAccountAuthManager:
         db.commit.assert_awaited()
 
     @pytest.mark.asyncio
+    async def test_token_rejected_by_fyers_is_not_reported_connected(self):
+        """A token FYERS rejects must fail loudly, never report 'connected'.
+
+        Regression: auto-login used to return success for an unusable token, so
+        the dashboard showed green while every market-data call returned -16 and
+        the system quietly stopped trading.
+        """
+        from backend.services.account_auth_manager import AccountAuthManager
+
+        acct = _make_account(has_totp=True)
+        db = self._make_db(acct)
+
+        with patch("backend.services.account_auth_manager.get_settings") as mock_settings, \
+             patch("backend.services.account_auth_manager.CredentialManager") as mock_cm_cls, \
+             patch("backend.services.account_auth_manager.FyersAuthManager") as mock_fam, \
+             patch("backend.services.fyers_auto_login.auto_login") as mock_auto_login, \
+             patch("fyers_apiv3.fyersModel.FyersModel") as mock_fyers_model:
+
+            mock_settings.return_value.fernet_key = "fake-key"
+            mock_settings.return_value.fyers_redirect_url = "https://127.0.0.1"
+            mock_cm_cls.return_value = self._make_cm()
+            mock_fam.from_account.return_value = MagicMock()
+            mock_auto_login.return_value = {
+                "access_token": "dead-token",
+                "refresh_token": "",
+            }
+            # Both token formats rejected, exactly as the live failure looked.
+            _rejected = MagicMock()
+            _rejected.get_profile.return_value = {
+                "s": "error",
+                "code": -16,
+                "message": "Could not authenticate the user",
+            }
+            mock_fyers_model.return_value = _rejected
+
+            mgr = AccountAuthManager()
+            result = await mgr.authenticate_account("acct-uuid-test-1", db)
+
+        assert result.success is False
+        assert "Could not authenticate the user" in (result.error_message or "")
+        assert acct.auth_status == "error"
+        # A rejected account must not be handed out as a usable client.
+        assert "acct-uuid-test-1" not in mgr.authenticated_account_ids
+
+    @pytest.mark.asyncio
     async def test_no_totp_skips_auto_login(self):
         """Account without TOTP credentials should NOT call auto_login."""
         from backend.services.account_auth_manager import AccountAuthManager
@@ -211,16 +260,18 @@ class TestAccountAuthManager:
         with patch("backend.services.account_auth_manager.get_settings") as mock_settings, \
              patch("backend.services.account_auth_manager.CredentialManager") as mock_cm_cls, \
              patch("backend.services.account_auth_manager.FyersAuthManager") as mock_fam, \
-             patch("backend.services.account_auth_manager.auto_login") as mock_auto_login:
+             patch("backend.services.fyers_auto_login.auto_login") as mock_auto_login:
 
             mock_settings.return_value.fernet_key = "fake-key"
             mock_settings.return_value.fyers_redirect_url = "https://127.0.0.1"
             mock_cm_cls.return_value = self._make_cm()
             # Simulate that the refresh-token path also fails → browser required
-            from backend.services.broker_api import BrowserAuthRequired
+            from backend.services.broker_api import BrokerName, BrowserAuthRequired
             mock_manager = MagicMock()
             mock_manager.authenticate = AsyncMock(
-                side_effect=BrowserAuthRequired(auth_url="https://fyers.in/login")
+                side_effect=BrowserAuthRequired(
+                    BrokerName.FYERS, "https://fyers.in/login"
+                )
             )
             mock_fam.from_account.return_value = mock_manager
 
@@ -243,7 +294,7 @@ class TestAccountAuthManager:
         with patch("backend.services.account_auth_manager.get_settings") as mock_settings, \
              patch("backend.services.account_auth_manager.CredentialManager") as mock_cm_cls, \
              patch("backend.services.account_auth_manager.FyersAuthManager") as mock_fam, \
-             patch("backend.services.account_auth_manager.auto_login") as mock_auto_login:
+             patch("backend.services.fyers_auto_login.auto_login") as mock_auto_login:
 
             mock_settings.return_value.fernet_key = "fake-key"
             mock_settings.return_value.fyers_redirect_url = "https://127.0.0.1"
@@ -367,8 +418,8 @@ class TestCredentialSaveReconnectFlow:
         with patch("backend.services.account_auth_manager.get_settings") as mock_settings, \
              patch("backend.services.account_auth_manager.CredentialManager") as mock_cm_cls, \
              patch("backend.services.account_auth_manager.FyersAuthManager") as mock_fam, \
-             patch("backend.services.account_auth_manager.auto_login") as mock_auto_login, \
-             patch("fyers_apiv3.fyersModel.FyersModel"):
+             patch("backend.services.fyers_auto_login.auto_login") as mock_auto_login, \
+             patch("fyers_apiv3.fyersModel.FyersModel") as mock_fyers_model:
 
             mock_settings.return_value.fernet_key = "fake-key"
             mock_settings.return_value.fyers_redirect_url = "https://127.0.0.1"
@@ -378,6 +429,9 @@ class TestCredentialSaveReconnectFlow:
                 "access_token": "token-after-patch",
                 "refresh_token": "refresh-after-patch",
             }
+            _validated = MagicMock()
+            _validated.get_profile.return_value = {"s": "ok"}
+            mock_fyers_model.return_value = _validated
 
             mgr = AccountAuthManager()
             result = await mgr.authenticate_account("acct-uuid-test-1", db)

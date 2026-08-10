@@ -317,14 +317,13 @@ def test_get_all_fyers_clients_returns_all_authenticated():
     mock_auth_mgr.authenticated_account_ids = list(DUMMY_ACCOUNTS.keys())
     mock_auth_mgr._managers = mock_managers
 
+    # _get_all_fyers_clients imports get_account_auth_manager inside the function
+    # body, so the patch has to land on the source module, not the route module.
     with patch(
-        "backend.api.routes.paper_trading.get_account_auth_manager",
+        "backend.services.account_auth_manager.get_account_auth_manager",
         return_value=mock_auth_mgr,
     ):
-        # Need to import the function after patching the module-level import
-        from backend.api.routes import paper_trading as pt
-        with patch.object(pt, "_get_all_fyers_clients", wraps=pt._get_all_fyers_clients):
-            clients = _get_all_fyers_clients()
+        clients = _get_all_fyers_clients()
 
     assert len(clients) == len(DUMMY_ACCOUNTS), \
         f"Expected {len(DUMMY_ACCOUNTS)} clients, got {len(clients)}"
