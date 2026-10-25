@@ -98,7 +98,8 @@ async def lifespan(app: FastAPI):
             from backend.core.kill_switch import KillSwitchManager
             from backend.core.risk_manager import RiskManager
 
-            kill_switch = KillSwitchManager()
+            from backend.core.kill_switch import get_kill_switch_manager
+            kill_switch = get_kill_switch_manager()
             risk_manager = RiskManager()
 
             # Restore kill switch state from DB (survives restarts)
@@ -164,6 +165,51 @@ async def lifespan(app: FastAPI):
                 logger.info("Daily reauth: %d/%d accounts connected", _ok, len(_accounts))
 
             orchestrator.set_run_daily_auth(_daily_reauth)
+
+            # Wire kill switch callbacks for DB persistence and emergency exit
+            def _ks_persist(active: bool):
+                """Persist kill switch state to system_config (sync, best-effort)."""
+                import asyncio as _ks_aio
+                async def _do():
+                    from sqlalchemy import text as _t
+                    _db = get_async_session()
+                    async with _db as _s:
+                        await _s.execute(_t(
+                            "UPDATE system_config SET parameter_value = :val "
+                            "WHERE parameter_name = 'kill_switch_global_stop'"
+                        ), {"val": str(active).lower()})
+                        await _s.commit()
+                try:
+                    loop = _ks_aio.get_running_loop()
+                    loop.create_task(_do())
+                except RuntimeError:
+                    pass  # no event loop — skip
+
+            async def _ks_exit_positions():
+                """Emergency-close all live positions via FYERS."""
+                from backend.api.routes.paper_trading import (
+                    _get_all_fyers_clients, _close_live_position,
+                )
+                clients = _get_all_fyers_clients()
+                if not clients:
+                    return
+                _db = get_async_session()
+                async with _db as _s:
+                    from sqlalchemy import select as _sel
+                    from backend.models.position import Position
+                    result = await _s.execute(
+                        _sel(Position).where(Position.status == "OPEN")
+                    )
+                    for pos in result.scalars().all():
+                        client = clients.get(str(pos.account_id)) or next(iter(clients.values()), None)
+                        if client:
+                            try:
+                                await _close_live_position(client, pos, "KILL_SWITCH", float(pos.entry_price), _s)
+                            except Exception as exc:
+                                logger.error("Kill switch exit failed for %s: %s", pos.symbol, exc)
+
+            kill_switch.set_db_persist(_ks_persist)
+            kill_switch.set_exit_positions(lambda: _asyncio.get_event_loop().create_task(_ks_exit_positions()))
 
             # Only start scheduler if kill switch is not active
             if not kill_switch._global_stop:

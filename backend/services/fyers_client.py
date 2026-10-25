@@ -4,6 +4,7 @@ Handles authentication flow, token management, and retry logic.
 """
 
 import logging
+import asyncio
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -194,9 +195,8 @@ class FyersAuthManager(BrokerAPI):
             )
 
             logger.info(
-                "Refresh token: length=%d, prefix=%s",
+                "Refresh token: length=%d",
                 len(self._refresh_token),
-                self._refresh_token[:20],
             )
             session.set_token(self._refresh_token)
             token_response = session.generate_token()
@@ -393,7 +393,7 @@ class FyersAuthManager(BrokerAPI):
                     last_error,
                 )
                 if attempt < max_attempts:
-                    time.sleep(0.5)
+                    await asyncio.sleep(0.5)
                     continue
 
         return OrderResponse(
@@ -705,7 +705,7 @@ class FyersAuthManager(BrokerAPI):
             )
             if has_refresh:
                 rt = token_response["refresh_token"]
-                logger.info("FYERS refresh_token received: length=%d, prefix=%s", len(rt), rt[:20])
+                logger.info("FYERS refresh_token received: length=%d", len(rt))
 
             if isinstance(token_response, dict) and token_response.get("s") == "ok":
                 self._access_token = token_response.get("access_token")

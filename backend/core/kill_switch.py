@@ -152,14 +152,15 @@ class KillSwitchManager:
     async def trigger_emergency_exit(self, account_id: str, fyers_client) -> None:
         """Call FYERS exit_positions() API to close all open positions for an account.
 
-        Logs the action; never propagates exceptions — caller must handle errors.
+        ``fyers_client`` must be the async ``FyersAuthManager`` wrapper (not the
+        raw SDK model).  Logs the action; never propagates exceptions.
         """
         logger.warning(
             "EMERGENCY EXIT triggered for account %s — calling fyers.exit_positions()",
             account_id,
         )
         try:
-            result = fyers_client.exit_positions(data={})
+            result = await fyers_client.exit_positions()
             logger.warning(
                 "FYERS exit_positions() result for account %s: %s", account_id, result
             )

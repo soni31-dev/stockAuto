@@ -355,7 +355,12 @@ class AccountAuthManager:
     async def authenticate_all_active(
         self, db: AsyncSession
     ) -> dict[str, AuthResult]:
-        """Authenticate all active accounts in parallel."""
+        """Authenticate all active accounts in parallel.
+
+        Each account gets its own DB session to avoid concurrent access on a
+        single AsyncSession (which is not safe for parallel ``gather`` use).
+        The caller's ``db`` is only used for the initial account query.
+        """
         result = await db.execute(
             select(Account).where(Account.is_active == True)
         )
@@ -364,24 +369,39 @@ class AccountAuthManager:
         if not accounts:
             return {}
 
-        tasks = [self._safe_authenticate(a, db) for a in accounts]
+        tasks = [self._safe_authenticate(a) for a in accounts]
         results = await asyncio.gather(*tasks)
 
         return dict(results)
 
     async def _safe_authenticate(
-        self, account: Account, db: AsyncSession
+        self, account: Account,
     ) -> tuple[str, AuthResult]:
-        """Wrapper that catches all exceptions per-account (error isolation)."""
+        """Wrapper that catches all exceptions per-account (error isolation).
+
+        Creates its own DB session so parallel tasks never share one.
+        """
+        from backend.database import get_async_session
+
         try:
-            auth_result = await self.authenticate_account(str(account.id), db)
-            return (str(account.id), auth_result)
+            async with get_async_session() as session:
+                auth_result = await self.authenticate_account(str(account.id), session)
+                return (str(account.id), auth_result)
         except Exception as e:
             logger.error(
                 "Auth error for account %s: %s", account.account_name, e
             )
-            account.auth_status = "error"
-            await db.commit()
+            try:
+                async with get_async_session() as err_session:
+                    from sqlalchemy import update
+                    await err_session.execute(
+                        update(Account)
+                        .where(Account.id == account.id)
+                        .values(auth_status="error")
+                    )
+                    await err_session.commit()
+            except Exception:
+                pass
             return (
                 str(account.id),
                 AuthResult(

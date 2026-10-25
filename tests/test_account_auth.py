@@ -248,13 +248,52 @@ class TestAccountAuthManager:
             attempts=1,
         )
 
+        # _safe_authenticate now creates its own DB session via get_async_session
+        def _make_session_ctx():
+            """Return an async context manager yielding a mock session."""
+            mock_session = AsyncMock()
+            single_result = MagicMock()
+            single_result.scalar_one_or_none.return_value = account1  # will be overridden by side_effect
+            mock_session.execute = AsyncMock(return_value=single_result)
+            mock_session.commit = AsyncMock()
+
+            class _Ctx:
+                async def __aenter__(self_ctx):
+                    return mock_session
+                async def __aexit__(self_ctx, *a):
+                    pass
+
+            return _Ctx()
+
+        # Each parallel task creates its own session; first returns account1, second account2
+        session_results = iter([account1, account2])
+
+        def _make_session_ctx_with_account():
+            acct = next(session_results)
+            mock_session = AsyncMock()
+            sr = MagicMock()
+            sr.scalar_one_or_none.return_value = acct
+            mock_session.execute = AsyncMock(return_value=sr)
+            mock_session.commit = AsyncMock()
+
+            class _Ctx:
+                async def __aenter__(self_ctx):
+                    return mock_session
+                async def __aexit__(self_ctx, *a):
+                    pass
+
+            return _Ctx()
+
         with patch(
             "backend.services.account_auth_manager.FyersAuthManager"
         ) as MockFyers, patch(
             "backend.services.account_auth_manager.get_settings"
         ) as mock_settings, patch(
             "backend.services.account_auth_manager.CredentialManager"
-        ) as MockCM:
+        ) as MockCM, patch(
+            "backend.database.get_async_session",
+            side_effect=_make_session_ctx_with_account,
+        ):
             mock_settings.return_value.fernet_key = self.fernet_key
             mock_settings.return_value.fyers_redirect_url = "http://localhost:8000/callback"
             MockCM.return_value = self.cm
@@ -314,13 +353,32 @@ class TestAccountAuthManager:
                 return success_result
             raise AuthenticationError(BrokerName.FYERS, "fail", attempts=3)
 
+        def _make_session_ctx():
+            mock_session = AsyncMock()
+            sr = MagicMock()
+            # Return whichever account — the auth side_effect controls success/failure
+            sr.scalar_one_or_none.return_value = account1
+            mock_session.execute = AsyncMock(return_value=sr)
+            mock_session.commit = AsyncMock()
+
+            class _Ctx:
+                async def __aenter__(self_ctx):
+                    return mock_session
+                async def __aexit__(self_ctx, *a):
+                    pass
+
+            return _Ctx()
+
         with patch(
             "backend.services.account_auth_manager.FyersAuthManager"
         ) as MockFyers, patch(
             "backend.services.account_auth_manager.get_settings"
         ) as mock_settings, patch(
             "backend.services.account_auth_manager.CredentialManager"
-        ) as MockCM:
+        ) as MockCM, patch(
+            "backend.database.get_async_session",
+            side_effect=lambda: _make_session_ctx(),
+        ):
             mock_settings.return_value.fernet_key = self.fernet_key
             mock_settings.return_value.fyers_redirect_url = "http://localhost:8000/callback"
             MockCM.return_value = self.cm

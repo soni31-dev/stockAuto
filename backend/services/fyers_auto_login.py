@@ -84,6 +84,7 @@ def auto_login(
     r1 = requests.post(
         f"{FYERS_LOGIN_API}/send_login_otp",
         json={"fy_id": fyers_id, "app_id": "2"},
+        timeout=15,
     )
     resp1 = _safe_json(r1)
     if resp1.get("s") != "ok":
@@ -97,6 +98,7 @@ def auto_login(
     r2 = requests.post(
         f"{FYERS_LOGIN_API}/verify_otp",
         json={"request_key": request_key, "otp": totp_code},
+        timeout=15,
     )
     resp2 = _safe_json(r2)
     if resp2.get("s") != "ok":
@@ -113,6 +115,7 @@ def auto_login(
             "identity_type": "pin",
             "identifier": pin,
         },
+        timeout=15,
     )
     resp3 = _safe_json(r3)
     if resp3.get("s") != "ok":
@@ -138,6 +141,7 @@ def auto_login(
             "create_cookie": True,
         },
         headers={"authorization": f"Bearer {login_token}"},
+        timeout=15,
     )
     resp4 = _safe_json(r4)
     if resp4.get("s") != "ok":
