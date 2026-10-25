@@ -464,14 +464,20 @@ def _get_fyers_client():
 
 
 def _get_all_fyers_clients() -> dict:
-    """Return {account_id: fyers_model} for every authenticated account."""
+    """Return {account_id: FyersAuthManager} for every authenticated account.
+
+    Returns the async-capable wrapper (not the raw SDK model) so that
+    ``execute_live_trade`` can ``await client.place_order()``.  Callers
+    that need the raw SDK model for synchronous helpers like ``.quotes()``
+    or ``.history()`` should access ``client._fyers_model``.
+    """
     from backend.services.account_auth_manager import get_account_auth_manager
     mgr = get_account_auth_manager()
     clients: dict = {}
     for acct_id in mgr.authenticated_account_ids:
         manager = mgr._managers.get(acct_id)
         if manager and hasattr(manager, "_fyers_model") and manager._fyers_model:
-            clients[str(acct_id)] = manager._fyers_model
+            clients[str(acct_id)] = manager
     return clients
 
 
@@ -659,18 +665,18 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
 
     order_placed = False
     try:
-        response = fyers_client.place_order(data=close_payload)
-        if response.get("s") == "ok":
+        resp = await fyers_client.place_order(close_payload)
+        if resp.success:
             order_placed = True
             logger.warning(
                 "LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
                 position.symbol, direction, position.quantity, reason,
-                response.get("id", "?"),
+                resp.order_id or "?",
             )
         else:
             logger.error(
                 "LIVE CLOSE ORDER failed: %s reason=%s fyers_msg=%s",
-                position.symbol, reason, response.get("message"),
+                position.symbol, reason, resp.message,
             )
     except Exception as exc:
         logger.error("LIVE CLOSE ORDER exception for %s: %s", position.symbol, exc)
@@ -1109,7 +1115,7 @@ async def _execute_paper_scan():
                             if not live_fyers:
                                 continue
 
-                            quote = live_fyers.quotes(data={"symbols": lpos.symbol})
+                            quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
                             if quote.get("s") != "ok" or not quote.get("d"):
                                 continue
 
@@ -1158,7 +1164,7 @@ async def _execute_paper_scan():
                             # TRAILING SL (after 1R)
                             if current_r >= 1.0:
                                 try:
-                                    trail_data = live_fyers.history(data={
+                                    trail_data = live_fyers._fyers_model.history(data={
                                         "symbol": lpos.symbol, "resolution": "5",
                                         "date_format": "1",
                                         "range_from": str(date.today()),
