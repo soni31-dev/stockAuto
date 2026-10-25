@@ -209,7 +209,7 @@ class TestIntegrationAllSixPresent:
             ema=20,          # 20/25 * 100 = 80.0
             rsi=16,          # 16/20 * 100 = 80.0
             macd=16,         # 16/20 * 100 = 80.0
-            sr_vwap=16,      # 16/20 * 100 = 80.0
+            sr_vwap=12,      # 12/15 * 100 = 80.0
             fii_dii=7,       # (7+5)/15 * 100 = 80.0
         )
         # All normalized to 80.0 → final = 80.0 * (0.30 + 0.20 + 0.15 + 0.15 + 0.10 + 0.10) = 80
@@ -465,7 +465,7 @@ class TestEndToEnd:
             ema_gradient_result=_make_ema_gradient_result(20),    # 80.0 normalized
             rsi_score=16,                                         # 16/20*100=80.0 normalized
             macd_score=16,                                        # 16/20*100=80.0 normalized
-            vwap_pullback_result=_make_vwap_pullback_result(16),  # 16/20*100=80.0 normalized
+            vwap_pullback_result=_make_vwap_pullback_result(12),  # 12/15*100=80.0 normalized
             fii_dii_result=_make_fii_dii_result(7),               # (7+5)/15*100=80.0
         )
         assert result.final_score == 80
@@ -500,7 +500,7 @@ class TestBoundaryScores:
             order_flow=15, ema=12, rsi=10, macd=10, sr_vwap=9, fii_dii=2,
         )
         # order_flow: 15/30*100=50, ema: 12/25*100=48, rsi: 10/20*100=50
-        # macd: 10/20*100=50, sr_vwap: 9/20*100=45, fii_dii: (2+5)/15*100=46.67
-        # weighted: 50*0.30 + 48*0.20 + 50*0.15 + 50*0.15 + 45*0.10 + 46.67*0.10
-        # = 15 + 9.6 + 7.5 + 7.5 + 4.5 + 4.667 = 48.77 → 49
-        assert result.final_score == 49
+        # macd: 10/20*100=50, sr_vwap: 9/15*100=60, fii_dii: (2+5)/15*100=46.67
+        # weighted: 50*0.30 + 48*0.20 + 50*0.15 + 50*0.15 + 60*0.10 + 46.67*0.10
+        # = 15 + 9.6 + 7.5 + 7.5 + 6.0 + 4.667 = 50.27 → 50
+        assert result.final_score == 50

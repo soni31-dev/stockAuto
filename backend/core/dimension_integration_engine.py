@@ -53,7 +53,7 @@ _NORMALIZERS: dict[str, dict] = {
     "ema": {"max": 25},
     "rsi": {"max": 20},
     "macd": {"max": 20},
-    "sr_vwap": {"max": 20},
+    "sr_vwap": {"max": 15},
     "fii_dii": {"min": -5, "max": 10},
 }
 

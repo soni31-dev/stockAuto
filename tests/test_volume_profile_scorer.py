@@ -403,12 +403,12 @@ class TestProfileAvailable:
 
 class TestSRVWAPNormalizerUpdate:
 
-    def test_sr_vwap_normalizer_max_is_20(self):
+    def test_sr_vwap_normalizer_max_is_15(self):
         from backend.core.dimension_integration_engine import _NORMALIZERS
-        assert _NORMALIZERS["sr_vwap"]["max"] == 20
+        assert _NORMALIZERS["sr_vwap"]["max"] == 15
 
-    def test_sr_vwap_20_normalizes_to_100(self):
+    def test_sr_vwap_15_normalizes_to_100(self):
         from backend.core.dimension_integration_engine import DimensionIntegrationEngine
         engine = DimensionIntegrationEngine()
-        result = engine.integrate(symbol="X", timeframe="5M", sr_vwap=20)
+        result = engine.integrate(symbol="X", timeframe="5M", sr_vwap=15)
         assert result.dimension_breakdown["sr_vwap"] == 100.0

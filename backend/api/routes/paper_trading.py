@@ -642,11 +642,30 @@ def _compute_indicators(candles, direction: str) -> dict:
 
 
 async def _close_live_position(fyers_client, position: Position, reason: str, exit_price: float, db_session) -> bool:
-    """Place a FYERS market close order and update the Position record in DB.
+    """Cancel the broker's standing SL order, place a market close, and update DB.
 
-    Returns True if order was placed successfully, False otherwise.
+    Cancelling the SL first prevents double execution (both SL-MKT and our
+    market close order firing).  If cancellation fails we still proceed —
+    worst case the broker rejects our close as "no position".
+
+    Returns True if close order was placed successfully, False otherwise.
     """
     direction = position.direction  # "LONG" or "SHORT"
+
+    # Cancel the standing SL order at broker to prevent double execution
+    if position.sl_order_id:
+        try:
+            cancel_resp = await fyers_client.cancel_order(position.sl_order_id)
+            if cancel_resp.success:
+                logger.info("Cancelled SL order %s before closing %s", position.sl_order_id, position.symbol)
+            else:
+                logger.debug(
+                    "SL cancel returned %s for %s (may already be triggered)",
+                    cancel_resp.message, position.symbol,
+                )
+        except Exception as exc:
+            logger.debug("SL cancel exception for %s: %s (proceeding with close)", position.symbol, exc)
+
     # For LONG position: sell to close (side=-1). For SHORT: buy to close (side=1).
     close_side = -1 if direction == "LONG" else 1
 
@@ -1177,13 +1196,47 @@ async def _execute_paper_scan():
                                         if lpos.direction == "LONG":
                                             new_sl = prev[3]  # prev candle low
                                             if new_sl > float(lpos.sl_price):
+                                                # Update DB
                                                 lpos.sl_price = new_sl
+                                                # Update broker SL order
+                                                if lpos.sl_order_id:
+                                                    mod_resp = await live_fyers.modify_order({
+                                                        "id": lpos.sl_order_id,
+                                                        "type": 3,  # SL-MKT
+                                                        "stopPrice": float(new_sl),
+                                                    })
+                                                    if mod_resp.success:
+                                                        logger.info(
+                                                            "LIVE TRAIL SL updated: %s sl=%.2f→%.2f",
+                                                            lpos.symbol, sl, new_sl,
+                                                        )
+                                                    else:
+                                                        logger.warning(
+                                                            "LIVE TRAIL SL modify failed: %s %s",
+                                                            lpos.symbol, mod_resp.message,
+                                                        )
                                         else:
                                             new_sl = prev[2]  # prev candle high
                                             if new_sl < float(lpos.sl_price):
                                                 lpos.sl_price = new_sl
-                                except Exception:
-                                    pass
+                                                if lpos.sl_order_id:
+                                                    mod_resp = await live_fyers.modify_order({
+                                                        "id": lpos.sl_order_id,
+                                                        "type": 3,
+                                                        "stopPrice": float(new_sl),
+                                                    })
+                                                    if mod_resp.success:
+                                                        logger.info(
+                                                            "LIVE TRAIL SL updated: %s sl=%.2f→%.2f",
+                                                            lpos.symbol, sl, new_sl,
+                                                        )
+                                                    else:
+                                                        logger.warning(
+                                                            "LIVE TRAIL SL modify failed: %s %s",
+                                                            lpos.symbol, mod_resp.message,
+                                                        )
+                                except Exception as trail_exc:
+                                    logger.debug("Trail SL update failed for %s: %s", lpos.symbol, trail_exc)
 
                             scan_result["positions_updated"] += 1
 
@@ -1921,19 +1974,16 @@ async def _execute_paper_scan():
 
 
 async def _execute_auto_squareoff():
-    """Close all open paper positions with current market prices."""
+    """Close all open paper AND live positions at current market prices."""
     fyers_client = _get_fyers_client()
 
+    # --- Paper positions ---
     db_session = get_async_session()
     async with db_session as session:
         result = await session.execute(
             select(PaperPosition).where(PaperPosition.status == "OPEN")
         )
         open_positions = result.scalars().all()
-
-        if not open_positions:
-            logger.info("Auto square-off: no open positions")
-            return
 
         closed = 0
         for pos in open_positions:
@@ -1965,7 +2015,61 @@ async def _execute_auto_squareoff():
                 logger.warning("Squareoff failed for %s: %s", pos.symbol, e)
 
         await session.commit()
-        logger.info("Auto square-off: %d/%d positions closed", closed, len(open_positions))
+        if closed or open_positions:
+            logger.info("Auto square-off (paper): %d/%d positions closed", closed, len(open_positions))
+
+    # --- Live positions: place market close orders at broker ---
+    all_live_clients = _get_all_fyers_clients()
+    if not all_live_clients:
+        if not closed:
+            logger.info("Auto square-off: no open positions")
+        return
+
+    db_live = get_async_session()
+    async with db_live as live_session:
+        live_result = await live_session.execute(
+            select(Position).where(Position.status == "OPEN")
+        )
+        live_open = live_result.scalars().all()
+
+        if not live_open:
+            if not closed:
+                logger.info("Auto square-off: no open positions")
+            return
+
+        live_closed = 0
+        for lpos in live_open:
+            try:
+                live_fyers = all_live_clients.get(str(lpos.account_id))
+                if not live_fyers:
+                    live_fyers = next(iter(all_live_clients.values()), None)
+                if not live_fyers:
+                    logger.error("Auto square-off: no FYERS client for acct %s", lpos.account_id)
+                    continue
+
+                # Get current price for P&L
+                exit_price = float(lpos.entry_price)
+                try:
+                    quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
+                    if quote.get("s") == "ok" and quote.get("d"):
+                        exit_price = float(quote["d"][0]["v"]["lp"])
+                except Exception:
+                    pass
+
+                ok = await _close_live_position(
+                    live_fyers, lpos, "AUTO_SQUAREOFF", exit_price, live_session,
+                )
+                if ok:
+                    live_closed += 1
+                    logger.warning(
+                        "LIVE AUTO SQUAREOFF: %s %s qty=%d exit=%.2f",
+                        lpos.symbol, lpos.direction, lpos.quantity, exit_price,
+                    )
+            except Exception as exc:
+                logger.error("Live squareoff failed for %s: %s", lpos.symbol, exc)
+
+        await live_session.commit()
+        logger.info("Auto square-off (live): %d/%d positions closed", live_closed, len(live_open))
 
 
 async def _execute_stock_selection():
