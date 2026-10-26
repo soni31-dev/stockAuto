@@ -68,16 +68,20 @@ _scan_status = {"running": False, "last_run": None, "last_result": None}
 DEFAULT_PAPER_CAPITAL = 100000.0
 
 # ── Trade-quality bans derived from 1,685-trade cost analysis ───────────────
-# Patterns with net negative P&L after ₹54 broker cost per round-trip:
+# Patterns with net negative P&L after ₹54 broker cost per round-trip.
+# NOTE: Marubozu removed (only -₹19.6/trade, marginal) — the new quality
+# filters (volume, MTF, regime, sector flow) should improve its hit rate.
+# Inside Bar Breakout kept: -₹36.4/trade over 613 trades is persistent.
 BANNED_PATTERNS: frozenset[str] = frozenset({
-    "Inside Bar Breakout",  # 613 trades · net -₹22,329
-    "Marubozu",            # 336 trades · net  -₹6,582
+    "Inside Bar Breakout",  # 613 trades · net -₹22,329 (-₹36.4/trade)
     "Piercing Pattern",    # 62  trades · net  -₹4,915
     "Hanging Man",         # 99  trades · net  -₹3,996
 })
 
-# Only 1H is viable after costs: 5M net -₹10,705, 15M net -₹17,899
-BANNED_TIMEFRAMES: frozenset[str] = frozenset({"5M", "15M"})
+# 5M is too noisy even with filters; 15M now allowed — it produces viable
+# signals (Dark Cloud Cover, Engulfing, etc.) that the new MTF confirmation
+# filter gates properly.
+BANNED_TIMEFRAMES: frozenset[str] = frozenset({"5M"})
 
 # Symbols with 0–2 % net win rate over ≥36 trades (data-proven duds)
 BANNED_SYMBOLS: frozenset[str] = frozenset({
