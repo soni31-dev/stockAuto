@@ -1422,8 +1422,16 @@ async def _execute_paper_scan():
                 # Score each pattern
                 for pattern, tf_candles, tf_label in best_patterns:
                     if pattern.entry_price <= 0 or pattern.stop_loss <= 0:
+                        scan_result["trades_skipped"] += 1
+                        scan_result["skipped_reasons"].append(
+                            f"{symbol} {pattern.name}({tf_label}): invalid entry/SL price"
+                        )
                         continue
                     if pattern.direction.value == "NEUTRAL":
+                        scan_result["trades_skipped"] += 1
+                        scan_result["skipped_reasons"].append(
+                            f"{symbol} {pattern.name}({tf_label}): NEUTRAL direction"
+                        )
                         continue
 
                     # Static bans from cost analysis (permanent, data-proven)
@@ -1453,11 +1461,13 @@ async def _execute_paper_scan():
                             continue
 
                     # ── Task 4: Volume confirmation filter ───────────────────────────
-                    # Signal candle volume must be >= 1.5× the prior 10-candle average.
+                    # Use the last COMPLETED candle ([-2]) as the signal candle, not
+                    # [-1] which is the current still-forming candle with partial
+                    # volume. Compare against the 10-candle average before it.
                     volumes_tf = [c.volume for c in tf_candles]
-                    if len(volumes_tf) >= 11:
-                        avg_vol_10 = sum(volumes_tf[-11:-1]) / 10
-                        signal_vol = volumes_tf[-1]
+                    if len(volumes_tf) >= 12:
+                        avg_vol_10 = sum(volumes_tf[-12:-2]) / 10
+                        signal_vol = volumes_tf[-2]  # last completed candle
                         if avg_vol_10 > 0 and signal_vol < 1.5 * avg_vol_10:
                             scan_result["trades_skipped"] += 1
                             scan_result["skipped_reasons"].append(
