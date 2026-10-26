@@ -1968,6 +1968,53 @@ async def _execute_paper_scan():
             scan_result["trades_opened"], scan_result["trades_skipped"],
             scan_result["positions_updated"], scan_result["positions_closed"],
         )
+        # Log skip reason breakdown so we can diagnose blocked trades
+        if scan_result.get("skipped_reasons"):
+            from collections import Counter
+            reason_categories: dict[str, int] = Counter()
+            for reason in scan_result["skipped_reasons"]:
+                # Extract the category part after the symbol info
+                # e.g. "RELIANCE: low volume (...)" → "low volume"
+                # e.g. "RELIANCE HAMMER(5M): 45 < 50" → "confidence below threshold"
+                # e.g. "RELIANCE: SHORT blocked in BULLISH regime" → "regime blocked"
+                r_lower = reason.lower()
+                if "banned pattern" in r_lower:
+                    reason_categories["banned_pattern"] += 1
+                elif "banned timeframe" in r_lower:
+                    reason_categories["banned_timeframe"] += 1
+                elif "blocklist" in r_lower or "adaptive" in r_lower:
+                    reason_categories["adaptive_blocklist"] += 1
+                elif "low volume" in r_lower:
+                    reason_categories["low_volume"] += 1
+                elif "regime" in r_lower and "blocked" in r_lower:
+                    reason_categories["regime_blocked"] += 1
+                elif "event" in r_lower:
+                    reason_categories["event_blackout"] += 1
+                elif "< " in reason and any(c.isdigit() for c in reason.split("< ")[-1][:3]):
+                    reason_categories["confidence_below_threshold"] += 1
+                elif "mtf" in r_lower or "MTF" in reason:
+                    reason_categories["mtf_rejected"] += 1
+                elif "4h" in r_lower or "4H" in reason:
+                    reason_categories["4h_trend_rejected"] += 1
+                elif "sector" in r_lower:
+                    reason_categories["sector_limit"] += 1
+                elif "cooldown" in r_lower:
+                    reason_categories["symbol_cooldown"] += 1
+                elif "min ₹" in reason or "pos ₹" in reason:
+                    reason_categories["position_too_small"] += 1
+                elif "drawdown" in r_lower:
+                    reason_categories["drawdown_breaker"] += 1
+                elif "time_filter" in r_lower:
+                    reason_categories["time_filter"] += 1
+                else:
+                    reason_categories["other"] += 1
+            logger.warning(
+                "Paper scan SKIP BREAKDOWN: %s",
+                " | ".join(f"{k}={v}" for k, v in sorted(reason_categories.items(), key=lambda x: -x[1])),
+            )
+            # Log first 10 individual reasons for debugging detail
+            for reason in scan_result["skipped_reasons"][:10]:
+                logger.info("  skip: %s", reason)
 
 
 # --- Orchestrator callback functions ---
