@@ -22,21 +22,25 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 
 # NSE Trading Holidays — 2026
-# Reviewed: 2026-04-30. Update before Jan 2027 with NSE's published list.
+# Reviewed: 2026-11-04 against NSE's 15 weekday equity holidays for 2026.
+# Weekend holidays (Mahashivratri 15 Feb, Id-Ul-Fitr 21 Mar, Independence Day
+# 15 Aug, Diwali Laxmi Pujan 8 Nov — muhurat session) need no entry.
+# Update before Jan 2027 with NSE's published list.
 NSE_HOLIDAYS_2026: frozenset[date] = frozenset({
     date(2026, 1, 26),    # Republic Day
-    date(2026, 2, 19),    # Mahashivratri
-    date(2026, 3, 4),     # Holi
-    date(2026, 3, 31),    # Eid-ul-Fitr (Ramzan Id)
+    date(2026, 3, 3),     # Holi
+    date(2026, 3, 26),    # Shri Ram Navami
+    date(2026, 3, 31),    # Shri Mahavir Jayanti
     date(2026, 4, 3),     # Good Friday
-    date(2026, 4, 14),    # Dr Ambedkar Jayanti / Mahavir Jayanti
+    date(2026, 4, 14),    # Dr Baba Saheb Ambedkar Jayanti
     date(2026, 5, 1),     # Maharashtra Day
-    date(2026, 5, 27),    # Eid-ul-Adha (Bakri Id)
-    date(2026, 8, 15),    # Independence Day  (Saturday — already weekend)
-    date(2026, 8, 26),    # Ganesh Chaturthi
+    date(2026, 5, 28),    # Bakri Id
+    date(2026, 6, 26),    # Muharram
+    date(2026, 9, 14),    # Ganesh Chaturthi
     date(2026, 10, 2),    # Mahatma Gandhi Jayanti
-    date(2026, 10, 21),   # Diwali Laxmi Pujan (special muhurat session — full day off)
-    date(2026, 11, 4),    # Guru Nanak Jayanti
+    date(2026, 10, 20),   # Dussehra
+    date(2026, 11, 10),   # Diwali Balipratipada
+    date(2026, 11, 24),   # Prakash Gurpurb Sri Guru Nanak Dev
     date(2026, 12, 25),   # Christmas
 })
 

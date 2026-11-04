@@ -55,7 +55,14 @@ class TestMarketCalendar:
         assert is_trading_day(date(2026, 4, 3)) is False
 
     def test_diwali_blocked(self):
-        assert is_trading_day(date(2026, 10, 21)) is False
+        assert is_trading_day(date(2026, 11, 10)) is False
+
+    def test_guru_nanak_jayanti_blocked(self):
+        assert is_trading_day(date(2026, 11, 24)) is False
+
+    def test_nov_4_2026_is_trading_day(self):
+        # Regression: was wrongly listed as Guru Nanak Jayanti, skipping a full session.
+        assert is_trading_day(date(2026, 11, 4)) is True
 
     def test_datetime_input_uses_ist_date(self):
         dt = datetime(2026, 4, 29, 10, 0, tzinfo=IST)
