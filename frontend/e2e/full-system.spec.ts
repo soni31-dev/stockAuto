@@ -1,6 +1,14 @@
 import { test, expect, Page } from '@playwright/test'
 
-const CREDENTIALS = { username: 'admin', password: 'admin123' }
+// Credentials come from the environment so they never live in the repo:
+//   E2E_USERNAME=admin E2E_PASSWORD=... npx playwright test
+const CREDENTIALS = {
+  username: process.env.E2E_USERNAME ?? 'admin',
+  password: process.env.E2E_PASSWORD ?? '',
+}
+if (!CREDENTIALS.password) {
+  throw new Error('Set E2E_PASSWORD (and optionally E2E_USERNAME) to run the e2e tests')
+}
 
 // Helper: login and return authenticated page
 async function login(page: Page) {
