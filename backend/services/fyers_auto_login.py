@@ -126,13 +126,20 @@ def auto_login(
     # Step 4: Get auth code via OAuth
     logger.info("FYERS auto-login step 4: get auth_code")
     app_id_hash = hashlib.sha256(f"{app_id}:{secret_key}".encode()).hexdigest()
+    # The App ID suffix is the app type: "XXXX-100" (web app) or "XXXX-200"
+    # (the static-IP app FYERS issues for algo order placement under the SEBI
+    # retail-algo rules). FYERS rejects step 4 with "apptype mismatch" if the
+    # appType sent here differs from the suffix, so derive it instead of
+    # hardcoding "100".
+    app_part, _, app_type = app_id.partition("-")
+    app_type = app_type or "100"
     r4 = requests.post(
         f"{FYERS_API}/token",
         json={
             "fyers_id": fyers_id,
-            "app_id": app_id.split("-")[0],  # Just the app part without -100
+            "app_id": app_part,
             "redirect_uri": redirect_url,
-            "appType": "100",
+            "appType": app_type,
             "code_challenge": "",
             "state": "auto_login",
             "scope": "",

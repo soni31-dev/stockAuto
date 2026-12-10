@@ -111,6 +111,32 @@ class TestAutoLogin:
         # Verify all 4 HTTP calls were made
         assert mock_post.call_count == 4
 
+    @pytest.mark.parametrize("app_id,expected_part,expected_type", [
+        ("TESTAPP123-100", "TESTAPP123", "100"),
+        ("5W0T9U6IMY-200", "5W0T9U6IMY", "200"),  # static-IP algo app
+    ])
+    def test_app_type_derived_from_app_id_suffix(self, app_id, expected_part, expected_type):
+        """Step 4 must send the App ID's own type, or FYERS answers 'apptype mismatch'."""
+        from backend.services.fyers_auto_login import auto_login
+
+        with patch("requests.post") as mock_post, \
+             patch("fyers_apiv3.fyersModel.SessionModel") as mock_session_cls:
+            mock_post.side_effect = self._mock_responses()
+            mock_session_cls.return_value = _mock_fyers_session()
+
+            auto_login(
+                fyers_id="FAI99999",
+                totp_secret="JBSWY3DPEHPK3PXP",
+                pin="1234",
+                app_id=app_id,
+                secret_key="TESTSECRET",
+                redirect_url="https://127.0.0.1",
+            )
+
+        step4_body = mock_post.call_args_list[3].kwargs["json"]
+        assert step4_body["app_id"] == expected_part
+        assert step4_body["appType"] == expected_type
+
     def test_totp_failure_raises(self):
         from backend.services.fyers_auto_login import auto_login, FyersAutoLoginError
 
