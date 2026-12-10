@@ -1,7 +1,7 @@
 # Client Demo Guide — Algo Trading System
 
 **URL:** https://stockauto.duckdns.org
-**Login:** admin / admin123
+**Login:** your admin credentials (stored outside the repo)
 **Duration:** 30-45 minutes
 **Best time:** During market hours (9:15 AM - 3:30 PM IST) for live data demos
 
@@ -10,12 +10,12 @@
 ## Pre-Demo Checklist (do 10 minutes before)
 
 1. Open https://stockauto.duckdns.org — verify it loads
-2. Login with admin/admin123
+2. Log in with your admin credentials
 3. Check Accounts page — primary account should show "connected"
 4. Check System Status — all health cards should be green/healthy
 5. Open a second tab with server logs (optional):
    ```
-   ssh root@stockauto.duckdns.org "journalctl -u stock-automation -f"
+   ssh <user>@<your-server> "journalctl -u stock-automation -f"
    ```
 
 ---
@@ -234,7 +234,7 @@ If the demo is during 9:15 AM - 3:30 PM IST:
 1. **Show Dashboard** — positions updating in real-time via WebSocket
 2. **Show server logs** — pattern scanning on each candle close
    ```
-   ssh root@stockauto.duckdns.org "journalctl -u stock-automation -f --no-pager"
+   ssh <user>@<your-server> "journalctl -u stock-automation -f --no-pager"
    ```
    Look for:
    - "Running daily stock selection" (after 9:10)

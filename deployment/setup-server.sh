@@ -23,7 +23,7 @@ DB_USER="trading_user"
 DB_PASSWORD="$(openssl rand -base64 24)"  # auto-generated
 FERNET_KEY=""  # will be generated
 JWT_SECRET=""  # will be generated
-ADMIN_PASSWORD="admin123"  # change this!
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(openssl rand -base64 18)}"  # pass ADMIN_PASSWORD=... or a random one is generated
 GITHUB_REPO="https://github.com/soni31-dev/stockAuto.git"
 DOMAIN=""  # set this if you have a domain, leave empty for IP-only
 
