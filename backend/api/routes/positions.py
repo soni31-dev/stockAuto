@@ -129,8 +129,36 @@ async def get_positions(
     )
 
 
+# Broker positions are shared by every dashboard's /ws/positions loop (one
+# tick per second each) and the REST endpoint. Polling FYERS on every tick
+# spent the account's per-minute API budget on its own (2 dashboards = 120
+# calls/min against a 50/min plan) and starved the scan, so serve a cached
+# copy and refresh it at most once per TTL.
+BROKER_POSITIONS_TTL_SECONDS = 15.0
+_broker_positions_cache: dict = {"at": 0.0, "positions": []}
+
+
 def _fetch_broker_positions() -> list[PositionResponse]:
-    """Fetch open positions from FYERS for all connected accounts."""
+    """Open FYERS positions for all connected accounts (cached, see TTL above)."""
+    import time
+    now = time.monotonic()
+    if now - _broker_positions_cache["at"] < BROKER_POSITIONS_TTL_SECONDS:
+        return list(_broker_positions_cache["positions"])
+    # Stamp before fetching so concurrent ticks reuse the old copy meanwhile;
+    # on failure the stale copy is served until the next TTL window.
+    _broker_positions_cache["at"] = now
+    positions = _fetch_broker_positions_uncached()
+    if positions is not None:
+        _broker_positions_cache["positions"] = positions
+    return list(_broker_positions_cache["positions"])
+
+
+def _fetch_broker_positions_uncached() -> list[PositionResponse] | None:
+    """Fetch open positions from FYERS for all connected accounts.
+
+    Returns None if any account's fetch failed, so the caller keeps its last
+    good copy rather than showing positions as vanished.
+    """
     from backend.services.account_auth_manager import get_account_auth_manager
 
     mgr = get_account_auth_manager()
@@ -152,6 +180,7 @@ def _fetch_broker_positions() -> list[PositionResponse]:
         logger.debug("No authenticated accounts — skipping broker position fetch")
         return positions
 
+    failed = False
     for account_id in (mgr.authenticated_account_ids or []):
         fyers_model = mgr._managers.get(account_id)
         if not fyers_model or not fyers_model._fyers_model:
@@ -161,6 +190,7 @@ def _fetch_broker_positions() -> list[PositionResponse]:
             resp = fyers_model._fyers_model.positions()
             if not isinstance(resp, dict) or resp.get("s") != "ok":
                 logger.warning("FYERS positions fetch failed for %s: %s", account_id, resp)
+                failed = True
                 continue
 
             net_positions = resp.get("netPositions", resp.get("data", []))
@@ -190,8 +220,9 @@ def _fetch_broker_positions() -> list[PositionResponse]:
                 ))
         except Exception as e:
             logger.error("Error fetching FYERS positions for %s: %s", account_id, e)
+            failed = True
 
-    return positions
+    return None if failed else positions
 
 
 # --- Confidence Breakdown Endpoint (Story 14.2) ---

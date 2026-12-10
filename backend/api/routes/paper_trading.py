@@ -3,13 +3,14 @@
 Story 17.1 & 17.2: Paper Trading Mode and Performance Tracking
 """
 
+import asyncio
 import logging
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.dependencies import get_current_user, get_db
@@ -498,17 +499,80 @@ def _fetch_candles(fyers_client, symbol: str, resolution: str, days: int) -> lis
     response = fyers_client.history(data=data)
     if response.get("s") != "ok":
         return []
+    tf_map = {"5": "5M", "15": "15M", "60": "1H", "240": "4H"}
+    return _rows_to_candles(response.get("candles", []), symbol, tf_map.get(resolution, "5M"))
+
+
+def _batch_ltps(fyers_client, symbols: list[str]) -> dict[str, float]:
+    """Last traded prices for many symbols in one quotes call per 50 symbols."""
+    ltps: dict[str, float] = {}
+    unique = list(dict.fromkeys(symbols))
+    for i in range(0, len(unique), 50):
+        chunk = unique[i:i + 50]
+        try:
+            resp = fyers_client.quotes(data={"symbols": ",".join(chunk)})
+        except Exception as exc:
+            logger.warning("Batch quotes failed for %d symbols: %s", len(chunk), exc)
+            continue
+        if not isinstance(resp, dict) or resp.get("s") != "ok":
+            logger.warning("Batch quotes failed for %d symbols: %s", len(chunk),
+                           resp.get("message") if isinstance(resp, dict) else resp)
+            continue
+        for d in resp.get("d") or []:
+            lp = (d.get("v") or {}).get("lp")
+            if d.get("n") and lp is not None:
+                ltps[d["n"]] = lp
+    return ltps
+
+
+def _rows_to_candles(rows: list, symbol: str, timeframe: str) -> list:
     from backend.core.pattern_detector import CandleData
-    tf_map = {"5": "5M", "15": "15M", "60": "1H"}
+    ist = timezone(timedelta(hours=5, minutes=30))
     return [
         CandleData(
             open=Decimal(str(c[1])), high=Decimal(str(c[2])),
             low=Decimal(str(c[3])), close=Decimal(str(c[4])),
-            volume=int(c[5]), symbol=symbol, timeframe=tf_map.get(resolution, "5M"),
-            timestamp=datetime.fromtimestamp(c[0], tz=timezone(timedelta(hours=5, minutes=30))),
+            volume=int(c[5]), symbol=symbol, timeframe=timeframe,
+            timestamp=datetime.fromtimestamp(c[0], tz=ist),
         )
-        for c in response.get("candles", [])
+        for c in rows
     ]
+
+
+# Per-timeframe lookback windows (days) — the same windows the scan used when
+# it fetched each timeframe separately. 4H stays at 10 days: see the note at
+# the 4H trend check.
+SCAN_TF_WINDOWS = {"5M": (5, 10), "15M": (15, 15), "1H": (60, 30), "4H": (240, 10)}
+
+
+def _fetch_scan_candles(fyers_client, symbol: str) -> tuple[dict, str | None]:
+    """One FYERS history call per symbol; 15M/1H/4H are resampled from 5M.
+
+    Runs in a worker thread (asyncio.to_thread) so the rate limiter can wait
+    for a free slot without stalling the event loop.
+
+    Returns ({"5M": [...], "15M": [...], "1H": [...], "4H": [...]}, error).
+    error is the FYERS message when the fetch failed, else None.
+    """
+    from backend.core.candle_aggregator import resample, since
+
+    max_days = max(days for _, days in SCAN_TF_WINDOWS.values())
+    today = date.today()
+    response = fyers_client.history(data={
+        "symbol": symbol, "resolution": "5", "date_format": "1",
+        "range_from": str(today - timedelta(days=max_days)),
+        "range_to": str(today), "cont_flag": "1",
+    })
+    if not isinstance(response, dict) or response.get("s") != "ok":
+        msg = response.get("message") if isinstance(response, dict) else str(response)
+        return {tf: [] for tf in SCAN_TF_WINDOWS}, str(msg or "unknown error")
+
+    rows_5m = response.get("candles", []) or []
+    out = {}
+    for tf, (minutes, days) in SCAN_TF_WINDOWS.items():
+        rows = resample(since(rows_5m, days, today), minutes)
+        out[tf] = _rows_to_candles(rows, symbol, tf)
+    return out, None
 
 
 def _candle_order_flow_score(candles, direction: str) -> float:
@@ -649,26 +713,38 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
     """Cancel the broker's standing SL order, place a market close, and update DB.
 
     Cancelling the SL first prevents double execution (both SL-MKT and our
-    market close order firing).  If cancellation fails we still proceed —
-    worst case the broker rejects our close as "no position".
+    market close order firing).
 
-    Returns True if close order was placed successfully, False otherwise.
+    The DB row is only marked CLOSED when the position is actually flat:
+    either our close order was accepted, or (close rejected) the broker shows
+    no open quantity because the SL already executed. If the close is rejected
+    while the position is still open, the cancelled SL is re-placed and the
+    row stays OPEN so the next scan retries — previously the row was marked
+    CLOSED regardless, which left a live position with no stop and no
+    monitoring.
+
+    ``exit_price`` is the caller's reference price; when the close order's
+    fill can be read back from the order book, the actual fill is recorded.
+
+    Returns True if the position is closed, False if it is still open.
     """
     direction = position.direction  # "LONG" or "SHORT"
 
     # Cancel the standing SL order at broker to prevent double execution
+    sl_cancelled = False
     if position.sl_order_id:
         try:
             cancel_resp = await fyers_client.cancel_order(position.sl_order_id)
             if cancel_resp.success:
+                sl_cancelled = True
                 logger.info("Cancelled SL order %s before closing %s", position.sl_order_id, position.symbol)
             else:
-                logger.debug(
+                logger.warning(
                     "SL cancel returned %s for %s (may already be triggered)",
                     cancel_resp.message, position.symbol,
                 )
         except Exception as exc:
-            logger.debug("SL cancel exception for %s: %s (proceeding with close)", position.symbol, exc)
+            logger.warning("SL cancel exception for %s: %s (proceeding with close)", position.symbol, exc)
 
     # For LONG position: sell to close (side=-1). For SHORT: buy to close (side=1).
     close_side = -1 if direction == "LONG" else 1
@@ -686,25 +762,37 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
         "offlineOrder": False,
     }
 
-    order_placed = False
+    close_order_id = None
+    close_error = None
     try:
         resp = await fyers_client.place_order(close_payload)
         if resp.success:
-            order_placed = True
+            close_order_id = resp.order_id or "?"
             logger.warning(
                 "LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
-                position.symbol, direction, position.quantity, reason,
-                resp.order_id or "?",
+                position.symbol, direction, position.quantity, reason, close_order_id,
             )
         else:
-            logger.error(
-                "LIVE CLOSE ORDER failed: %s reason=%s fyers_msg=%s",
-                position.symbol, reason, resp.message,
-            )
+            close_error = resp.message
     except Exception as exc:
-        logger.error("LIVE CLOSE ORDER exception for %s: %s", position.symbol, exc)
+        close_error = str(exc)
 
-    # Update DB record regardless — mark closed so we don't try again
+    if close_order_id is None:
+        logger.critical(
+            "LIVE CLOSE ORDER failed: %s reason=%s error=%s",
+            position.symbol, reason, close_error,
+        )
+        if _broker_net_qty(fyers_client, position.symbol) == 0:
+            # Already flat at the broker (the SL executed) — record the close.
+            reason = f"{reason}|BROKER_ALREADY_FLAT"
+        else:
+            if sl_cancelled:
+                await _replace_protective_sl(fyers_client, position)
+            await db_session.commit()
+            return False
+    else:
+        exit_price = _order_fill_price(fyers_client, close_order_id) or exit_price
+
     IST = timezone(timedelta(hours=5, minutes=30))
     if position.direction == "LONG":
         pnl = round((exit_price - float(position.entry_price)) * position.quantity, 2)
@@ -719,7 +807,66 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
     position.closed_at = datetime.now(IST)
     await db_session.commit()
 
-    return order_placed
+    return True
+
+
+def _broker_net_qty(fyers_client, symbol: str) -> int | None:
+    """Net open quantity for symbol at the broker; None if it can't be read."""
+    try:
+        resp = fyers_client._fyers_model.positions()
+    except Exception as exc:
+        logger.warning("Broker position check failed for %s: %s", symbol, exc)
+        return None
+    if not isinstance(resp, dict) or resp.get("s") != "ok":
+        return None
+    for p in resp.get("netPositions") or []:
+        if p.get("symbol") == symbol:
+            return int(p.get("netQty", 0))
+    return 0
+
+
+def _order_fill_price(fyers_client, order_id: str) -> float | None:
+    """Average traded price of an order, if the order book shows it filled."""
+    try:
+        resp = fyers_client._fyers_model.orderbook()
+    except Exception:
+        return None
+    if not isinstance(resp, dict) or resp.get("s") != "ok":
+        return None
+    for o in resp.get("orderBook") or []:
+        if str(o.get("id")) == str(order_id) and o.get("filledQty") and o.get("tradedPrice"):
+            return float(o["tradedPrice"])
+    return None
+
+
+async def _replace_protective_sl(fyers_client, position: Position) -> None:
+    """Re-place the SL that was cancelled before a close order that failed."""
+    from backend.core.live_executor import _build_sl_order
+    req = LiveTradeRequest(
+        account_id=str(position.account_id), symbol=position.symbol,
+        timeframe=position.timeframe or "", direction=position.direction,
+        quantity=int(position.quantity), entry_price=float(position.entry_price),
+        stop_loss_price=float(position.sl_price), pattern_name="SL_RESTORE",
+        confidence_score=0,
+    )
+    try:
+        resp = await fyers_client.place_order(_build_sl_order(req))
+    except Exception as exc:
+        resp = None
+        err = str(exc)
+    else:
+        err = resp.message
+    if resp is not None and resp.success and resp.order_id:
+        position.sl_order_id = resp.order_id
+        logger.critical(
+            "Close failed for %s — protective SL re-placed: order_id=%s sl=%.2f",
+            position.symbol, resp.order_id, float(position.sl_price),
+        )
+    else:
+        logger.critical(
+            "Close failed for %s AND SL re-place failed (%s) — POSITION IS UNPROTECTED, "
+            "manual action required", position.symbol, err,
+        )
 
 
 async def _execute_paper_scan():
@@ -727,6 +874,8 @@ async def _execute_paper_scan():
     IST = timezone(timedelta(hours=5, minutes=30))
     scan_result = {
         "symbols_scanned": 0,
+        "symbols_total": 0,
+        "fetch_failures": 0,
         "patterns_found": 0,
         "trades_opened": 0,
         "trades_skipped": 0,
@@ -931,14 +1080,13 @@ async def _execute_paper_scan():
                     select(PaperPosition).where(PaperPosition.status == "OPEN")
                 )
                 open_pos = open_positions.scalars().all()
+                paper_ltps = _batch_ltps(fyers_client, [p.symbol for p in open_pos])
 
                 for pos in open_pos:
                     try:
-                        quote = fyers_client.quotes(data={"symbols": pos.symbol})
-                        if quote.get("s") != "ok" or not quote.get("d"):
+                        ltp = paper_ltps.get(pos.symbol)
+                        if ltp is None:
                             continue
-
-                        ltp = quote["d"][0]["v"]["lp"]
                         pos.current_price = ltp
 
                         # Calculate P&L
@@ -1162,9 +1310,10 @@ async def _execute_paper_scan():
                                 or (lpos.direction == "SHORT" and ltp >= sl)
                             )
                             if sl_hit:
-                                await _close_live_position(
+                                if not await _close_live_position(
                                     live_fyers, lpos, "STOP_LOSS", sl, live_session
-                                )
+                                ):
+                                    continue  # still open (SL restored); retry next scan
                                 scan_result["positions_closed"] += 1
                                 logger.warning(
                                     "LIVE SL HIT: %s %s ltp=%.2f sl=%.2f",
@@ -1174,9 +1323,10 @@ async def _execute_paper_scan():
 
                             # EXIT CHECK 2: TARGET at 2R
                             if current_r >= 2.0:
-                                await _close_live_position(
+                                if not await _close_live_position(
                                     live_fyers, lpos, "TARGET_2R", ltp, live_session
-                                )
+                                ):
+                                    continue  # still open (SL restored); retry next scan
                                 scan_result["positions_closed"] += 1
                                 logger.warning(
                                     "LIVE TARGET 2R: %s %s ltp=%.2f R=%.1f",
@@ -1346,6 +1496,7 @@ async def _execute_paper_scan():
         except Exception as exc:
             logger.warning("Open positions snapshot fetch failed: %s", exc)
 
+        scan_result["symbols_total"] = len(symbols)
         for symbol in symbols:
             if symbol in open_symbols:
                 continue  # Already have an open position
@@ -1376,10 +1527,18 @@ async def _execute_paper_scan():
                     logger.debug("Symbol cooldown check failed for %s: %s", symbol, exc)
 
             try:
-                # Fetch 3 timeframes
-                candles_5m = _fetch_candles(fyers_client, symbol, "5", 10)
-                candles_15m = _fetch_candles(fyers_client, symbol, "15", 15)
-                candles_1h = _fetch_candles(fyers_client, symbol, "60", 30)
+                # One FYERS call per symbol (15M/1H/4H resampled from 5M), in a
+                # worker thread so the rate limiter can pace it off the loop.
+                tf_candles_map, fetch_error = await asyncio.to_thread(
+                    _fetch_scan_candles, fyers_client, symbol
+                )
+                if fetch_error:
+                    scan_result["fetch_failures"] += 1
+                    logger.warning("Candle fetch failed for %s: %s", symbol, fetch_error)
+                    continue
+                candles_5m = tf_candles_map["5M"]
+                candles_15m = tf_candles_map["15M"]
+                candles_1h = tf_candles_map["1H"]
 
                 if len(candles_5m) < 5:
                     continue
@@ -1662,7 +1821,11 @@ async def _execute_paper_scan():
                     # chart (LONG) or below (SHORT).  Misaligned signals are skipped.
                     if tf_label == "1H":
                         try:
-                            candles_4h = _fetch_candles(fyers_client, symbol, "240", 10)
+                            # NOTE: a 10-day window yields ~14 4H candles, so the
+                            # >= 20 guard below never passes and this check is a
+                            # no-op (it was one before candles were resampled
+                            # too). Kept as-is pending a strategy decision.
+                            candles_4h = tf_candles_map["4H"]
                             if len(candles_4h) >= 20:
                                 closes_4h = [float(c.close) for c in candles_4h]
                                 from backend.core.indicators.ema_engine import EMACalculator as _EMACalc4H
@@ -1977,8 +2140,9 @@ async def _execute_paper_scan():
         _scan_status["last_run"] = datetime.now(timezone(timedelta(hours=5, minutes=30))).isoformat()
         _scan_status["last_result"] = scan_result
         logger.info(
-            "Paper scan: %d scanned, %d patterns, %d opened, %d skipped, %d updated, %d closed",
-            scan_result["symbols_scanned"], scan_result["patterns_found"],
+            "Paper scan: %d/%d scanned (%d fetch failures), %d patterns, %d opened, %d skipped, %d updated, %d closed",
+            scan_result["symbols_scanned"], scan_result["symbols_total"],
+            scan_result["fetch_failures"], scan_result["patterns_found"],
             scan_result["trades_opened"], scan_result["trades_skipped"],
             scan_result["positions_updated"], scan_result["positions_closed"],
         )

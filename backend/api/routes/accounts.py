@@ -433,17 +433,16 @@ async def get_account_funds(
         # FYERS returns: {"s": "ok", "code": 200, "fund_limit": [...], "message": ""}
         if result.get("s") == "ok":
             funds = result.get("fund_limit", [])
-            # Extract key fields by fund id
-            # id=1: Available Balance, id=10: Used Margin, id=11: Total Balance
-            available = next(
-                (f["equityAmount"] for f in funds if f.get("id") == 1), 0
-            )
-            used = next(
-                (f["equityAmount"] for f in funds if f.get("id") == 10), 0
-            )
-            total = next(
-                (f["equityAmount"] for f in funds if f.get("id") == 11), 0
-            )
+            # FYERS fund_limit ids (verified against a live response):
+            # 1 = Total Balance, 2 = Utilized Amount, 10 = Available Balance.
+            # There is no id 11.
+            def _amount(fund_id: int) -> float:
+                return next(
+                    (f["equityAmount"] for f in funds if f.get("id") == fund_id), 0
+                )
+            available = _amount(10)
+            used = _amount(2)
+            total = _amount(1)
             return {
                 "account_id": account_id,
                 "available_balance": available,

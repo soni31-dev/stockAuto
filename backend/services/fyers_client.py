@@ -76,6 +76,20 @@ class FyersAuthManager(BrokerAPI):
             CredentialManager.mask_credential(app_id) if app_id else "EMPTY",
         )
 
+    # Every SDK model assigned here — by this class or by AccountAuthManager —
+    # is wrapped so all of the account's calls share one FYERS API budget.
+    # See backend/services/fyers_rate_limiter.py.
+    @property
+    def _fyers_model(self):
+        return self.__dict__.get("_fyers_model_wrapped")
+
+    @_fyers_model.setter
+    def _fyers_model(self, model) -> None:
+        from backend.services.fyers_rate_limiter import get_limiter, wrap_fyers_model
+        self.__dict__["_fyers_model_wrapped"] = wrap_fyers_model(
+            model, get_limiter(self._app_id)
+        )
+
     @property
     def broker_name(self) -> BrokerName:
         return BrokerName.FYERS
