@@ -15,10 +15,11 @@ an account makes is counted in one sliding one-minute window:
   behind market-data reads. Data calls are held to ``data_limit`` per minute,
   which leaves the rest of the plan's budget as headroom for orders.
 * **Never block the event loop.** Called from a worker thread (e.g. via
-  ``asyncio.to_thread``) a data call sleeps until a slot frees up. Called on
-  the event-loop thread it does not sleep: if the budget is spent it returns
-  a FYERS-shaped error dict immediately, which every caller already treats
-  as a failed response.
+  ``asyncio.to_thread``) a data call sleeps until a slot frees up, and stops
+  short of the full budget (``EVENT_LOOP_RESERVE_PER_MINUTE``) so bulk work
+  can't starve the event loop. Called on the event-loop thread it does not
+  sleep: if the budget is spent it returns a FYERS-shaped error dict
+  immediately, which every caller already treats as a failed response.
 """
 
 from __future__ import annotations
@@ -36,6 +37,12 @@ logger = logging.getLogger(__name__)
 # Data calls per rolling minute. The Standard plan allows 50 total; 40 keeps
 # 10/min free for orders, cancels and auth checks. Raise it on FYERS Prime.
 DEFAULT_DATA_CALLS_PER_MINUTE = int(os.getenv("FYERS_DATA_CALLS_PER_MINUTE", "40"))
+
+# Of the data budget, this many calls/min are kept free of bulk work: calls
+# that wait in worker threads (scan candle fetches, stock selection) stop at
+# data_limit - reserve, so quick calls on the event loop (position checks,
+# square-off quotes) still find a slot while a scan is running.
+EVENT_LOOP_RESERVE_PER_MINUTE = 10
 
 # Longest a worker thread waits for a data slot before giving up.
 MAX_WAIT_SECONDS = 90.0
@@ -76,23 +83,25 @@ class SlidingWindowLimiter:
             self._prune(now)
             self._calls.append(now)
 
-    def try_acquire(self) -> float:
-        """Take a data slot if one is free. Returns 0 on success, else seconds to wait."""
+    def try_acquire(self, limit: int | None = None) -> float:
+        """Take a data slot if fewer than ``limit`` (default data_limit) calls
+        are in the window. Returns 0 on success, else seconds to wait."""
+        limit = self.data_limit if limit is None else max(1, limit)
         with self._lock:
             now = self._clock()
             self._prune(now)
-            if len(self._calls) < self.data_limit:
+            if len(self._calls) < limit:
                 self._calls.append(now)
                 return 0.0
             # Wait until enough old calls age out to get back under the limit.
-            idx = len(self._calls) - self.data_limit
+            idx = len(self._calls) - limit
             return max(0.01, self.period - (now - self._calls[idx]))
 
-    def acquire(self, max_wait: float) -> bool:
+    def acquire(self, max_wait: float, limit: int | None = None) -> bool:
         """Block (in the calling thread) until a data slot is free, up to max_wait."""
         waited = 0.0
         while True:
-            wait = self.try_acquire()
+            wait = self.try_acquire(limit)
             if wait == 0.0:
                 return True
             if waited + wait > max_wait:
@@ -150,7 +159,10 @@ class _LimitedMethod:
         if _on_event_loop_thread():
             ok = limiter.try_acquire() == 0.0
         else:
-            ok = limiter.acquire(MAX_WAIT_SECONDS)
+            ok = limiter.acquire(
+                MAX_WAIT_SECONDS,
+                limit=limiter.data_limit - EVENT_LOOP_RESERVE_PER_MINUTE,
+            )
         if not ok:
             logger.warning("FYERS %s skipped: local data budget (%d/min) exhausted",
                            self._name, limiter.data_limit)

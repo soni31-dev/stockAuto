@@ -503,6 +503,79 @@ def _fetch_candles(fyers_client, symbol: str, resolution: str, days: int) -> lis
     return _rows_to_candles(response.get("candles", []), symbol, tf_map.get(resolution, "5M"))
 
 
+async def _prioritise_watchlist(symbols: list[str]) -> list[str]:
+    """Reorder symbols so today's daily_watchlist picks come first, by rank."""
+    try:
+        async with get_async_session() as s:
+            result = await s.execute(text(
+                "SELECT symbol FROM daily_watchlist "
+                "WHERE selection_date = CURRENT_DATE ORDER BY rank"
+            ))
+            picks = [r[0] for r in result.fetchall()]
+    except Exception as exc:
+        logger.warning("Watchlist priority unavailable: %s", exc)
+        return symbols
+    return order_by_priority(symbols, picks)
+
+
+def order_by_priority(symbols: list[str], picks: list[str]) -> list[str]:
+    """picks (in pick order) that are in symbols, then the rest in original order."""
+    universe = set(symbols)
+    first = [p for p in dict.fromkeys(picks) if p in universe]
+    chosen = set(first)
+    return first + [s for s in symbols if s not in chosen]
+
+
+async def _load_fii_dii_bias():
+    """Today's confirmed FII/DII bias and a configured adjuster.
+
+    Returns (bias | None, FIIDIIAdjuster). bias is None when there is not
+    enough history; the dimension is then reported missing and its weight is
+    redistributed, as before this was wired in.
+    """
+    from backend.core.fii_dii_adjustment import FIIDIIAdjuster, FIIDIIAdjustmentConfig
+    from backend.core.fii_dii_bias import FIIDIIBiasConfig, resolve_effective_bias
+    from backend.models.fii_dii_data import FIIDIIData
+
+    adjuster = FIIDIIAdjuster()
+    try:
+        async with get_async_session() as s:
+            bias_cfg = await s.run_sync(FIIDIIBiasConfig.from_database)
+            adj_cfg = await s.run_sync(FIIDIIAdjustmentConfig.from_database)
+            adjuster = FIIDIIAdjuster(adj_cfg)
+            result = await s.execute(
+                select(FIIDIIData)
+                .where(FIIDIIData.fii_net_cr.isnot(None), FIIDIIData.dii_net_cr.isnot(None))
+                .order_by(FIIDIIData.data_date.desc())
+                .limit(30)
+            )
+            rows = list(result.scalars().all())
+    except Exception as exc:
+        logger.warning("FII/DII bias unavailable: %s", exc)
+        return None, adjuster
+
+    # Older rows were saved under weekend/holiday dates as duplicates of the
+    # previous session (scraper bug, now fixed) — count trading days only.
+    rows = [r for r in reversed(rows) if is_trading_day(r.data_date)]
+    bias_result = resolve_effective_bias(rows, bias_cfg)
+    if bias_result is None:
+        logger.info("FII/DII bias: insufficient history (%d trading days)", len(rows))
+        return None, adjuster
+    logger.info(
+        "FII/DII bias for %s: combined=%s effective=%s confirmed=%s",
+        bias_result.bias_date, bias_result.combined_bias.value,
+        bias_result.effective_bias.value, bias_result.is_confirmed,
+    )
+    return bias_result.effective_bias, adjuster
+
+
+def _fii_dii_points(bias, adjuster, direction: str):
+    """FII/DII dimension input (-5..+10) for a trade direction, or None."""
+    if bias is None:
+        return None
+    return adjuster.calculate_adjustment(bias, direction).adjustment_points
+
+
 def _batch_ltps(fyers_client, symbols: list[str]) -> dict[str, float]:
     """Last traded prices for many symbols in one quotes call per 50 symbols."""
     ltps: dict[str, float] = {}
@@ -540,9 +613,10 @@ def _rows_to_candles(rows: list, symbol: str, timeframe: str) -> list:
 
 
 # Per-timeframe lookback windows (days) — the same windows the scan used when
-# it fetched each timeframe separately. 4H stays at 10 days: see the note at
-# the 4H trend check.
-SCAN_TF_WINDOWS = {"5M": (5, 10), "15M": (15, 15), "1H": (60, 30), "4H": (240, 10)}
+# it fetched each timeframe separately, except 4H: it used 10 days (~14 bars),
+# which never satisfied the 4H trend check's 20-bar EMA requirement, so that
+# filter silently never ran. 30 days gives ~40 bars at no extra API cost.
+SCAN_TF_WINDOWS = {"5M": (5, 10), "15M": (15, 15), "1H": (60, 30), "4H": (240, 30)}
 
 
 def _fetch_scan_candles(fyers_client, symbol: str) -> tuple[dict, str | None]:
@@ -943,6 +1017,11 @@ async def _execute_paper_scan():
 
         base_universe = FNO_MIDCAP_ADDITIONS if scan_universe_mode == "30" else EXPANDED_UNIVERSE
         symbols = [s for s in base_universe if s not in BANNED_SYMBOLS]
+        # Scan today's 9:10 stock-selection picks first. With the FYERS data
+        # budget a full scan takes ~2 minutes; this puts the strongest
+        # candidates at the front so they are checked within seconds of the
+        # candle close. Nothing is added or dropped — only the order changes.
+        symbols = await _prioritise_watchlist(symbols)
         logger.info(
             "Symbol universe: mode=%s, %d symbols (%d banned)",
             scan_universe_mode, len(symbols), len(BANNED_SYMBOLS),
@@ -1481,6 +1560,10 @@ async def _execute_paper_scan():
         except Exception:
             pass
 
+        # FII/DII institutional-flow bias — market-wide, computed once per scan
+        # and turned into the 6th scoring dimension per trade direction.
+        fii_bias, fii_adjuster = await _load_fii_dii_bias()
+
         # Snapshot of currently open positions for sector-limit checks
         open_positions_snapshot: list[dict] = []
         try:
@@ -1702,6 +1785,7 @@ async def _execute_paper_scan():
                         order_flow=of_score,
                         ema=indicators["ema"], rsi=indicators["rsi"],
                         macd=indicators["macd"], sr_vwap=indicators["sr_vwap"],
+                        fii_dii=_fii_dii_points(fii_bias, fii_adjuster, pattern.direction.value),
                     )
 
                     # Apply regime-conditional confidence adjustment
@@ -1796,6 +1880,7 @@ async def _execute_paper_scan():
                                     symbol=symbol, timeframe="1H",
                                     ema=one_h_ind["ema"], rsi=one_h_ind["rsi"],
                                     macd=one_h_ind["macd"], sr_vwap=one_h_ind["sr_vwap"],
+                                    fii_dii=_fii_dii_points(fii_bias, fii_adjuster, pattern.direction.value),
                                 )
                                 one_h_conf = one_h_score.final_score
 
@@ -1821,11 +1906,7 @@ async def _execute_paper_scan():
                     # chart (LONG) or below (SHORT).  Misaligned signals are skipped.
                     if tf_label == "1H":
                         try:
-                            # NOTE: a 10-day window yields ~14 4H candles, so the
-                            # >= 20 guard below never passes and this check is a
-                            # no-op (it was one before candles were resampled
-                            # too). Kept as-is pending a strategy decision.
-                            candles_4h = tf_candles_map["4H"]
+                            candles_4h = tf_candles_map["4H"]  # ~30 days, ~40 bars
                             if len(candles_4h) >= 20:
                                 closes_4h = [float(c.close) for c in candles_4h]
                                 from backend.core.indicators.ema_engine import EMACalculator as _EMACalc4H
@@ -2309,13 +2390,21 @@ async def _execute_stock_selection():
     start_date = end_date - timedelta(days=30)
 
     watchlist = []
+    fetch_failures = 0
     for symbol in NIFTY_50_FALLBACK:
         try:
-            data = fyers_client.history(data={
+            # Worker thread: the FYERS rate limiter waits for a free slot
+            # there instead of failing fast as it does on the event loop.
+            data = await asyncio.to_thread(fyers_client.history, data={
                 "symbol": symbol, "resolution": "D",
                 "date_format": "1", "range_from": str(start_date),
                 "range_to": str(end_date), "cont_flag": "1",
             })
+            if data.get("s") != "ok":
+                fetch_failures += 1
+                logger.warning("Stock selection fetch failed for %s: %s",
+                               symbol, data.get("message"))
+                continue
             candles = data.get("candles", [])
             if not candles or len(candles) < 5:
                 continue
@@ -2369,7 +2458,9 @@ async def _execute_stock_selection():
                     "rank": i + 1})
             await session.commit()
 
-    logger.info("Stock selection: %d symbols selected for today", len(watchlist))
+    logger.info("Stock selection: %d symbols selected for today (%d fetch failures)",
+                len(watchlist), fetch_failures)
+    return len(watchlist)
 
 
 async def _execute_regime_check():

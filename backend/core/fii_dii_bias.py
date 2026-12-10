@@ -374,6 +374,36 @@ class FIIDIIBiasClassifier:
         self._confirmed_bias = FIIDIIBias.NEUTRAL
 
 
+def resolve_effective_bias(
+    rows: list, config: FIIDIIBiasConfig | None = None,
+) -> FIIDIIBiasResult | None:
+    """Today's effective bias from FII/DII history, with persistence applied.
+
+    The classifier's anti-whipsaw rule counts how many *consecutive
+    classifications* agreed, which a long-lived classifier accumulates one
+    day at a time. A caller that builds a fresh classifier per scan would
+    never reach ``persistence_days`` and always get NEUTRAL, so replay the
+    last few days in order: one lookback window ending on each day.
+
+    Args:
+        rows: FIIDIIData-like rows (fii_net_cr, dii_net_cr, data_date),
+              chronological (oldest first), trading days only.
+
+    Returns:
+        The result for the latest day, or None if there is too little data.
+    """
+    cfg = config if config is not None else FIIDIIBiasConfig.defaults()
+    lookback = cfg.lookback_days
+    if len(rows) < lookback:
+        return None
+    classifier = FIIDIIBiasClassifier(cfg)
+    first_end = max(lookback, len(rows) - (cfg.persistence_days + 2))
+    result = None
+    for end in range(first_end, len(rows) + 1):
+        result = classifier.classify(rows[end - lookback:end])
+    return result
+
+
 def format_bias_alert(old_bias: FIIDIIBias, result: FIIDIIBiasResult) -> str:
     """Format a notification message for a confirmed bias change.
 

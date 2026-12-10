@@ -59,8 +59,13 @@ export default function Watchlist() {
   const handleForceRefresh = async () => {
     setRefreshing(true)
     try {
+      // Selection runs server-side in the background (~1-2 min within the
+      // FYERS API budget); re-read the list as it lands.
       await api.post('/api/v1/watchlist/refresh')
-      await fetchWatchlist()
+      for (let i = 0; i < 10; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 15_000))
+        await fetchWatchlist()
+      }
     } catch (err) {
       console.error('Failed to refresh watchlist', err)
     } finally {

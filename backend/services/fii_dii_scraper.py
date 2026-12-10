@@ -18,7 +18,7 @@ Contains:
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 import aiohttp
@@ -256,9 +256,15 @@ class FIIDIIScraper:
                 data_source="nse_api",
             )
 
+        # Use the trading date NSE reports, not the day we happened to run.
+        # The scrape runs daily (weekends too); stamping target_date saved
+        # Friday's figures again as Saturday's and Sunday's rows, which then
+        # counted as extra days in the FII/DII bias lookback.
+        data_date = _parse_nse_date(fii_data.get("date")) or target_date
+
         try:
             return FIIDIIResult(
-                data_date=target_date,
+                data_date=data_date,
                 fii_buy_cr=Decimal(str(fii_data["buyValue"])),
                 fii_sell_cr=Decimal(str(fii_data["sellValue"])),
                 fii_net_cr=Decimal(str(fii_data["netValue"])),
@@ -278,6 +284,17 @@ class FIIDIIScraper:
                 error_reason=f"Failed to parse response values: {exc}",
                 data_source="nse_api",
             )
+
+
+def _parse_nse_date(value) -> date | None:
+    """Parse NSE's "11-Mar-2026" date format; None if absent or malformed."""
+    if not value:
+        return None
+    try:
+        return datetime.strptime(str(value).strip(), "%d-%b-%Y").date()
+    except ValueError:
+        logger.warning("Unrecognised NSE FII/DII date %r — using run date", value)
+        return None
 
 
 def format_fii_dii_alert(result: FIIDIIResult) -> str:

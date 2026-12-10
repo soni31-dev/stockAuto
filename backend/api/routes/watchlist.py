@@ -32,6 +32,35 @@ async def get_daily_watchlist(user=Depends(get_current_user)):
     return {"watchlist": [], "generated_at": None, "total": 0}
 
 
+_refresh_task = None
+
+
+@router.post("/watchlist/refresh", status_code=202)
+async def refresh_daily_watchlist(user=Depends(get_current_user)):
+    """Re-run today's stock selection (the 9:10 job) on demand.
+
+    Selection makes ~50 FYERS history calls and, within the account's API
+    budget, takes 1-2 minutes — longer than the proxy timeout — so it runs in
+    the background. Poll GET /watchlist for the result.
+    """
+    import asyncio
+    from backend.api.routes.paper_trading import _execute_stock_selection
+
+    global _refresh_task
+    if _refresh_task is not None and not _refresh_task.done():
+        return {"status": "already_running"}
+
+    async def _run():
+        try:
+            await _execute_stock_selection()
+        except Exception:
+            logger.exception("Manual watchlist refresh failed")
+
+    _refresh_task = asyncio.create_task(_run())
+    logger.info("Manual watchlist refresh started by %s", user)
+    return {"status": "started"}
+
+
 @router.get("/fii-dii")
 async def get_fii_dii_data(user=Depends(get_current_user)):
     """Get latest FII/DII data from DB."""

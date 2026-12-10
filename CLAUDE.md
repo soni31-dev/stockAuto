@@ -28,11 +28,11 @@ pytest tests/ -v                        # All tests
 pytest tests/test_risk_manager.py -v    # Single file
 pytest tests/test_risk_manager.py::TestPositionSizing::test_caps_at_limit -v  # Single test
 pytest -m "not broker_api"              # Skip live broker API tests
-pytest --cov=backend --cov-report=html  # With coverage (NOT --cov=src; pytest.ini's
-                                        # coverage source=src is stale — code is in backend/)
+pytest --cov=backend --cov-report=html  # With coverage
 ```
 
-- `asyncio_mode = auto` in `pytest.ini` — async tests need no `@pytest.mark.asyncio`.
+- `asyncio_mode = auto` in `pytest.ini` — async tests need no `@pytest.mark.asyncio` (older tests still carry it; harmless). Keep pytest settings inside the `[pytest]` section — they were once below `[coverage:*]` and silently ignored.
+- `requirements-dev.txt` pins pytest 9.0.2 / pytest-asyncio 1.3.0; newer FastAPI returns 401 (not 403) for missing auth, which is why some API tests fail locally.
 - Many tests hit a real PostgreSQL instance. `tests/conftest.py` loads `config/.env` if present, else falls back to `localhost:5432/stock_automation`. Tests marked `database` / `broker_api` will fail without those services.
 - Markers: `unit`, `integration`, `e2e`, `slow`, `database`, `redis`, `broker_api`.
 
