@@ -1,6 +1,15 @@
 # Stock Automation Trading System
 
-An automated algorithmic trading system for Indian stock markets (NSE/BSE) with pattern detection, multi-timeframe analysis, and comprehensive risk management.
+An open-source algorithmic trading system for Indian stock markets (NSE/BSE) with pattern detection, multi-timeframe analysis, and comprehensive risk management.
+
+**Highlights**
+
+- **Signals:** chart and ORB pattern detection, EMA/RSI/MACD/ADX/ATR/VWAP engines, order-book imbalance, volume profile and volume delta, FII/DII bias, market-regime detection
+- **Risk & exits:** position sizing, daily drawdown limits, sector limits, kill switch, trailing and breakeven stop-losses, time- and momentum-based exits
+- **Execution:** FYERS (primary) with Zerodha failover, paper-trading mode, multi-account live trading, crash recovery
+- **Tooling:** backtesting engine and metrics, FastAPI backend, React + TypeScript dashboard, 100+ pytest test modules, Playwright end-to-end tests
+
+> ⚠️ **Disclaimer:** This software is for educational and research purposes. Trading involves substantial risk of loss. It is not investment advice. Always run in paper-trading mode first; you are solely responsible for any trades it places.
 
 ## 🚀 Quick Start
 
@@ -17,8 +26,8 @@ An automated algorithmic trading system for Indian stock markets (NSE/BSE) with 
 
 1. **Clone the repository:**
    ```bash
-   git clone <repository_url>
-   cd stock_Automation
+   git clone https://github.com/soni31-dev/stockauto.git
+   cd stockauto
    ```
 
 2. **Run VPS setup (as root):**
@@ -62,7 +71,15 @@ An automated algorithmic trading system for Indian stock markets (NSE/BSE) with 
 ## 📁 Project Structure
 
 ```
-stock_Automation/
+stockauto/
+├── backend/
+│   ├── api/              # FastAPI routes
+│   ├── core/             # Trading engine: indicators, patterns, risk, exits, backtesting
+│   ├── services/         # Broker clients (FYERS, Zerodha), websockets, data loaders
+│   ├── models/ schemas/  # Database models and API schemas
+│   └── main.py           # Application entry point
+├── frontend/             # React + TypeScript dashboard (Vite, Playwright e2e)
+├── deployment/           # Deploy, rollback and server-hardening scripts
 ├── database/
 │   ├── schemas/          # SQL schema definitions
 │   ├── migrations/       # Alembic database migrations
@@ -76,9 +93,8 @@ stock_Automation/
 │   ├── .env.template    # Environment variables template
 │   ├── .env             # Actual credentials (DO NOT COMMIT)
 │   └── systemd/         # Systemd service configuration
-├── tests/               # Automated tests
-├── src/                 # Application source code (TBD)
-└── docs/                # Additional documentation
+├── tests/               # Automated tests (pytest)
+└── docs/                # Product plan and system specifications
 ```
 
 ## 🔧 Configuration
@@ -141,7 +157,7 @@ pytest tests/test_encryption.py -v
 pytest tests/test_configuration.py -v
 
 # With coverage
-pytest tests/ --cov=src --cov-report=html
+pytest tests/ --cov=backend --cov-report=html
 ```
 
 ### Manual Testing Checklist
@@ -269,10 +285,10 @@ sudo journalctl -u trading_system -f
 
 ## 📚 Documentation
 
-- [Architecture Design](docs/architecture.md)
-- [PRD](docs/prd.md)
-- [Epic Breakdown](docs/epics.md)
-- [UX Design](docs/ux-design-specification.md)
+- [Product Plan](docs/Algo_Trading_Final_Product_Plan.md)
+- [Complete Specification](docs/Algo_Trading_System_Complete_Specification.md)
+- [Detailed Specification](docs/Algo_Trading_System_Detailed_Specification.md)
+- [Disaster Recovery Runbook](deployment/disaster-recovery-runbook.md)
 
 ## ⚠️ Important Warnings
 
@@ -286,18 +302,23 @@ sudo journalctl -u trading_system -f
 
 ## 📄 License
 
-TBD
+Released under the [MIT License](LICENSE).
 
 ## 👥 Authors
 
-- Your Name
+- Amit Soni ([@soni31-dev](https://github.com/soni31-dev))
 
 ## 🤝 Contributing
 
-TBD
+Contributions are welcome. To get started:
+
+1. Fork the repo and create a branch from `main`.
+2. Make your change and add or update tests in `tests/`.
+3. Run `pytest tests/ -v` (and `npm run lint` in `frontend/` for UI changes).
+4. Open a pull request describing what changed and why.
+
+For larger changes, please open an issue first to discuss the approach.
 
 ## 📞 Support
 
-For issues and questions:
-- GitHub Issues: TBD
-- Email: TBD
+- Bug reports and feature requests: [GitHub Issues](https://github.com/soni31-dev/stockauto/issues)
