@@ -93,6 +93,7 @@ export default function PaperTrading() {
   const [byDay, setByDay] = useState<ByDayResponse | null>(null)
   const [fromDate, setFromDate] = useState<string>('')
   const [toDate, setToDate] = useState<string>('')
+  const [dataError, setDataError] = useState<string | null>(null)
 
   useEffect(() => {
     const fetchData = async () => {
@@ -106,18 +107,28 @@ export default function PaperTrading() {
         if (fromDate) dailyParams.set('from_date', fromDate)
         if (toDate) dailyParams.set('to_date', toDate)
 
+        // Summary and daily P&L fail (503) when paper_capital is missing.
+        // Say so, but keep showing the positions.
+        let failure: string | null = null
+        const optional = <T,>(request: Promise<T>) =>
+          request.catch((err) => {
+            failure = getErrorDetail(err) ?? 'Failed to load paper trading summary'
+            return null
+          })
+
         const [openRes, closedRes, sumRes, critRes, dailyRes] = await Promise.all([
           api.get('/api/v1/paper-trading/positions?status=OPEN'),
           api.get(`/api/v1/paper-trading/positions?${closedParams}`),
-          api.get('/api/v1/paper-trading/summary'),
+          optional(api.get('/api/v1/paper-trading/summary')),
           api.get('/api/v1/paper-trading/success-criteria'),
-          api.get(`/api/v1/paper-trading/by-day?${dailyParams}`),
+          optional(api.get(`/api/v1/paper-trading/by-day?${dailyParams}`)),
         ])
         setOpenPositions(openRes.data.positions || [])
         setClosedPositions(closedRes.data.positions || [])
-        setSummary(sumRes.data)
+        setSummary(sumRes?.data ?? null)
         setCriteriaData(critRes.data)
-        setByDay(dailyRes.data)
+        setByDay(dailyRes?.data ?? null)
+        setDataError(failure)
       } catch (err) {
         console.error('Failed to fetch paper trading data', err)
       } finally {
@@ -209,6 +220,12 @@ export default function PaperTrading() {
               {scanResult.skipped_reasons.length > 3 && ` ... +${scanResult.skipped_reasons.length - 3} more`}
             </div>
           )}
+        </div>
+      )}
+
+      {dataError && (
+        <div role="alert" className="border border-loss text-loss rounded-lg p-3 text-sm">
+          {dataError}
         </div>
       )}
 
