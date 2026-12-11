@@ -180,12 +180,18 @@ class TradingOrchestrator:
         self._scheduler.add_job(
             self.auto_square_off, "cron",
             hour=15, minute=20, id="auto_squareoff",
+            # APScheduler's default drops a run that starts >1s late; a busy
+            # event loop must not cost us the square-off.
+            misfire_grace_time=300,
         )
 
         # Every 5 min during market hours: Live candle scan for paper trading
+        # 5s past the boundary, so the candle that just ended is complete.
+        # A scan takes ~2-2.5 min, so never start a second one on top of it.
         self._scheduler.add_job(
             self.run_live_scan, "cron",
-            minute="*/5", hour="9-15", id="live_scan",
+            minute="*/5", second=5, hour="9-15", id="live_scan",
+            max_instances=1, coalesce=True, misfire_grace_time=60,
         )
 
         # 7:00 PM IST: FII/DII data scrape

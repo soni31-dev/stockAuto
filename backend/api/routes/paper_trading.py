@@ -62,6 +62,14 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/paper-trading", tags=["paper-trading"])
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _now_ist() -> datetime:
+    """Current IST time. One seam, so a simulated day can drive the clock."""
+    return datetime.now(IST)
+
+
 # Track scan state
 _scan_status = {"running": False, "last_run": None, "last_result": None}
 
@@ -693,19 +701,25 @@ def _rows_to_candles(rows: list, symbol: str, timeframe: str) -> list:
 SCAN_TF_WINDOWS = {"5M": (5, 10), "15M": (15, 15), "1H": (60, 30), "4H": (240, 30)}
 
 
-def _fetch_scan_candles(fyers_client, symbol: str) -> tuple[dict, str | None]:
+def _fetch_scan_candles(
+    fyers_client, symbol: str, now: datetime | None = None,
+) -> tuple[dict, str | None]:
     """One FYERS history call per symbol; 15M/1H/4H are resampled from 5M.
 
     Runs in a worker thread (asyncio.to_thread) so the rate limiter can wait
     for a free slot without stalling the event loop.
 
-    Returns ({"5M": [...], "15M": [...], "1H": [...], "4H": [...]}, error).
+    Returns ({"5M": [...], "15M": [...], "1H": [...], "4H": [...], "LTP": x}, error).
+    Every candle list holds completed candles only, so patterns and scores
+    can't repaint. "LTP" is the latest traded price (the in-progress candle's
+    close) for entry pricing; absent when there is no data.
     error is the FYERS message when the fetch failed, else None.
     """
-    from backend.core.candle_aggregator import resample, since
+    from backend.core.candle_aggregator import closed_only, resample, since
 
     max_days = max(days for _, days in SCAN_TF_WINDOWS.values())
-    today = date.today()
+    now = now or _now_ist()
+    today = now.date()
     response = fyers_client.history(data={
         "symbol": symbol, "resolution": "5", "date_format": "1",
         "range_from": str(today - timedelta(days=max_days)),
@@ -718,8 +732,10 @@ def _fetch_scan_candles(fyers_client, symbol: str) -> tuple[dict, str | None]:
     rows_5m = response.get("candles", []) or []
     out = {}
     for tf, (minutes, days) in SCAN_TF_WINDOWS.items():
-        rows = resample(since(rows_5m, days, today), minutes)
+        rows = closed_only(resample(since(rows_5m, days, today), minutes), minutes, now)
         out[tf] = _rows_to_candles(rows, symbol, tf)
+    if rows_5m:
+        out["LTP"] = float(rows_5m[-1][4])
     return out, None
 
 
@@ -1072,8 +1088,8 @@ async def _execute_paper_scan():
 
         # Market calendar gate — skip the entire scan on weekends/NSE holidays.
         # Phantom trades on closed days (data artifacts) won't be created.
-        from datetime import datetime as _dt_now, time as _dt_time
-        now_ist_check = _dt_now.now(IST)
+        from datetime import time as _dt_time
+        now_ist_check = _now_ist()
         if not is_trading_day(now_ist_check):
             scan_result["errors"].append(
                 f"Non-trading day ({now_ist_check.strftime('%Y-%m-%d %A')}) — scan skipped"
@@ -1196,7 +1212,7 @@ async def _execute_paper_scan():
             kill_switch_active = False
 
         # Time-of-day filter — early return if outside entry window
-        time_check = check_entry_time(tq_cfg.time_filter)
+        time_check = check_entry_time(tq_cfg.time_filter, now=_now_ist())
         if not time_check.allowed:
             logger.info("Paper scan: blocked by time filter (%s)", time_check.reason)
             scan_result["skipped_reasons"].append(f"time_filter: {time_check.reason}")
@@ -1231,10 +1247,9 @@ async def _execute_paper_scan():
         try:
             db_ev = get_async_session()
             async with db_ev as ev_session:
-                from datetime import datetime as _dt_now
                 event_gate_decision = await evaluate_events(
                     ev_session,
-                    now=_dt_now.now(IST),
+                    now=_now_ist(),
                     symbol=None,                      # global scan-wide check
                     config=EventGateConfig.defaults(),
                 )
@@ -1612,7 +1627,7 @@ async def _execute_paper_scan():
             )
 
         paper_threshold = 50  # confidence floor — filters out low-quality trades
-        now_ist = datetime.now(IST)
+        now_ist = _now_ist()
 
         # --- Task 6: Load high-impact event times for 30-min blackout filter ---
         event_times_today: list = []
@@ -1721,8 +1736,9 @@ async def _execute_paper_scan():
                 candles_5m = tf_candles_map["5M"]
                 candles_15m = tf_candles_map["15M"]
                 candles_1h = tf_candles_map["1H"]
+                ltp = tf_candles_map.get("LTP")
 
-                if len(candles_5m) < 5:
+                if len(candles_5m) < 5 or not ltp:
                     continue
 
                 scan_result["symbols_scanned"] += 1
@@ -1735,7 +1751,8 @@ async def _execute_paper_scan():
                 ]:
                     if len(tf_candles) < 3:
                         continue
-                    # Scan last 3 candle positions (not just the very last)
+                    # Scan the last 3 completed candles (the in-progress one was
+                    # already dropped, by timestamp, in _fetch_scan_candles).
                     for offset in range(3):
                         idx = len(tf_candles) - 1 - offset
                         if idx < 0:
@@ -1806,13 +1823,12 @@ async def _execute_paper_scan():
                             continue
 
                     # ── Task 4: Volume confirmation filter ───────────────────────────
-                    # Use the last COMPLETED candle ([-2]) as the signal candle, not
-                    # [-1] which is the current still-forming candle with partial
-                    # volume. Compare against the 10-candle average before it.
+                    # [-1] is the last completed candle; compare it with the
+                    # 10-candle average before it.
                     volumes_tf = [c.volume for c in tf_candles]
-                    if len(volumes_tf) >= 12:
-                        avg_vol_10 = sum(volumes_tf[-12:-2]) / 10
-                        signal_vol = volumes_tf[-2]  # last completed candle
+                    if len(volumes_tf) >= 11:
+                        avg_vol_10 = sum(volumes_tf[-11:-1]) / 10
+                        signal_vol = volumes_tf[-1]
                         if avg_vol_10 > 0 and signal_vol < 1.5 * avg_vol_10:
                             scan_result["trades_skipped"] += 1
                             scan_result["skipped_reasons"].append(
@@ -2049,7 +2065,8 @@ async def _execute_paper_scan():
                         break
 
                     # Entry at current market price (not pattern theoretical price)
-                    current_price = float(tf_candles[-1].close)
+                    # — the last completed candle can be up to an hour old.
+                    current_price = ltp
                     sl_dist = abs(current_price - float(pattern.stop_loss))
                     if sl_dist <= 0:
                         continue
@@ -2219,10 +2236,7 @@ async def _execute_paper_scan():
                             if orb_data:
                                 orb_high = float(orb_data[0])
                                 orb_low = float(orb_data[1])
-                                # Current price from last 1H candle
-                                orb_cur_price = float(candles_1h[-1].close) if candles_1h else 0.0
-                                if orb_cur_price <= 0:
-                                    raise ValueError("No price for ORB check")
+                                orb_cur_price = ltp
 
                                 orb_direction: str | None = None
                                 # Breakout long: price > ORB high + 0.2%
@@ -2534,8 +2548,9 @@ async def _execute_regime_check():
         "date_format": "1", "range_from": str(start_date),
         "range_to": str(end_date), "cont_flag": "1",
     })
-    candles = data.get("candles", [])
-    if not candles or len(candles) < 20:
+    from backend.core.candle_aggregator import closed_only
+    candles = closed_only(data.get("candles", []) or [], 15, _now_ist())
+    if len(candles) < 20:
         return None
 
     closes = [c[4] for c in candles]

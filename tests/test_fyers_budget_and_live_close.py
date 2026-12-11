@@ -210,7 +210,8 @@ class TestFetchScanCandles:
         client = MagicMock()
         client.history.return_value = {"s": "ok", "candles": rows}
 
-        tfs, err = pt._fetch_scan_candles(client, "NSE:TEST-EQ")
+        after_close = datetime(today.year, today.month, today.day, 15, 31, tzinfo=IST)
+        tfs, err = pt._fetch_scan_candles(client, "NSE:TEST-EQ", now=after_close)
 
         assert err is None
         assert client.history.call_count == 1

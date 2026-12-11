@@ -50,6 +50,24 @@ def resample(rows: list[list], minutes: int) -> list[list]:
     return out
 
 
+def closed_only(rows: list[list], minutes: int, now: datetime) -> list[list]:
+    """Drop candles whose interval has not finished by ``now``.
+
+    Decided from each candle's own timestamp: when FYERS has not yet returned
+    a new in-progress candle the last row is already complete and is kept,
+    which blindly dropping ``rows[-1]`` would get wrong. The day's last bucket
+    ends at the 15:30 close, not at its nominal end (a 1H bar from 15:15).
+    """
+    now_ts = now.timestamp()
+
+    def end_ts(start: float) -> float:
+        close = datetime.fromtimestamp(start, tz=IST).replace(
+            hour=15, minute=30, second=0, microsecond=0)
+        return min(start + minutes * 60, close.timestamp())
+
+    return [r for r in rows if end_ts(r[0]) <= now_ts]
+
+
 def since(rows: list[list], days: int, today: date) -> list[list]:
     """Keep rows on or after ``today - days`` (the window the old per-TF fetch used)."""
     cutoff = datetime.combine(today - timedelta(days=days), datetime.min.time(), tzinfo=IST)
