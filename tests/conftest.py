@@ -1,29 +1,96 @@
 """
-Pytest configuration and shared fixtures
+Pytest configuration and shared fixtures.
+
+The suite never reads config/.env. Settings come from config/.env.test
+(dummy values, local *_test database), applied here at import time — before
+any backend module is imported — and override whatever the shell exports.
+Set TEST_DATABASE_URL to use a different local test database.
 """
 
-import pytest
 import os
-import asyncio
-import asyncpg
-import pytest_asyncio
+import socket
+import sys
 from pathlib import Path
-from dotenv import load_dotenv
+
+# Plain `pytest` (unlike `python -m pytest`) doesn't put the repo root on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import asyncpg
+import pytest
+import pytest_asyncio
+from dotenv import dotenv_values
+
+from tests.safety import UnsafeTestEnvironment, check_safe, env_from_url
+
+_ENV_TEST = Path(__file__).resolve().parents[1] / "config" / ".env.test"
+
+
+def _apply_test_environment() -> None:
+    if not _ENV_TEST.exists():
+        pytest.exit(f"{_ENV_TEST} is missing; refusing to run", returncode=3)
+    os.environ["APP_ENV_FILE"] = str(_ENV_TEST)
+    os.environ.update({k: v or "" for k, v in dotenv_values(_ENV_TEST).items()})
+    if os.environ.get("TEST_DATABASE_URL"):
+        os.environ.update(env_from_url(os.environ["TEST_DATABASE_URL"]))
+    try:
+        check_safe(os.environ)
+    except UnsafeTestEnvironment as exc:
+        pytest.exit(f"Refusing to run tests against real settings: {exc}", returncode=3)
+
+
+_apply_test_environment()
+
+
+def _test_database_reachable() -> bool:
+    try:
+        with socket.create_connection(
+            (os.environ["DB_HOST"], int(os.environ["DB_PORT"])), timeout=1
+        ):
+            pass
+    except OSError:
+        return False
+
+    import asyncio
+
+    async def probe():
+        conn = await asyncpg.connect(
+            host=os.environ["DB_HOST"], port=int(os.environ["DB_PORT"]),
+            database=os.environ["DB_NAME"], user=os.environ["DB_USER"],
+            password=os.environ["DB_PASSWORD"], timeout=3,
+        )
+        try:
+            return await conn.fetchval("SELECT to_regclass('system_config')") is not None
+        finally:
+            await conn.close()
+
+    try:
+        return asyncio.run(probe())
+    except Exception:
+        return False
+
+
+def pytest_collection_modifyitems(items):
+    """Skip database tests when the local test database isn't there."""
+    db_items = [i for i in items if i.get_closest_marker("database")]
+    if db_items and not _test_database_reachable():
+        skip = pytest.mark.skip(
+            reason="test database not available (see scripts/create_test_db.sh)")
+        for item in db_items:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session", autouse=True)
-def load_environment():
-    """Load environment variables from .env file if it exists."""
-    env_path = Path("config/.env")
-    if env_path.exists():
-        load_dotenv(env_path)
-    else:
-        os.environ.setdefault("DB_HOST", "localhost")
-        os.environ.setdefault("DB_PORT", "5432")
-        os.environ.setdefault("DB_NAME", "stock_automation")
-        os.environ.setdefault("DB_USER", "trading_user")
-        os.environ.setdefault("DB_PASSWORD", "test_password_only")
-        os.environ.setdefault("ENVIRONMENT", "development")
+def refuse_real_settings():
+    """Re-check once backend is imported: the resolved Settings are what count."""
+    from backend.core.config import get_settings
+    s = get_settings()
+    check_safe({
+        "ENVIRONMENT": s.environment, "DB_HOST": s.db_host, "DB_NAME": s.db_name,
+        "FYERS_SECRET_KEY": s.fyers_secret_key,
+        "ZERODHA_API_SECRET": s.zerodha_api_secret,
+        "TELEGRAM_BOT_TOKEN": s.telegram_bot_token,
+        "DISCORD_WEBHOOK_URL": s.discord_webhook_url,
+    })
 
 
 @pytest.fixture

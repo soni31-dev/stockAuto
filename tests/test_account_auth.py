@@ -702,7 +702,7 @@ class TestAccountAuthAPI:
 
         client = TestClient(app)
         response = client.post("/api/v1/accounts/some-uuid/auth/connect")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_callback_requires_auth(self):
         """POST /accounts/{id}/auth/callback without token returns 403."""
@@ -714,7 +714,7 @@ class TestAccountAuthAPI:
             "/api/v1/accounts/some-uuid/auth/callback",
             json={"auth_code": "test"},
         )
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_disconnect_requires_auth(self):
         """POST /accounts/{id}/auth/disconnect without token returns 403."""
@@ -723,7 +723,7 @@ class TestAccountAuthAPI:
 
         client = TestClient(app)
         response = client.post("/api/v1/accounts/some-uuid/auth/disconnect")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_status_requires_auth(self):
         """GET /accounts/{id}/auth/status without token returns 403."""
@@ -732,7 +732,7 @@ class TestAccountAuthAPI:
 
         client = TestClient(app)
         response = client.get("/api/v1/accounts/some-uuid/auth/status")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_connect_all_requires_auth(self):
         """POST /auth/connect-all without token returns 403."""
@@ -741,7 +741,7 @@ class TestAccountAuthAPI:
 
         client = TestClient(app)
         response = client.post("/api/v1/auth/connect-all")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
 
 class TestAccountAuthAPICRUD:

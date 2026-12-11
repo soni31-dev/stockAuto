@@ -555,7 +555,7 @@ class TestEventEndpointsAuth:
     def test_list_events_requires_auth(self):
         """GET /api/v1/events without auth returns 403."""
         response = self.client.get("/api/v1/events")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_create_event_requires_auth(self):
         """POST /api/v1/events without auth returns 403."""
@@ -563,12 +563,12 @@ class TestEventEndpointsAuth:
             "/api/v1/events",
             json={"event_type": "FO_EXPIRY", "event_date": "2026-04-01"},
         )
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_get_event_requires_auth(self):
         """GET /api/v1/events/{id} without auth returns 403."""
         response = self.client.get("/api/v1/events/some-uuid")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_update_event_requires_auth(self):
         """PATCH /api/v1/events/{id} without auth returns 403."""
@@ -576,14 +576,14 @@ class TestEventEndpointsAuth:
             "/api/v1/events/some-uuid",
             json={"risk_level": "HIGH"},
         )
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_delete_event_requires_auth(self):
         """DELETE /api/v1/events/{id} without auth returns 403."""
         response = self.client.delete("/api/v1/events/some-uuid")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_upcoming_events_requires_auth(self):
         """GET /api/v1/events/upcoming without auth returns 403."""
         response = self.client.get("/api/v1/events/upcoming")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)

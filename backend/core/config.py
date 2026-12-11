@@ -4,6 +4,7 @@ Loads from config/.env file with type-safe validation.
 """
 
 import logging
+import os
 import secrets
 from functools import lru_cache
 from typing import Optional
@@ -66,7 +67,8 @@ class Settings(BaseSettings):
     ops_limit: int = 8  # SEBI <10 OPS, use 8 for safety
 
     model_config = {
-        "env_file": "config/.env",
+        # APP_ENV_FILE lets the test suite point this at config/.env.test.
+        "env_file": os.getenv("APP_ENV_FILE", "config/.env"),
         "env_file_encoding": "utf-8",
         "case_sensitive": False,
     }

@@ -32,8 +32,7 @@ pytest --cov=backend --cov-report=html  # With coverage
 ```
 
 - `asyncio_mode = auto` in `pytest.ini` — async tests need no `@pytest.mark.asyncio` (older tests still carry it; harmless). Keep pytest settings inside the `[pytest]` section — they were once below `[coverage:*]` and silently ignored.
-- `requirements-dev.txt` pins pytest 9.0.2 / pytest-asyncio 1.3.0; newer FastAPI returns 401 (not 403) for missing auth, which is why some API tests fail locally.
-- Many tests hit a real PostgreSQL instance. `tests/conftest.py` loads `config/.env` if present, else falls back to `localhost:5432/stock_automation`. Tests marked `database` / `broker_api` will fail without those services.
+- The suite never reads `config/.env`: `tests/conftest.py` forces `config/.env.test` (dummy values, local `*_test` DB) and aborts if settings look like production. `database`-marked tests skip unless a local test DB exists; build one with `scripts/create_test_db.sh` and point at it with `TEST_DATABASE_URL`. New DB tests need `@pytest.mark.database`.
 - Markers: `unit`, `integration`, `e2e`, `slow`, `database`, `redis`, `broker_api`.
 
 ### E2E (Playwright)

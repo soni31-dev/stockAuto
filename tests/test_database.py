@@ -9,6 +9,8 @@ import asyncpg
 import os
 from typing import AsyncGenerator
 
+pytestmark = pytest.mark.database
+
 
 @pytest_asyncio.fixture
 async def db_connection() -> AsyncGenerator[asyncpg.Connection, None]:
