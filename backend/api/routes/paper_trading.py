@@ -6,6 +6,7 @@ Story 17.1 & 17.2: Paper Trading Mode and Performance Tracking
 import asyncio
 import functools
 import logging
+import math
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
@@ -78,10 +79,6 @@ def _now_ist() -> datetime:
 # Track scan state
 _scan_status = {"running": False, "last_run": None, "last_result": None}
 
-# Fallback used only if the system_config row is missing / malformed.
-# In production the row is seeded by migration 043.
-DEFAULT_PAPER_CAPITAL = 100000.0
-
 # ── Trade-quality bans derived from 1,685-trade cost analysis ───────────────
 # Patterns with net negative P&L after ₹54 broker cost per round-trip.
 # NOTE: Marubozu removed (only -₹19.6/trade, marginal) — the new quality
@@ -113,20 +110,42 @@ BANNED_SYMBOLS: frozenset[str] = frozenset({
 MIN_POSITION_VALUE: float = 30_000.0
 
 
+class PaperCapitalUnavailable(RuntimeError):
+    """paper_capital is missing, unusable, or can't be read."""
+
+
 async def _load_paper_capital(db) -> float:
-    """Load paper_capital from system_config; safe fallback on any error."""
-    from sqlalchemy import text
+    """paper_capital from system_config. Alerts and raises if unavailable.
+
+    There is deliberately no default: a guessed capital sizes every trade
+    wrongly (the old ₹1L fallback made every trade smaller than
+    MIN_POSITION_VALUE, so it silently stopped all trading).
+    """
+    raw = None
     try:
-        result = await db.execute(
+        raw = (await db.execute(
             text("SELECT parameter_value FROM system_config WHERE parameter_name = 'paper_capital'")
-        )
-        row = result.scalar()
-        if row is None:
-            return DEFAULT_PAPER_CAPITAL
-        return float(row)
+        )).scalar()
+        if raw is None:
+            raise ValueError("no paper_capital row in system_config")
+        capital = float(raw)
+        if not (math.isfinite(capital) and capital > 0):
+            raise ValueError(f"paper_capital is {raw!r}")
+        return capital
     except Exception as exc:
-        logger.warning("paper_capital load failed (%s); using default", exc)
-        return DEFAULT_PAPER_CAPITAL
+        await send_critical_alert(
+            "paper-capital",
+            f"paper_capital could not be loaded ({exc}). No new trades will be "
+            f"opened until it is fixed in system_config.",
+        )
+        raise PaperCapitalUnavailable(str(exc)) from exc
+
+
+async def _paper_capital_or_503(db) -> float:
+    try:
+        return await _load_paper_capital(db)
+    except PaperCapitalUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"paper_capital unavailable: {exc}")
 
 
 def _net_pnl_fields(p: PaperPosition) -> dict:
@@ -226,7 +245,7 @@ async def paper_trading_by_day(
     Powers the 'view by date' filter on the Paper Trading page.
     Each row: { date, trades, wins, losses, day_pnl, cumulative_pnl, pct_of_capital }
     """
-    PAPER_CAPITAL = await _load_paper_capital(db)
+    PAPER_CAPITAL = await _paper_capital_or_503(db)
     from sqlalchemy import text
 
     where_clauses = ["status = 'CLOSED'", "exit_time IS NOT NULL"]
@@ -320,7 +339,7 @@ async def paper_trading_summary(
     )
     total_invested = float(invested_result.scalar() or 0)
 
-    PAPER_CAPITAL = await _load_paper_capital(db)  # config-driven
+    PAPER_CAPITAL = await _paper_capital_or_503(db)
 
     closed_rows = (await db.execute(
         select(PaperPosition).where(PaperPosition.status == "CLOSED")
@@ -1277,15 +1296,16 @@ async def _execute_paper_scan():
 
         # --- TRADE-QUALITY FILTERS: load config + compute one-shot decisions ---
         # Capital base for sizing, drawdown, cooldown — sourced from system_config
-        # (row paper_capital, migration 043). Default ₹1L if missing.
+        # (row paper_capital). Without it there are no new entries this scan,
+        # but open positions are still managed: stops must keep working.
+        PAPER_CAPITAL: float | None = None
         try:
-            db_pc = get_async_session()
-            async with db_pc as pc_session:
+            async with get_async_session() as pc_session:
                 PAPER_CAPITAL = await _load_paper_capital(pc_session)
+            logger.info("Paper scan using capital=₹%.0f", PAPER_CAPITAL)
         except Exception as exc:
-            logger.warning("paper_capital load failed (%s); using default", exc)
-            PAPER_CAPITAL = DEFAULT_PAPER_CAPITAL
-        logger.info("Paper scan using capital=₹%.0f", PAPER_CAPITAL)
+            logger.critical("Scan: no new entries, paper_capital unavailable: %s", exc)
+            scan_result["errors"].append(f"paper_capital unavailable: {str(exc)[:100]}")
         tq_cfg = None
         blocklist_decisions: dict = {}
         try:
@@ -1358,7 +1378,7 @@ async def _execute_paper_scan():
             db_dd = get_async_session()
             async with db_dd as dd_session:
                 today_pnl = await fetch_today_pnl(dd_session)
-            dd = evaluate_drawdown(today_pnl, PAPER_CAPITAL, tq_cfg.drawdown)
+            dd = evaluate_drawdown(today_pnl, PAPER_CAPITAL or 0, tq_cfg.drawdown)
             if dd.warning:
                 logger.warning(
                     "Daily drawdown %s: pnl=₹%.0f loss=%.2f%%",
@@ -1751,8 +1771,8 @@ async def _execute_paper_scan():
             )
             current_invested = float(inv_result.scalar() or 0)
 
-        remaining_capital = max(0.0, PAPER_CAPITAL - current_invested)
-        if remaining_capital <= 0:
+        remaining_capital = max(0.0, (PAPER_CAPITAL or 0) - current_invested)
+        if PAPER_CAPITAL is not None and remaining_capital <= 0:
             logger.info(
                 "Paper scan: no capital remaining (₹%.0f invested of ₹%.0f)",
                 current_invested, PAPER_CAPITAL,
@@ -1779,7 +1799,10 @@ async def _execute_paper_scan():
             event_times_today = []
 
         # Skip new-entry phase if global gates already failed
-        if new_entries_blocked_eod:
+        if PAPER_CAPITAL is None:
+            logger.critical("Paper scan: skipping new entries (paper_capital unavailable)")
+            symbols = []
+        elif new_entries_blocked_eod:
             logger.info("Paper scan: skipping new entries (past 15:00 IST cutoff)")
             symbols = []
         elif not new_entries_allowed_by_time:
