@@ -3,6 +3,7 @@
 The real order code and FYERS client, against a fake broker.
 """
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -1335,6 +1336,33 @@ class TestJournal:
         monkeypatch.setattr(orders, "_journaled", lambda: (_ for _ in ()).throw(OSError("bad disk")))
         assert not orders.never_sent(order_store.rows[tag])
 
+    async def test_sent_by_an_earlier_process_is_not_withdrawn(
+            self, alerts, order_store, monkeypatch):
+        tag, _ = await self._send(order_store, FakeBroker("raise_after"))
+        order_store.rows[tag] = replace(order_store.rows[tag], status=orders.CREATED)
+        monkeypatch.setattr(orders, "_sent", set())
+        await orders.withdraw(tag)
+        assert order_store.rows[tag].status == orders.CREATED
+
+    async def test_replay_keeps_what_is_added_meanwhile(self, alerts, order_store, monkeypatch):
+        orders._journal("T1")
+        real = order_store.get
+
+        async def get(tag):
+            orders._journal("T2")
+            return await real(tag)
+        order_store.get = get
+        await orders.replay_journal()
+        assert orders._journaled() == {"T2"}
+
+    @pytest.mark.database
+    async def test_replayed_by_recovery(self, world):
+        await orders.store.record("T1", ACCOUNT_ID, SYMBOL, orders.CLOSE, {}, None, None)
+        orders._journal("T1")
+        await recover(client_for(FakeBroker()))
+        assert (await orders.store.get("T1")).status == orders.UNKNOWN
+        assert orders._journaled() == set()
+
     async def test_normally_not_used(self, alerts, order_store):
         await send(FakeBroker())
         assert orders._journaled() == set()
@@ -1440,6 +1468,28 @@ class TestNotFoundIsNotProof:
         broker.net = {SYMBOL: 0}
         await recover(client)
         assert broker.working_stops == []            # listed, and closed
+
+    @pytest.mark.parametrize("entry,kept", [
+        (orders.UNKNOWN, True), (orders.ACCEPTED, True), (orders.REJECTED, False)])
+    async def test_stop_of_an_entry_still_in_doubt_is_kept(self, world, entry, kept):
+        broker = FakeBroker()
+        broker.net = {SYMBOL: 0}
+        await orders.store.record("T1", ACCOUNT_ID, SYMBOL, orders.STOP_LOSS, {}, "ENTRY1", None)
+        await put("ENTRY1", entry, orders.ENTRY)
+        broker._accept({"symbol": SYMBOL, "qty": 10, "side": -1, "type": 3, "stopPrice": 98,
+                        "orderTag": "T1"})
+        await recover(client_for(broker))
+        assert bool(broker.working_stops) is kept
+
+    async def test_emergency_exit_in_doubt_is_left_to_finish(self, world):
+        """A stop-loss next to it could sell twice."""
+        broker = FakeBroker("ok", "reject", "lost_before")   # entry, stop-loss, exit
+        client = client_for(broker)
+        await enter(client)
+        for _ in range(3):
+            await recover(client)
+        assert len(broker.sent) == 3 and broker.net == {SYMBOL: 10}
+        assert any("emergency exit hasn't completed" in a for a in world)
 
     async def test_orphan_that_disappears_from_the_list_is_not_taken_for_closed(self, world):
         broker = FakeBroker()

@@ -15,16 +15,16 @@ Pushing to main deploys and restarts the service, so the push comes last.
 
 ## (c) Database: pick one
 ### A. Leave it alone (default)
-050-053 only add tables and columns, plus config values. Skip to (b).
+050-054 only add tables and columns, plus config values. Skip to (b).
 
-### B. Downgrade 053-050 (keeps all trades; the scripts are in the repo)
+### B. Downgrade 054-050 (keeps all trades; the scripts are in the repo)
 Before reverting main: the revert removes them from the server.
 Shows what it will undo, then does it:
     ssh root@stockauto.duckdns.org 'cd /opt/stock_automation && scripts/downgrade_db.sh 049 && scripts/downgrade_db.sh 049 --yes'
-What 050-053 stored moves to the migration_archive schema, and comes back if they are applied again.
+What 050-054 stored moves to the migration_archive schema, and comes back if they are applied again.
 
 ### C. Restore the dump (loses everything recorded after the backup)
-Not `pg_restore --clean`: it fails, because 051-053 add foreign keys to accounts.
+Not `pg_restore --clean`: it fails, because 051-054 add foreign keys to accounts.
 Restores into a new DB and swaps names; the old DB is kept.
     ssh root@stockauto.duckdns.org 'set -e; cd /tmp; F=/root/backups/stock_automation_pre_merge_2026-12-11_1256.dump
       echo "98ee1cf453dc2c428ec9827b8dec9c5087110b191b21a971de1f4909646eae3c  $F" | sha256sum -c

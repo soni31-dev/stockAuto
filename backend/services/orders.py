@@ -406,7 +406,11 @@ async def replay_journal() -> None:
         if intent is not None and intent.status == CREATED:
             await store.mark(tag, SENDING)
     if tags:
-        _journal_file().unlink()
+        # Some may have been added meanwhile; those wait for the next time.
+        path = _journal_file()
+        rest = path.with_suffix(".new")
+        rest.write_text("".join(t + "\n" for t in _journaled() - tags))
+        rest.replace(path)
 
 
 def never_sent(intent: Intent) -> bool:
