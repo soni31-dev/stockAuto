@@ -12,6 +12,7 @@ Uses APScheduler for cron-based scheduling and asyncio for the main event loop.
 """
 
 import asyncio
+import functools
 import json
 import logging
 import uuid
@@ -27,6 +28,7 @@ from backend.core.dimension_integration_engine import (
     DimensionWeightConfig,
 )
 from backend.core.kill_switch import KillSwitchManager
+from backend.core.market_calendar import is_trading_day
 from backend.core.market_regime import MarketRegimeClassifier, MarketRegime
 from backend.core.pattern_detector import PatternDetector
 from backend.core.pattern_filter import RegimePatternFilter
@@ -155,9 +157,25 @@ class TradingOrchestrator:
 
     # --- Lifecycle ---
 
+    @staticmethod
+    def _on_trading_days(job):
+        """Wrap a scheduled job so it does nothing on weekends/NSE holidays."""
+        @functools.wraps(job)
+        async def run():
+            now = datetime.now(IST)
+            if not is_trading_day(now):
+                logger.info("Skipping %s: %s is not a trading day", job.__name__, now.date())
+                return
+            await job()
+        return run
+
     def start_scheduler(self) -> None:
         """Start the APScheduler with all cron jobs."""
         self._scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
+
+        # Deliberately NOT gated on trading days: daily auth (the dashboard needs
+        # a token every day) and the square-off (a wrong entry in the holiday
+        # list must never strand open positions).
 
         # 9:00 AM IST: Daily FYERS re-authentication (tokens expire every 24h)
         self._scheduler.add_job(
@@ -167,13 +185,13 @@ class TradingOrchestrator:
 
         # 9:10 AM IST: Daily stock selection
         self._scheduler.add_job(
-            self.run_stock_selection, "cron",
+            self._on_trading_days(self.run_stock_selection), "cron",
             hour=9, minute=10, id="stock_selection",
         )
 
         # Every 15 min during market hours: Market regime check
         self._scheduler.add_job(
-            self.run_regime_check, "cron",
+            self._on_trading_days(self.run_regime_check), "cron",
             minute="*/15", hour="9-15", id="regime_check",
         )
 
@@ -190,14 +208,14 @@ class TradingOrchestrator:
         # 5s past the boundary, so the candle that just ended is complete.
         # A scan takes ~2-2.5 min, so never start a second one on top of it.
         self._scheduler.add_job(
-            self.run_live_scan, "cron",
+            self._on_trading_days(self.run_live_scan), "cron",
             minute="*/5", second=5, hour="9-15", id="live_scan",
             max_instances=1, coalesce=True, misfire_grace_time=60,
         )
 
         # 7:00 PM IST: FII/DII data scrape
         self._scheduler.add_job(
-            self.run_fii_dii_scrape, "cron",
+            self._on_trading_days(self.run_fii_dii_scrape), "cron",
             hour=19, minute=0, id="fii_dii_scrape",
         )
 

@@ -87,7 +87,7 @@ async def get_deployment_status(
         await db.commit()
         await db.refresh(phase)
 
-    today = date.today()
+    today = datetime.now(IST).date()
     days_in_phase = (today - phase.phase_start_date).days if phase.phase_start_date else 0
     min_weeks = PHASES.get(phase.current_phase, {}).get("min_weeks", 0)
     min_days = min_weeks * 7
@@ -144,7 +144,7 @@ async def advance_phase(
     phase.current_phase = next_phase
     phase.capital_pct = PHASES[next_phase]["capital_pct"]
     phase.max_positions = PHASES[next_phase]["max_positions"]
-    phase.phase_start_date = date.today()
+    phase.phase_start_date = datetime.now(IST).date()
     phase.phase_pnl = 0.0
     phase.is_profitable = False
     phase.approved_by = approved_by
@@ -181,7 +181,7 @@ async def revert_phase(
     phase.current_phase = prev_phase
     phase.capital_pct = PHASES[prev_phase]["capital_pct"]
     phase.max_positions = PHASES[prev_phase]["max_positions"]
-    phase.phase_start_date = date.today()
+    phase.phase_start_date = datetime.now(IST).date()
     phase.phase_pnl = 0.0
     phase.is_profitable = False
     phase.approved_by = None

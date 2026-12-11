@@ -29,6 +29,7 @@ async def lifespan(app: FastAPI):
     # Use a lock file to ensure only one worker runs this
     import os
     import fcntl
+    lock_fd = None
     lock_path = "/tmp/stock_automation_startup.lock"
     try:
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY)
@@ -219,8 +220,9 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("Trading orchestrator startup failed: %s", e)
 
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+        # The lock is kept until shutdown, not released here: releasing it let a
+        # second worker that starts later also launch a scheduler, and every
+        # job (including order placement) would run twice.
     except BlockingIOError:
         logger.info("Startup auto-connect: skipping (another worker handling it)")
     except Exception as e:
@@ -238,6 +240,8 @@ async def lifespan(app: FastAPI):
             logger.warning("Orchestrator shutdown error: %s", e)
 
     await close_engine()
+    if lock_fd is not None:
+        os.close(lock_fd)  # also releases the flock
 
 
 app = FastAPI(title="stock_Automation API", version="1.0.2", lifespan=lifespan)
