@@ -180,6 +180,64 @@ class TestNoReversePosition:
         c.place_order.assert_awaited_once()
 
 
+class TestPartialStopFill:
+    """Codex review: a partly filled SL is not a flat position."""
+
+    def _setup(self, direction="LONG", filled=1, cancel_ok=True, net=3):
+        c = _client()
+        c.cancel_order.return_value = OrderResponse(success=cancel_ok)
+        book = [{"id": f"SL-{ACCT_A}", "filledQty": filled, "tradedPrice": 99.0},
+                {"id": "X1", "filledQty": 4 - filled, "tradedPrice": 103.0}]
+        c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": book}
+        c._fyers_model.positions.return_value = {"s": "ok", "netPositions": [
+            {"symbol": "NSE:IDEA-EQ", "netQty": net}]}
+        return c, _position(ACCT_A, direction=direction)
+
+    @pytest.mark.parametrize("direction,side,pnl", [("LONG", -1, 8.0), ("SHORT", 1, -8.0)])
+    async def test_cancelled_closes_only_the_remainder(self, world, direction, side, pnl):
+        c, pos = self._setup(direction, net=3 if direction == "LONG" else -3)
+        assert await pt._close_live_position(c, pos, "TARGET_2R", 103.0, AsyncMock()) is True
+        payload = c.place_order.call_args.args[0]
+        assert (payload["qty"], payload["side"]) == (3, side)
+        # Whole trade booked: 1 @ 99 and 3 @ 103 -> average 102 against 100.
+        assert (pos.quantity, pos.exit_price, pos.pnl) == (4, 102.0, pnl)
+
+    @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+    async def test_not_cancellable_sends_nothing_and_alerts(self, world, direction):
+        c, pos = self._setup(direction, cancel_ok=False)
+        assert await pt._close_live_position(c, pos, "STOP_LOSS", 99.0, AsyncMock()) is False
+        c.place_order.assert_not_called()
+        assert pos.status == "OPEN" and len(world.alerts) == 1
+
+    async def test_failed_close_protects_and_later_closes_only_the_remainder(self, world):
+        c, pos = self._setup()
+        ok, bad = OrderResponse(order_id="NEW-SL", success=True), OrderResponse(success=False)
+        c.place_order.side_effect = [bad, ok]   # close rejected, SL re-placed
+        assert await pt._close_live_position(c, pos, "TARGET_2R", 103.0, AsyncMock()) is False
+        assert c.place_order.call_args.args[0]["qty"] == 3
+        assert (pos.status, pos.quantity, pos.sl_order_id) == ("OPEN", 3, "NEW-SL")
+
+        c.place_order.reset_mock(side_effect=True)
+        c.place_order.return_value = OrderResponse(order_id="X1", success=True)
+        assert await pt._close_live_position(c, pos, "AUTO_SQUAREOFF", 103.0, AsyncMock()) is True
+        assert c.place_order.call_args.args[0]["qty"] == 3
+        assert (pos.quantity, pos.pnl) == (4, 8.0)
+
+    async def test_unknown_state_sends_nothing(self, world):
+        c, pos = self._setup(cancel_ok=False)
+        c._fyers_model.orderbook.return_value = {"s": "error"}
+        c._fyers_model.positions.return_value = {"s": "error"}
+        assert await pt._close_live_position(c, pos, "STOP_LOSS", 99.0, AsyncMock()) is False
+        c.place_order.assert_not_called()
+        assert len(world.alerts) == 1
+
+    async def test_position_closed_by_hand_is_not_reopened(self, world):
+        """SL cancels fine, but the user already exited in the FYERS app."""
+        c, pos = self._setup(filled=0, net=0)
+        assert await pt._close_live_position(c, pos, "AUTO_SQUAREOFF", 101.0, AsyncMock()) is True
+        c.place_order.assert_not_called()
+
+
 class TestCrashRecovery:
     async def test_unreadable_broker_does_not_close_positions(self, world):
         """A failed fetch used to look like 'flat' and mark live rows CLOSED."""

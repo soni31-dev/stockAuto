@@ -989,16 +989,43 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
         except Exception as exc:
             logger.warning("SL cancel exception for %s: %s (proceeding with close)", position.symbol, exc)
 
-    # The SL could not be cancelled — most often because it already executed.
-    # Sending a market close then would open a NEW position the other way, so
-    # find out first. The order book is authoritative and never rate limited.
-    sl_fill = None
-    already_flat = False
-    if position.sl_order_id and not sl_cancelled:
-        sl_fill = _order_fill_price(fyers_client, position.sl_order_id)
-        already_flat = (
-            sl_fill is not None or _broker_net_qty(fyers_client, position.symbol) == 0
-        )
+    # How much is really left to close? The SL may have filled (fully or in
+    # part) before or despite the cancel. Closing more than what is left
+    # opens a NEW position the other way.
+    sl_fill = _order_fill(fyers_client, position.sl_order_id) if position.sl_order_id else None
+    sl_qty, sl_price = sl_fill or (0, 0.0)
+    net_qty = _broker_net_qty(fyers_client, position.symbol)
+    already_flat = sl_qty >= position.quantity or net_qty == 0
+
+    if not already_flat and not sl_cancelled and position.sl_order_id:
+        # The SL may still be working, so any close order can double up with
+        # it. Only proceed when we know it hasn't begun to fill.
+        unsafe = None
+        if sl_qty > 0:
+            unsafe = f"its SL is partly filled ({sl_qty}/{position.quantity}) and can't be cancelled"
+        elif sl_fill is None and net_qty is None:
+            unsafe = "its SL can't be cancelled and the broker's state can't be read"
+        if unsafe:
+            await send_critical_alert(
+                f"close-unsafe:{position.account_id}:{position.symbol}",
+                f"{reason}: NOT closing {position.symbol} (account {position.account_id}) — "
+                f"{unsafe}. Will retry; check it at the broker.",
+            )
+            await db_session.commit()
+            return False
+
+    if sl_qty and not already_flat:
+        # Cancelled after a partial fill: book that part, close only the rest.
+        # Saved now so a failed close below can't later close it twice.
+        prev_qty = getattr(position, "partial_exit_qty", None) or 0
+        prev_price = float(getattr(position, "partial_exit_price", None) or 0)
+        total = prev_qty + sl_qty
+        position.partial_exit_price = round((prev_qty * prev_price + sl_qty * sl_price) / total, 4)
+        position.partial_exit_qty = total
+        position.partial_exit_time = datetime.now(IST)
+        position.quantity -= sl_qty
+        logger.warning("%s: SL of %s partly filled (%d @ %.2f); closing the remaining %d",
+                       reason, position.symbol, sl_qty, sl_price, position.quantity)
 
     # For LONG position: sell to close (side=-1). For SHORT: buy to close (side=1).
     close_side = -1 if direction == "LONG" else 1
@@ -1018,10 +1045,11 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
 
     if already_flat:
         logger.warning(
-            "%s: %s is already flat at the broker (SL executed) — no close order sent",
+            "%s: %s is already flat at the broker — no close order sent",
             reason, position.symbol,
         )
-        exit_price = sl_fill or exit_price
+        if sl_qty >= position.quantity and sl_price:
+            exit_price = sl_price
         reason = f"{reason}|BROKER_ALREADY_FLAT"
     else:
         close_order_id = None
@@ -1062,7 +1090,16 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
         else:
             exit_price = _order_fill_price(fyers_client, close_order_id) or exit_price
 
-    IST = timezone(timedelta(hours=5, minutes=30))
+    # Fold an earlier partial SL fill back in, so quantity, exit price and P&L
+    # (and the daily loss cap, which is computed from them) cover the whole trade.
+    partial_qty = getattr(position, "partial_exit_qty", None) or 0
+    if partial_qty:
+        total = position.quantity + partial_qty
+        exit_price = round(
+            (position.quantity * exit_price
+             + partial_qty * float(position.partial_exit_price)) / total, 4)
+        position.quantity = total
+
     if position.direction == "LONG":
         pnl = round((exit_price - float(position.entry_price)) * position.quantity, 2)
     else:
@@ -1094,18 +1131,29 @@ def _broker_net_qty(fyers_client, symbol: str) -> int | None:
     return 0
 
 
-def _order_fill_price(fyers_client, order_id: str) -> float | None:
-    """Average traded price of an order, if the order book shows it filled."""
+def _order_fill(fyers_client, order_id: str) -> tuple[int, float] | None:
+    """(filled quantity, average price) of an order.
+
+    (0, 0.0) when it has no fills; None when the order book can't be read or
+    doesn't list it — i.e. unknown, which is not the same as unfilled.
+    """
     try:
         resp = fyers_client._fyers_model.orderbook()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Order book unreadable: %s", exc)
         return None
     if not isinstance(resp, dict) or resp.get("s") != "ok":
         return None
     for o in resp.get("orderBook") or []:
-        if str(o.get("id")) == str(order_id) and o.get("filledQty") and o.get("tradedPrice"):
-            return float(o["tradedPrice"])
+        if str(o.get("id")) == str(order_id):
+            return int(o.get("filledQty") or 0), float(o.get("tradedPrice") or 0)
     return None
+
+
+def _order_fill_price(fyers_client, order_id: str) -> float | None:
+    """Average traded price of an order, if the order book shows it filled."""
+    fill = _order_fill(fyers_client, order_id)
+    return fill[1] if fill and fill[0] and fill[1] else None
 
 
 async def _replace_protective_sl(fyers_client, position: Position) -> None:
