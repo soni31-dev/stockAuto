@@ -1176,6 +1176,14 @@ async def _claim_signal(
         return False
 
 
+# Scan stages in order. Per symbol up to "fetched"; per pattern after that.
+FUNNEL_STAGES = (
+    "universe", "fetched", "patterns_raw", "patterns_unique", "after_bans",
+    "after_volume", "after_regime_event", "confidence_ok", "after_mtf",
+    "after_risk", "placed",
+)
+
+
 @_exclusive_scan
 async def _execute_paper_scan():
     """Background task: multi-timeframe scan with full indicator scoring."""
@@ -1195,7 +1203,11 @@ async def _execute_paper_scan():
         "partial_exits": 0,
         "trailing_updates": 0,
         "errors": [],
+        # How many candidates survive each stage, in order (see _log_funnel).
+        "funnel": dict.fromkeys(FUNNEL_STAGES, 0),
+        "score_histogram": {},
     }
+    funnel = scan_result["funnel"]
 
     try:
         fyers_client = _get_fyers_client()
@@ -1814,6 +1826,7 @@ async def _execute_paper_scan():
             logger.warning("Open positions snapshot fetch failed: %s", exc)
 
         scan_result["symbols_total"] = len(symbols)
+        funnel["universe"] = len(symbols)
         for symbol in symbols:
             if symbol in open_symbols:
                 continue  # Already have an open position
@@ -1862,6 +1875,7 @@ async def _execute_paper_scan():
                     continue
 
                 scan_result["symbols_scanned"] += 1
+                funnel["fetched"] += 1
 
                 # Detect patterns on all timeframes, prioritize 1H > 15M > 5M
                 all_patterns = []
@@ -1900,6 +1914,8 @@ async def _execute_paper_scan():
                         best_patterns.append((pat, candles, tf, candle_time))
 
                 scan_result["patterns_found"] += len(best_patterns)
+                funnel["patterns_raw"] += len(all_patterns)
+                funnel["patterns_unique"] += len(best_patterns)
 
                 # Score each pattern
                 for pattern, tf_candles, tf_label, candle_time in best_patterns:
@@ -1942,6 +1958,8 @@ async def _execute_paper_scan():
                             )
                             continue
 
+                    funnel["after_bans"] += 1
+
                     # ── Task 4: Volume confirmation filter ───────────────────────────
                     # [-1] is the last completed candle; compare it with the
                     # 10-candle average before it.
@@ -1955,6 +1973,8 @@ async def _execute_paper_scan():
                                 f"{symbol}: low volume ({signal_vol:.0f} < 1.5x avg {avg_vol_10:.0f})"
                             )
                             continue
+
+                    funnel["after_volume"] += 1
 
                     # ── Task 5: Regime as hard directional gate ──────────────────────
                     # Block counter-trend trades: no SHORT in BULLISH regime, no LONG
@@ -1990,6 +2010,8 @@ async def _execute_paper_scan():
                                 f"{symbol}: within 30 min of high-impact event"
                             )
                             continue
+
+                    funnel["after_regime_event"] += 1
 
                     try:
                         indicators = _compute_indicators(tf_candles, pattern.direction.value)
@@ -2087,12 +2109,18 @@ async def _execute_paper_scan():
                     except Exception as exc:
                         logger.debug("Volume-profile check failed for %s: %s", symbol, exc)
 
+                    bucket = f"{int(final_score) // 10 * 10:02d}s"
+                    hist = scan_result["score_histogram"]
+                    hist[bucket] = hist.get(bucket, 0) + 1
+
                     if final_score < min_confidence:
                         scan_result["trades_skipped"] += 1
                         scan_result["skipped_reasons"].append(
                             f"{symbol} {pattern.name}({tf_label}): {final_score} < {min_confidence}"
                         )
                         continue
+
+                    funnel["confidence_ok"] += 1
 
                     # MTF confirmation for 5M and 15M trades
                     if tq_cfg.mtf.enabled and tf_label in ("5M", "15M"):
@@ -2165,6 +2193,8 @@ async def _execute_paper_scan():
                             logger.debug("4H MTF check failed for %s: %s", symbol, exc)
                             # If 4H fetch fails, proceed without MTF confirmation
 
+                    funnel["after_mtf"] += 1
+
                     # Sector concentration limit
                     if tq_cfg.sector.enabled:
                         sec_check = check_sector_limits(
@@ -2234,6 +2264,7 @@ async def _execute_paper_scan():
                     # ----------------------------------------------------------------
                     # ORDER PLACEMENT — branches on paper-vs-live
                     # ----------------------------------------------------------------
+                    funnel["after_risk"] += 1
                     if live_mode_active and all_live_clients:
                         # ====== LIVE PATH — execute on every authenticated account ======
                         any_success = False
@@ -2356,8 +2387,8 @@ async def _execute_paper_scan():
                 # and no pattern-based trade was already opened for this symbol.
                 if symbol not in open_symbols and remaining_capital > 0:
                     try:
-                        _orb_window_start = datetime.now(IST).replace(hour=9, minute=45, second=0, microsecond=0)
-                        _orb_window_end = datetime.now(IST).replace(hour=11, minute=30, second=0, microsecond=0)
+                        _orb_window_start = now_ist.replace(hour=9, minute=45, second=0, microsecond=0)
+                        _orb_window_end = now_ist.replace(hour=11, minute=30, second=0, microsecond=0)
                         if _orb_window_start <= now_ist <= _orb_window_end:
                             from sqlalchemy import text as _orb_text
                             db_orb = get_async_session()
@@ -2484,6 +2515,12 @@ async def _execute_paper_scan():
             scan_result["fetch_failures"], scan_result["patterns_found"],
             scan_result["trades_opened"], scan_result["trades_skipped"],
             scan_result["positions_updated"], scan_result["positions_closed"],
+        )
+        funnel["placed"] = scan_result["trades_opened"]
+        logger.info(
+            "Scan funnel: %s | scores: %s",
+            " > ".join(f"{k}={funnel[k]}" for k in FUNNEL_STAGES),
+            dict(sorted(scan_result["score_histogram"].items())),
         )
         # Log skip reason breakdown so we can diagnose blocked trades
         if scan_result.get("skipped_reasons"):
