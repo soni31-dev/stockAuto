@@ -25,6 +25,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.core.tick_size import round_stop
 from backend.models.position import Position
 from backend.services.broker_api import OrderResponse
 
@@ -95,7 +96,7 @@ def _build_sl_order(req: LiveTradeRequest) -> dict:
         "side": side,
         "productType": FYERS_PRODUCT_INTRADAY,
         "limitPrice": 0,
-        "stopPrice": float(req.stop_loss_price),
+        "stopPrice": float(round_stop(req.stop_loss_price, req.direction)),
         "validity": FYERS_VALIDITY_DAY,
         "disclosedQty": 0,
         "offlineOrder": False,
@@ -228,7 +229,7 @@ async def execute_live_trade(
             direction=request.direction.upper(),
             entry_price=Decimal(str(request.entry_price)),
             quantity=int(request.quantity),
-            sl_price=Decimal(str(request.stop_loss_price)),
+            sl_price=round_stop(request.stop_loss_price, request.direction),
             sl_order_id=sl_order_id,
             status="OPEN",
             initial_sl_distance=Decimal(str(sl_distance)),

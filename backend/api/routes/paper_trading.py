@@ -41,6 +41,8 @@ from backend.core.sector_flow import (
 )
 from backend.core.sector_limits import check_sector_limits
 from backend.core.smart_time_stop import evaluate_smart_time_stop
+from backend.core.charges import intraday_costs
+from backend.core.tick_size import round_stop
 from backend.core.symbol_cooldown import (
     evaluate_cooldown,
     fetch_last_big_loss,
@@ -127,6 +129,19 @@ async def _load_paper_capital(db) -> float:
         return DEFAULT_PAPER_CAPITAL
 
 
+def _net_pnl_fields(p: PaperPosition) -> dict:
+    """Costs and net P&L of a paper trade. ``pnl`` itself stays gross."""
+    if p.status != "CLOSED" or p.exit_price is None or p.pnl is None:
+        return {"gross_pnl": p.pnl, "charges": None, "slippage_cost": None, "net_pnl": None}
+    costs = intraday_costs(p.entry_price, p.exit_price, p.quantity, p.direction)
+    return {
+        "gross_pnl": p.pnl,
+        "charges": float(costs.charges),
+        "slippage_cost": float(costs.slippage),
+        "net_pnl": round(p.pnl - float(costs.total), 2),
+    }
+
+
 @router.get("/positions")
 async def list_paper_positions(
     account_id: Optional[int] = Query(None),
@@ -184,6 +199,7 @@ async def list_paper_positions(
                 "status": p.status,
                 "pnl": p.pnl,
                 "pnl_percent": p.pnl_percent,
+                **_net_pnl_fields(p),
                 "pattern_name": p.pattern_name,
                 "confidence_score": p.confidence_score,
                 "slippage_applied": p.slippage_applied,
@@ -306,13 +322,23 @@ async def paper_trading_summary(
 
     PAPER_CAPITAL = await _load_paper_capital(db)  # config-driven
 
+    closed_rows = (await db.execute(
+        select(PaperPosition).where(PaperPosition.status == "CLOSED")
+    )).scalars().all()
+    costs = sum(
+        f["charges"] + f["slippage_cost"]
+        for f in map(_net_pnl_fields, closed_rows) if f["net_pnl"] is not None
+    )
+
     return {
         "total_trades": total_count,
         "open_trades": open_count,
         "closed_trades": closed_count,
         "winning_trades": winner_count,
         "losing_trades": closed_count - winner_count,
-        "total_pnl": round(pnl_sum, 2),
+        "total_pnl": round(pnl_sum, 2),          # gross
+        "total_costs": round(costs, 2),          # charges + slippage
+        "total_net_pnl": round(pnl_sum - costs, 2),
         "win_rate": round(win_rate, 1),
         "avg_pnl": round(pnl_sum / closed_count, 2) if closed_count > 0 else 0.0,
         "paper_capital": PAPER_CAPITAL,
@@ -380,6 +406,7 @@ async def list_closed_positions(
                 "entry_price": p.entry_price,
                 "exit_price": p.exit_price,
                 "pnl": p.pnl,
+                **_net_pnl_fields(p),
                 "exit_reason": p.exit_reason,
                 "pattern_name": p.pattern_name,
                 "confidence_score": p.confidence_score,
@@ -1481,11 +1508,11 @@ async def _execute_paper_scan():
                                 if recent_candles_5m and len(recent_candles_5m) >= 2 and current_r >= 1.0:
                                     prev_candle = recent_candles_5m[-2]
                                     if pos.direction == "LONG":
-                                        trail_sl = prev_candle[3]
+                                        trail_sl = float(round_stop(prev_candle[3], "LONG"))
                                         if trail_sl > pos.stop_loss:
                                             pos.stop_loss = trail_sl
                                     else:
-                                        trail_sl = prev_candle[2]
+                                        trail_sl = float(round_stop(prev_candle[2], "SHORT"))
                                         if trail_sl < pos.stop_loss:
                                             pos.stop_loss = trail_sl
                             except Exception:
@@ -1634,7 +1661,7 @@ async def _execute_paper_scan():
                                     if trail_candles and len(trail_candles) >= 2:
                                         prev = trail_candles[-2]
                                         if lpos.direction == "LONG":
-                                            new_sl = prev[3]  # prev candle low
+                                            new_sl = float(round_stop(prev[3], "LONG"))  # prev candle low
                                             if new_sl > float(lpos.sl_price):
                                                 # Update DB
                                                 lpos.sl_price = new_sl
@@ -1656,7 +1683,7 @@ async def _execute_paper_scan():
                                                             lpos.symbol, mod_resp.message,
                                                         )
                                         else:
-                                            new_sl = prev[2]  # prev candle high
+                                            new_sl = float(round_stop(prev[2], "SHORT"))  # prev candle high
                                             if new_sl < float(lpos.sl_price):
                                                 lpos.sl_price = new_sl
                                                 if lpos.sl_order_id:
@@ -2160,7 +2187,8 @@ async def _execute_paper_scan():
                     # Entry at current market price (not pattern theoretical price)
                     # — the last completed candle can be up to an hour old.
                     current_price = ltp
-                    sl_dist = abs(current_price - float(pattern.stop_loss))
+                    stop_price = float(round_stop(pattern.stop_loss, pattern.direction.value))
+                    sl_dist = abs(current_price - stop_price)
                     if sl_dist <= 0:
                         continue
 
@@ -2250,7 +2278,7 @@ async def _execute_paper_scan():
                                 direction=pattern.direction.value,
                                 quantity=quantity,
                                 entry_price=current_price,
-                                stop_loss_price=float(pattern.stop_loss),
+                                stop_loss_price=stop_price,
                                 pattern_name=f"{pattern.name} ({tf_label})",
                                 confidence_score=final_score,
                             )
@@ -2298,7 +2326,7 @@ async def _execute_paper_scan():
                                 quantity=quantity,
                                 entry_price=current_price,
                                 current_price=current_price,
-                                stop_loss=float(pattern.stop_loss),
+                                stop_loss=stop_price,
                                 confidence_score=final_score,
                                 pattern_name=f"{pattern.name} ({tf_label})",
                                 status="OPEN",
@@ -2382,6 +2410,7 @@ async def _execute_paper_scan():
                                             orb_sl = orb_cur_price - orb_atr
                                         else:
                                             orb_sl = orb_cur_price + orb_atr
+                                        orb_sl = float(round_stop(orb_sl, orb_direction))
                                         orb_sl_dist = abs(orb_cur_price - orb_sl)
                                         if orb_sl_dist <= 0:
                                             orb_sl_dist = orb_cur_price * 0.005
