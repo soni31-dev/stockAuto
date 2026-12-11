@@ -150,6 +150,36 @@ def test_no_close_path_picks_an_arbitrary_client():
         assert "next(iter(clients.values())" not in (root / rel).read_text()
 
 
+class TestNoReversePosition:
+    """Closing after the SL already executed must not open the opposite side."""
+
+    async def test_filled_sl_sends_no_close_order(self, world):
+        c = _client()
+        c.cancel_order.return_value = OrderResponse(success=False, message="already traded")
+        c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": [
+            {"id": f"SL-{ACCT_A}", "filledQty": 4, "tradedPrice": 98.9}]}
+        pos, db = _position(ACCT_A), AsyncMock()
+        assert await pt._close_live_position(c, pos, "STOP_LOSS", 99.0, db) is True
+        c.place_order.assert_not_called()
+        assert pos.status == "CLOSED" and pos.exit_price == 98.9
+        assert pos.pnl == pytest.approx(-4.4)
+
+    async def test_flat_at_broker_sends_no_close_order(self, world):
+        c = _client()
+        c.cancel_order.return_value = OrderResponse(success=False)
+        c._fyers_model.positions.return_value = {"s": "ok", "netPositions": []}
+        pos = _position(ACCT_A)
+        assert await pt._close_live_position(c, pos, "STOP_LOSS", 99.0, AsyncMock()) is True
+        c.place_order.assert_not_called()
+
+    async def test_still_open_at_broker_is_closed_normally(self, world):
+        c = _client()
+        c.cancel_order.return_value = OrderResponse(success=False)
+        pos = _position(ACCT_A)
+        assert await pt._close_live_position(c, pos, "TARGET_2R", 101.0, AsyncMock()) is True
+        c.place_order.assert_awaited_once()
+
+
 class TestCrashRecovery:
     async def test_unreadable_broker_does_not_close_positions(self, world):
         """A failed fetch used to look like 'flat' and mark live rows CLOSED."""

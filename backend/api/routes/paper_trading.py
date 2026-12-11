@@ -894,6 +894,17 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
         except Exception as exc:
             logger.warning("SL cancel exception for %s: %s (proceeding with close)", position.symbol, exc)
 
+    # The SL could not be cancelled — most often because it already executed.
+    # Sending a market close then would open a NEW position the other way, so
+    # find out first. The order book is authoritative and never rate limited.
+    sl_fill = None
+    already_flat = False
+    if position.sl_order_id and not sl_cancelled:
+        sl_fill = _order_fill_price(fyers_client, position.sl_order_id)
+        already_flat = (
+            sl_fill is not None or _broker_net_qty(fyers_client, position.symbol) == 0
+        )
+
     # For LONG position: sell to close (side=-1). For SHORT: buy to close (side=1).
     close_side = -1 if direction == "LONG" else 1
 
@@ -910,43 +921,51 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
         "offlineOrder": False,
     }
 
-    close_order_id = None
-    close_error = None
-    try:
-        resp = await fyers_client.place_order(close_payload)
-        if resp.success:
-            close_order_id = resp.order_id or "?"
-            logger.warning(
-                "LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
-                position.symbol, direction, position.quantity, reason, close_order_id,
-            )
-        else:
-            close_error = resp.message
-    except Exception as exc:
-        close_error = str(exc)
-
-    if close_order_id is None:
-        logger.critical(
-            "LIVE CLOSE ORDER failed: %s reason=%s error=%s",
-            position.symbol, reason, close_error,
+    if already_flat:
+        logger.warning(
+            "%s: %s is already flat at the broker (SL executed) — no close order sent",
+            reason, position.symbol,
         )
-        if _broker_net_qty(fyers_client, position.symbol) == 0:
-            # Already flat at the broker (the SL executed) — record the close.
-            reason = f"{reason}|BROKER_ALREADY_FLAT"
-        else:
-            if sl_cancelled:
-                await _replace_protective_sl(fyers_client, position)
-            await db_session.commit()
-            # Covers an expired token too: the broker rejects the order.
-            await send_critical_alert(
-                f"close-failed:{position.account_id}:{position.symbol}",
-                f"{reason}: FYERS rejected the close of {position.symbol} "
-                f"qty={position.quantity} (account {position.account_id}): {close_error}. "
-                f"Position is still OPEN.",
-            )
-            return False
+        exit_price = sl_fill or exit_price
+        reason = f"{reason}|BROKER_ALREADY_FLAT"
     else:
-        exit_price = _order_fill_price(fyers_client, close_order_id) or exit_price
+        close_order_id = None
+        close_error = None
+        try:
+            resp = await fyers_client.place_order(close_payload)
+            if resp.success:
+                close_order_id = resp.order_id or "?"
+                logger.warning(
+                    "LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
+                    position.symbol, direction, position.quantity, reason, close_order_id,
+                )
+            else:
+                close_error = resp.message
+        except Exception as exc:
+            close_error = str(exc)
+
+        if close_order_id is None:
+            logger.critical(
+                "LIVE CLOSE ORDER failed: %s reason=%s error=%s",
+                position.symbol, reason, close_error,
+            )
+            if _broker_net_qty(fyers_client, position.symbol) == 0:
+                # Already flat at the broker (the SL executed) — record the close.
+                reason = f"{reason}|BROKER_ALREADY_FLAT"
+            else:
+                if sl_cancelled:
+                    await _replace_protective_sl(fyers_client, position)
+                await db_session.commit()
+                # Covers an expired token too: the broker rejects the order.
+                await send_critical_alert(
+                    f"close-failed:{position.account_id}:{position.symbol}",
+                    f"{reason}: FYERS rejected the close of {position.symbol} "
+                    f"qty={position.quantity} (account {position.account_id}): {close_error}. "
+                    f"Position is still OPEN.",
+                )
+                return False
+        else:
+            exit_price = _order_fill_price(fyers_client, close_order_id) or exit_price
 
     IST = timezone(timedelta(hours=5, minutes=30))
     if position.direction == "LONG":
