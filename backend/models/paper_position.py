@@ -4,7 +4,7 @@ Story 17.1: Paper Trading Mode with Realistic Fills and Slippage
 """
 
 from sqlalchemy import BigInteger, DateTime, Double, Integer, String, func
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.models.base import Base
@@ -15,6 +15,11 @@ class PaperPosition(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     account_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, index=True)
+    # The account whose FYERS session produced the signal (accounts.id). The
+    # integer account_id above is legacy and always 1.
+    owner_account_id: Mapped[str | None] = mapped_column(
+        UUID(as_uuid=False), nullable=True, index=True
+    )
     symbol: Mapped[str] = mapped_column(String(50), nullable=False)
     timeframe: Mapped[str] = mapped_column(String(5), nullable=False)
     direction: Mapped[str] = mapped_column(String(5), nullable=False, default="LONG")

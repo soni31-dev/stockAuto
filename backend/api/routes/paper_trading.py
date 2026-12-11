@@ -4,6 +4,7 @@ Story 17.1 & 17.2: Paper Trading Mode and Performance Tracking
 """
 
 import asyncio
+import functools
 import logging
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -129,6 +130,7 @@ async def _load_paper_capital(db) -> float:
 @router.get("/positions")
 async def list_paper_positions(
     account_id: Optional[int] = Query(None),
+    owner_account_id: Optional[str] = Query(None, description="accounts.id (UUID)"),
     status: str = Query("OPEN"),
     from_date: Optional[str] = Query(None, description="ISO date e.g. 2026-04-01"),
     to_date: Optional[str] = Query(None, description="ISO date e.g. 2026-04-29"),
@@ -142,6 +144,8 @@ async def list_paper_positions(
         conditions.append(PaperPosition.status == status)
     if account_id is not None:
         conditions.append(PaperPosition.account_id == account_id)
+    if owner_account_id is not None:
+        conditions.append(PaperPosition.owner_account_id == owner_account_id)
     if from_date:
         try:
             from_dt = datetime.fromisoformat(from_date).replace(tzinfo=timezone.utc)
@@ -169,6 +173,7 @@ async def list_paper_positions(
             {
                 "id": p.id,
                 "account_id": p.account_id,
+                "owner_account_id": p.owner_account_id,
                 "symbol": p.symbol,
                 "timeframe": p.timeframe,
                 "direction": p.direction,
@@ -498,6 +503,11 @@ def _get_fyers_client():
         if manager and hasattr(manager, "_fyers_model") and manager._fyers_model:
             return manager._fyers_model
     return None
+
+
+def _get_data_account_id() -> str | None:
+    """Account whose client ``_get_fyers_client`` returns."""
+    return next(iter(_get_all_fyers_clients()), None)
 
 
 def _get_all_fyers_clients() -> dict:
@@ -1082,6 +1092,64 @@ async def _replace_protective_sl(fyers_client, position: Position) -> None:
         )
 
 
+# Arbitrary constant: the pg advisory lock that makes scans exclusive.
+_SCAN_LOCK_KEY = 7_401_915
+_scan_lock = asyncio.Lock()
+
+
+def _exclusive_scan(fn):
+    """Run at most one scan at a time, across this process and any other.
+
+    The manual "run scan" button and the 5-minute job both end up here; two
+    overlapping scans would each see "no open position" and both trade.
+    """
+    @functools.wraps(fn)
+    async def wrapper():
+        if _scan_lock.locked():
+            logger.warning("Scan skipped: another scan is still running")
+            return
+        async with _scan_lock:
+            _scan_status["running"] = True
+            try:
+                async with get_async_session() as lock_session:
+                    # Transaction-scoped: released when this session closes,
+                    # even if the process dies mid-scan.
+                    got = (await lock_session.execute(
+                        text("SELECT pg_try_advisory_xact_lock(:k)"),
+                        {"k": _SCAN_LOCK_KEY},
+                    )).scalar()
+                    if not got:
+                        logger.warning("Scan skipped: another process is scanning")
+                        return
+                    await fn()
+            finally:
+                _scan_status["running"] = False
+
+    return wrapper
+
+
+async def _claim_signal(
+    mode: str, symbol: str, timeframe: str, pattern: str, direction: str, candle_time,
+) -> bool:
+    """Claim a signal for trading; True only for the first claim ever made.
+
+    Fails closed: if the claim can't be recorded, don't trade.
+    """
+    key = f"{mode}|{symbol}|{timeframe}|{pattern}|{direction}|{candle_time}"
+    try:
+        async with get_async_session() as session:
+            row = (await session.execute(
+                text("INSERT INTO signal_claims (signal_key) VALUES (:k) "
+                     "ON CONFLICT DO NOTHING RETURNING signal_key"), {"k": key},
+            )).scalar()
+            await session.commit()
+        return row is not None
+    except Exception as exc:
+        logger.error("Signal claim failed, not trading (%s): %s", key, exc)
+        return False
+
+
+@_exclusive_scan
 async def _execute_paper_scan():
     """Background task: multi-timeframe scan with full indicator scoring."""
     IST = timezone(timedelta(hours=5, minutes=30))
@@ -1104,6 +1172,7 @@ async def _execute_paper_scan():
 
     try:
         fyers_client = _get_fyers_client()
+        owner_account_id = _get_data_account_id()
         if not fyers_client:
             scan_result["errors"].append("No authenticated FYERS account")
             await _alert_unmanaged_live_positions("Scan")
@@ -1373,6 +1442,7 @@ async def _execute_paper_scan():
                                     # Record the partial exit as a separate closed trade
                                     partial_pos = PaperPosition(
                                         account_id=pos.account_id,
+                                        owner_account_id=pos.owner_account_id,
                                         symbol=pos.symbol,
                                         timeframe=pos.timeframe,
                                         direction=pos.direction,
@@ -1786,7 +1856,7 @@ async def _execute_paper_scan():
                         if idx >= 2:
                             pats.extend(detector.detect_triple_patterns(tf_candles[idx - 2], tf_candles[idx - 1], tf_candles[idx]))
                         for p in pats:
-                            all_patterns.append((p, tf_candles, tf_label))
+                            all_patterns.append((p, tf_candles, tf_label, tf_candles[idx].timestamp))
 
                 if not all_patterns:
                     continue
@@ -1796,16 +1866,16 @@ async def _execute_paper_scan():
                 best_patterns = []
                 tf_priority = {"1H": 3, "15M": 2, "5M": 1}
                 all_patterns.sort(key=lambda x: tf_priority.get(x[2], 0), reverse=True)
-                for pat, candles, tf in all_patterns:
+                for pat, candles, tf, candle_time in all_patterns:
                     key = (pat.direction.value, pat.name)
                     if key not in seen_directions:
                         seen_directions.add(key)
-                        best_patterns.append((pat, candles, tf))
+                        best_patterns.append((pat, candles, tf, candle_time))
 
                 scan_result["patterns_found"] += len(best_patterns)
 
                 # Score each pattern
-                for pattern, tf_candles, tf_label in best_patterns:
+                for pattern, tf_candles, tf_label, candle_time in best_patterns:
                     if pattern.entry_price <= 0 or pattern.stop_loss <= 0:
                         scan_result["trades_skipped"] += 1
                         scan_result["skipped_reasons"].append(
@@ -2166,6 +2236,13 @@ async def _execute_paper_scan():
                                 logger.info("LIVE preflight blocked %s acct=%s: %s", symbol, live_acct_id, pf_result.reason)
                                 continue
 
+                            if not await _claim_signal(
+                                f"LIVE:{live_acct_id}", symbol, tf_label, pattern.name,
+                                pattern.direction.value, candle_time,
+                            ):
+                                logger.info("LIVE duplicate signal skipped: %s acct=%s", symbol, live_acct_id)
+                                continue
+
                             live_request = LiveTradeRequest(
                                 account_id=live_acct_id,
                                 symbol=symbol,
@@ -2202,10 +2279,19 @@ async def _execute_paper_scan():
                             scan_result["trades_skipped"] += 1
                     else:
                         # ====== PAPER PATH (default) ======
+                        if not await _claim_signal(
+                            "PAPER", symbol, tf_label, pattern.name,
+                            pattern.direction.value, candle_time,
+                        ):
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol} {pattern.name}({tf_label}): duplicate signal"
+                            )
+                            continue
                         db_trade = get_async_session()
                         async with db_trade as session:
                             paper_pos = PaperPosition(
-                                account_id=1,
+                                owner_account_id=owner_account_id,
                                 symbol=symbol,
                                 timeframe=tf_label,
                                 direction=pattern.direction.value,
@@ -2234,6 +2320,7 @@ async def _execute_paper_scan():
                                 current_price, float(pattern.stop_loss), final_score, quantity,
                                 position_value, remaining_capital,
                             )
+                    open_symbols.add(symbol)  # keeps the ORB check below off it
                     break  # One trade per symbol
 
                 # ── Task 7: ORB breakout signal ──────────────────────────────────
@@ -2314,11 +2401,14 @@ async def _execute_paper_scan():
                                                 orb_qty = max(1, int(effective_orb_max / orb_cur_price))
                                                 orb_pos_val = orb_qty * orb_cur_price
 
-                                            if orb_pos_val >= MIN_POSITION_VALUE:
+                                            if orb_pos_val >= MIN_POSITION_VALUE and await _claim_signal(
+                                                "PAPER", symbol, "1H", "ORB Breakout",
+                                                orb_direction, now_ist.date(),
+                                            ):
                                                 db_orb_trade = get_async_session()
                                                 async with db_orb_trade as orb_trade_session:
                                                     orb_pos = PaperPosition(
-                                                        account_id=1,
+                                                        owner_account_id=owner_account_id,
                                                         symbol=symbol,
                                                         timeframe="1H",
                                                         direction=orb_direction,
@@ -2376,7 +2466,9 @@ async def _execute_paper_scan():
                 # e.g. "RELIANCE HAMMER(5M): 45 < 50" → "confidence below threshold"
                 # e.g. "RELIANCE: SHORT blocked in BULLISH regime" → "regime blocked"
                 r_lower = reason.lower()
-                if "banned pattern" in r_lower:
+                if "duplicate signal" in r_lower:
+                    reason_categories["duplicate_signal"] += 1
+                elif "banned pattern" in r_lower:
                     reason_categories["banned_pattern"] += 1
                 elif "banned timeframe" in r_lower:
                     reason_categories["banned_timeframe"] += 1
