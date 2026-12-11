@@ -361,6 +361,7 @@ export interface TradingProfile {
   min_net_profit: number
   min_net_rr: number
   confidence_threshold: number
+  partial_exit_1r: boolean
   updated_by: string
   updated_at: string
 }
@@ -387,14 +388,15 @@ export interface AccountToday {
   account_name: string
   mode: 'PAPER' | 'LIVE'
   settings_missing: boolean
-  net_pnl: number
-  charges: number
-  pnl_complete: boolean
+  pnl_known: boolean // false: an open position has no live price
+  net_pnl: number | null
+  charges: number | null
   loss_limit: number | null
-  loss_limit_used: number
+  loss_limit_used: number | null
   trades_today: number
   max_trades: number | null
   open_positions: number
   max_open_positions: number | null
   halted: boolean
+  halt_reason: string | null
 }

@@ -35,13 +35,17 @@ PORT = 8123
 class MockFyers:
     """Read-only market and account data."""
 
+    quotes_up = True
+
     def funds(self):
         return {"s": "ok", "fund_limit": [
             {"id": 1, "equityAmount": 60000}, {"id": 2, "equityAmount": 10000},
             {"id": 10, "equityAmount": 50000}]}
 
     def quotes(self, data):
-        return {"s": "ok", "d": [{"n": s, "v": {"lp": 103.0}} for s in data["symbols"].split(",")]}
+        if not MockFyers.quotes_up:
+            return {"s": "error", "message": "down"}
+        return {"s": "ok", "d": [{"n": s, "v": {"lp": 101.0}} for s in data["symbols"].split(",")]}
 
     def positions(self):
         return {"s": "ok", "netPositions": []}
@@ -97,6 +101,7 @@ async def _seed(settings: dict | None, loss: float = 0.0) -> None:
 
 @app.post("/__e2e/scenario/{name}")
 async def scenario(name: str):
+    MockFyers.quotes_up = name != "quotes-down"
     if name == "normal":
         await _seed(SETTINGS)
     elif name == "no-settings":
@@ -104,6 +109,9 @@ async def scenario(name: str):
     elif name == "loss-limit":
         await _seed(SETTINGS, loss=1400.0)
         await loss_limit.check_loss_limits()   # the real enforcement
+    elif name == "quotes-down":
+        await _seed(SETTINGS)
+        await loss_limit.check_loss_limits()
     else:
         raise ValueError(name)
     return {"account_id": ACCOUNT_ID}

@@ -172,7 +172,8 @@ async def reset_db(settings: dict | None = SETTINGS) -> None:
     await close_engine()  # bind a fresh engine to the running loop
     async with get_async_session() as s:
         for table in ("paper_positions", "signal_claims", "positions", "trading_halts",
-                      "settings_audit", "trading_settings", "account_config"):
+                      "settings_audit", "trading_settings", "account_config",
+                      "order_intents", "quote_outages"):
             await s.execute(text(f"DELETE FROM {table}"))
         await s.execute(text(
             "UPDATE system_config SET parameter_value='false' "
@@ -197,16 +198,16 @@ async def paper_rows() -> list:
         return list((await s.execute(select(PaperPosition).order_by(PaperPosition.id))).scalars())
 
 
-async def _main(seeds: int) -> None:
+async def _main(seeds: int, settings: dict = SETTINGS) -> None:
     import logging
     from _pytest.monkeypatch import MonkeyPatch
     from backend.api.routes.paper_trading import BANNED_SYMBOLS, FUNNEL_STAGES
     from backend.services.stock_universe import EXPANDED_UNIVERSE as universe
     logging.disable(logging.CRITICAL)
     universe = list(universe)
-    print(f"settings={SETTINGS}\nuniverse={len(universe)} ({len(universe) - len(set(universe) & BANNED_SYMBOLS)} tradable)")
+    print(f"settings={settings}\nuniverse={len(universe)} ({len(universe) - len(set(universe) & BANNED_SYMBOLS)} tradable)")
     for seed in range(1, seeds + 1):
-        await reset_db()
+        await reset_db(settings)
         sim = SimulatedDay({s: synthetic_candles(s, seed) for s in universe})
         mp = MonkeyPatch()
         sim.install(mp)
@@ -234,4 +235,8 @@ if __name__ == "__main__":
     import tests.conftest  # noqa: F401  (forces the test environment first)
     p = argparse.ArgumentParser()
     p.add_argument("--seeds", type=int, default=1)
-    asyncio.run(_main(p.parse_args().seeds))
+    p.add_argument("--partial-exit", action="store_true")
+    p.add_argument("--min-rr", type=float, default=SETTINGS["min_net_rr"])
+    a = p.parse_args()
+    asyncio.run(_main(a.seeds, {**SETTINGS, "partial_exit_1r": a.partial_exit,
+                                "min_net_rr": a.min_rr}))

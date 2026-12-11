@@ -171,7 +171,7 @@ async def test_entry_exception_returned_as_failure():
 
     res = await execute_live_trade(fy, _req("LONG"), db)
     assert res.success is False
-    assert res.error_code == "ENTRY_EXCEPTION"
+    assert res.error_code == "ENTRY_UNKNOWN"   # it may have reached FYERS
 
 
 # ---------------------------------------------------------------------------

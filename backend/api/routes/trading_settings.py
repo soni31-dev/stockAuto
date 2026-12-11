@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.api.dependencies import get_current_user, get_db
 from backend.core.config import get_settings
 from backend.core.trading_settings import (
-    DEFAULT_CONFIDENCE_THRESHOLD, FIELD_NAMES, LABELS, LIVE, MODES, PAPER, InvalidSettings,
+    DEFAULT_CONFIDENCE_THRESHOLD, FIELD_NAMES, FLAG_NAMES, LABELS, LIVE, MODES, PAPER, InvalidSettings,
 )
 from backend.models.account import Account
 from backend.services.trading_account import (
@@ -27,7 +27,7 @@ LIVE_CONFIRM_PHRASE = "UPDATE LIVE SETTINGS"
 
 
 class SaveRequest(BaseModel):
-    values: dict[str, str | int | float | None]
+    values: dict[str, bool | str | int | float | None]
     # Must be LIVE_CONFIRM_PHRASE to change a LIVE profile.
     confirm: str | None = None
 
@@ -59,6 +59,7 @@ def _profile(row: dict | None) -> dict | None:
         return None
     return {
         **{f: float(row[f]) for f in FIELD_NAMES},
+        **{f: bool(row[f]) for f in FLAG_NAMES},
         "updated_by": row["updated_by"], "updated_at": row["updated_at"].isoformat(),
     }
 
@@ -117,7 +118,8 @@ async def get_today(
     username: str = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
     """Today's net P&L, loss limit and trades used, per account (active mode)."""
-    from backend.services.loss_limit import recent_marks, refresh_marks
+    from backend.core.trade_gate import HALT_REASONS
+    from backend.services.loss_limit import live_prices
     from backend.services.account_auth_manager import get_account_auth_manager
 
     mode = LIVE if await is_live_mode(db) else PAPER
@@ -126,13 +128,9 @@ async def get_today(
     out = []
     for account in accounts:
         account_id = str(account.id)
-        marks = recent_marks()
-        if mode == LIVE:
-            held = sorted({p["symbol"] for p in await open_positions(db, account_id, mode)})
-            if any(s not in marks for s in held):
-                manager = get_account_auth_manager()._managers.get(account_id)
-                if manager is not None and getattr(manager, "_fyers_model", None):
-                    marks = refresh_marks(manager, held)
+        held = sorted({p["symbol"] for p in await open_positions(db, account_id, mode)})
+        marks = await live_prices(
+            db, account_id, mode, get_account_auth_manager()._managers.get(account_id), held)
         state = await load_state(db, account_id, mode, marks)
         try:
             s = await load_settings(db, account_id, mode)
@@ -144,17 +142,19 @@ async def get_today(
             "account_name": account.account_name,
             "mode": mode,
             "settings_missing": s is None,
-            "net_pnl": float(state.net_pnl),
-            "gross_pnl": float(state.gross_pnl),
-            "charges": float(state.charges),
-            "pnl_complete": state.pnl_known,
+            # Unknown (null) while an open position has no live price.
+            "pnl_known": state.pnl_known,
+            "net_pnl": float(state.net_pnl) if state.pnl_known else None,
+            "gross_pnl": float(state.gross_pnl) if state.pnl_known else None,
+            "charges": float(state.charges) if state.pnl_known else None,
             "loss_limit": float(s.daily_loss_limit) if s else None,
-            "loss_limit_used": float(loss),
+            "loss_limit_used": float(loss) if state.pnl_known else None,
             "trades_today": state.trades_today,
             "max_trades": s.max_trades_per_day if s else None,
             "open_positions": state.open_positions,
             "max_open_positions": s.max_open_positions if s else None,
             "halted": state.halted,
+            "halt_reason": HALT_REASONS.get(state.halt_reason) if state.halted else None,
         })
     return {"mode": mode, "accounts": out}
 

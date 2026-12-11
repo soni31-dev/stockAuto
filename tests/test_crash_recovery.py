@@ -193,6 +193,6 @@ async def test_emergency_protect_skips_zero_qty():
     client = _mock_fyers_client()
     broker_pos = _make_broker_position("NSE:EMPTY-EQ", net_qty=0, side=1)
 
-    await manager._emergency_protect(client, broker_pos)
+    await manager._emergency_protect(client, broker_pos, "acct-1")
 
     client.place_order.assert_not_awaited()

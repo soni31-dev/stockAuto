@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import api from '@/lib/api'
+import { isRefreshPaused } from '@/lib/refreshPause'
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'polling'
 
@@ -64,6 +65,7 @@ export function useWebSocket<T>({
     setError('Live updates paused — falling back to polling')
 
     const poll = async () => {
+      if (isRefreshPaused()) return
       try {
         const response = await api.get<T>(fallbackRef.current)
         setData(response.data)

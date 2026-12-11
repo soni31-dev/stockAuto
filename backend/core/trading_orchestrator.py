@@ -44,6 +44,7 @@ MARKET_OPEN = dt_time(9, 15)
 MARKET_CLOSE = dt_time(15, 30)
 NEW_TRADE_CUTOFF = dt_time(15, 0)
 AUTO_SQUAREOFF_TIME = dt_time(15, 20)
+SQUAREOFF_RETRY_FROM = dt_time(15, 20, 10)
 
 
 class TradingOrchestrator:
@@ -513,13 +514,21 @@ class TradingOrchestrator:
 
     async def run_loss_monitor(self) -> None:
         """Enforce daily loss limits. Runs even when the kill switch is on."""
-        if not (self.is_market_open() and is_trading_day(datetime.now(IST))):
+        now = datetime.now(IST)
+        if not (self.is_market_open() and is_trading_day(now)):
             return
         if self._run_loss_monitor_fn:
             try:
                 await self._run_loss_monitor_fn()
             except Exception as e:
                 logger.error("Loss limit check failed: %s", e)
+        # The 15:20 square-off runs once. If FYERS was unreachable then, keep
+        # trying until the market closes. (Nothing open: does nothing.)
+        if now.time() >= SQUAREOFF_RETRY_FROM and self._auto_square_off_fn:
+            try:
+                await self._auto_square_off_fn()
+            except Exception as e:
+                logger.error("Auto square-off retry failed: %s", e)
 
     async def run_symbol_master(self) -> None:
         """Load the day's tick sizes before the market opens."""

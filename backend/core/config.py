@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     # Assumed paper-fill slippage per side; not a broker charge.
     paper_slippage_pct: Decimal = Field(default=Decimal("0.0005"), ge=0)
 
+    # No live prices for this long with positions open: close them all.
+    quote_outage_squareoff_seconds: int = Field(default=120, ge=20)
+
     # System
     max_workers: int = 6
     ops_limit: int = 8  # SEBI <10 OPS, use 8 for safety

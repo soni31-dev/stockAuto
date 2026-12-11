@@ -349,25 +349,13 @@ class TestFyersExitPositions:
             await mgr.exit_positions()
 
     @pytest.mark.asyncio
-    async def test_exit_positions_retry_on_exception(self, fyers):
-        """Retries up to 5 times on exception, returns failure."""
+    async def test_exit_positions_is_never_sent_twice(self, fyers):
+        """After a lost answer the first request may already be closing them."""
         fyers._fyers_model.exit_positions.side_effect = Exception("Network error")
         result = await fyers.exit_positions()
         assert result.success is False
         assert "Network error" in result.message
-        assert fyers._fyers_model.exit_positions.call_count == 5
-
-    @pytest.mark.asyncio
-    async def test_exit_positions_retry_succeeds_on_third(self, fyers):
-        """Retry succeeds on third attempt."""
-        fyers._fyers_model.exit_positions.side_effect = [
-            Exception("Timeout"),
-            Exception("Timeout"),
-            {"s": "ok", "message": "Closed"},
-        ]
-        result = await fyers.exit_positions()
-        assert result.success is True
-        assert fyers._fyers_model.exit_positions.call_count == 3
+        assert fyers._fyers_model.exit_positions.call_count == 1
 
 
 # ---------------------------------------------------------------------------

@@ -164,6 +164,12 @@ class KillSwitchManager:
             logger.warning(
                 "FYERS exit_positions() result for account %s: %s", account_id, result
             )
+            if not result.success:
+                from backend.services.critical_alert import send_critical_alert
+                await send_critical_alert(
+                    f"kill-switch-sweep:{account_id}",
+                    f"KILL SWITCH: FYERS did not confirm closing everything in account "
+                    f"{account_id} ({result.message}). Check FYERS now.")
         except Exception as exc:
             logger.error(
                 "FYERS exit_positions() failed for account %s: %s", account_id, exc

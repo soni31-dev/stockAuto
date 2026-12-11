@@ -93,6 +93,19 @@ def refuse_real_settings():
     })
 
 
+@pytest.fixture(autouse=True)
+def order_store(request, monkeypatch):
+    """Order tracking without a database, and without waiting."""
+    from backend.services import orders
+    monkeypatch.setattr(orders, "_LOOK_UP_DELAYS", (0, 0, 0))
+    if request.node.get_closest_marker("database"):
+        return orders.store
+    from tests.memory_orders import MemoryIntentStore
+    store = MemoryIntentStore()
+    monkeypatch.setattr(orders, "store", store)
+    return store
+
+
 @pytest.fixture
 def temp_env_file(tmp_path):
     """Create a temporary .env file for testing."""

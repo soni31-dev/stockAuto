@@ -30,7 +30,7 @@ const test = base.extend<{ problems: { allowStatus: (...codes: number[]) => void
   ],
 })
 
-async function scenario(name: 'normal' | 'no-settings' | 'loss-limit') {
+async function scenario(name: 'normal' | 'no-settings' | 'loss-limit' | 'quotes-down') {
   const res = await fetch(`${API}/__e2e/scenario/${name}`, { method: 'POST' })
   expect(res.ok, `scenario ${name}`).toBe(true)
 }
@@ -129,6 +129,30 @@ test.describe('Trading Settings', () => {
       await expect(page.locator(`#PAPER-${field}`)).toHaveValue(value)
     })
   }
+
+  test('partial exit at 1R is off by default, saves and survives a reload', async ({ page }) => {
+    const box = page.locator('#PAPER-partial_exit_1r')
+    await expect(box).not.toBeChecked()
+    await expect(page.locator('#LIVE-partial_exit_1r')).not.toBeChecked()
+    await box.check()
+    await expect(page.getByText(/No trade can pass/)).toBeVisible() // min reward:risk is 1.5
+    await page.fill('#PAPER-min_net_rr', '1.2')
+    await expect(page.getByText(/No trade can pass/)).toHaveCount(0)
+    await page.getByRole('button', { name: 'Save PAPER settings' }).click()
+    await expect(page.getByText(/PAPER settings saved/)).toBeVisible()
+    await page.reload()
+    await expect(box).toBeChecked()
+    await expect(page.locator('#LIVE-partial_exit_1r')).not.toBeChecked()
+    await page.screenshot({ path: `${SHOTS}/partial-exit-setting.png`, fullPage: true })
+
+    await box.uncheck()
+    const saved = page.waitForResponse((r) => r.request().method() === 'PUT')
+    await page.getByRole('button', { name: 'Save PAPER settings' }).click()
+    await saved
+    await expect(page.locator('table tbody tr').first()).toContainText('Partial exit at 1R')
+    await page.reload()
+    await expect(box).not.toBeChecked()
+  })
 
   const INVALID: [field: string, value: string, message: RegExp][] = [
     ['total_capital', '', /Total capital is required/],
@@ -369,5 +393,86 @@ test.describe('Live-trading toggle', () => {
     await page.getByRole('button', { name: 'Yes, Go LIVE' }).click()
     await expect(page.getByText('Trading mode not changed: Admin permission required')).toBeVisible()
     await expect(page.getByText('Simulated fills only')).toBeVisible()
+  })
+})
+
+test.describe('Quotes down', () => {
+  test.beforeEach(async ({ page }) => {
+    await scenario('quotes-down')
+    await signIn(page)
+  })
+  test.afterAll(() => scenario('normal'))
+
+  test('dashboard shows P&L as unknown', async ({ page }) => {
+    await page.goto('/')
+    const panel = page.getByText('Today · sim').locator('..')
+    await expect(panel).toContainText('P&L after charges: unknown')
+    await expect(panel).toContainText('Loss limit used: unknown')
+    await expect(page.getByText(/Live prices are unavailable/)).toBeVisible()
+    const row = page.getByRole('row').filter({ hasText: 'SBIN' })
+    await expect(row.getByRole('cell', { name: 'unknown' })).toBeVisible()
+    await page.screenshot({ path: `${SHOTS}/quotes-down.png`, fullPage: true })
+  })
+
+  test('paper page shows it as unknown too', async ({ page }) => {
+    await page.goto('/paper-trading')
+    const row = page.getByRole('row').filter({ hasText: 'SBIN' })
+    await expect(row.getByRole('cell', { name: 'unknown' })).toBeVisible()
+  })
+})
+
+test.describe('API rate limit', () => {
+  test('Paper Trading refreshes every 15 seconds; two tabs stay under 100 a minute', async ({ page }) => {
+    test.setTimeout(90_000)
+    await scenario('normal')
+    await signIn(page)
+    await page.goto('/paper-trading')
+    await expect(page.getByText('Realized P&L (net)')).toBeVisible()
+    await page.waitForTimeout(2000)
+    const seen: string[] = []
+    page.on('request', (r) => {
+      if (r.url().includes('/api/')) seen.push(r.url())
+    })
+    await page.waitForTimeout(60_000)
+    const summaries = seen.filter((u) => u.includes('/paper-trading/summary')).length
+    expect(summaries).toBeGreaterThanOrEqual(3)
+    expect(summaries).toBeLessThanOrEqual(5)
+    console.log(`Paper Trading: ${seen.length} API requests a minute`)
+    expect(seen.length * 2).toBeLessThan(100)
+  })
+
+  test('HTTP 429 pauses refreshing, keeps the data, then recovers', async ({ page, problems }) => {
+    test.setTimeout(60_000)
+    problems.allowStatus(429)
+    await scenario('normal')
+    await signIn(page)
+    await page.goto('/paper-trading')
+    await expect(page.getByRole('cell', { name: 'SBIN' })).toBeVisible()
+    await expect(page.getByText('Refresh paused')).toHaveCount(0)
+
+    await page.route('**/api/v1/**', (route) =>
+      route.fulfill({
+        status: 429,
+        headers: { 'Retry-After': '12' },
+        json: { detail: 'Rate limit exceeded. Try again later.' },
+      })
+    )
+    await expect(page.getByText('Refresh paused')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('cell', { name: 'SBIN' })).toBeVisible() // still there
+    await page.waitForTimeout(500) // requests already on their way
+    await page.screenshot({ path: `${SHOTS}/refresh-paused.png` })
+
+    let during = 0
+    page.on('request', (r) => {
+      if (r.url().includes('/api/')) during++
+    })
+    await page.waitForTimeout(7_000)
+    expect(during, 'requests while paused').toBe(0)
+
+    await page.unroute('**/api/v1/**')
+    await expect(page.getByText('Refresh paused')).toHaveCount(0, { timeout: 12_000 })
+    await page.waitForTimeout(1500)
+    expect(during).toBeGreaterThan(0) // caught up
+    await expect(page.getByRole('alert')).toHaveCount(0)
   })
 })

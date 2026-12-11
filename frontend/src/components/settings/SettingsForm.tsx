@@ -50,6 +50,7 @@ export default function SettingsForm({
         : name === 'confidence_threshold' ? String(defaultConfidence) : '',
     ]))
   )
+  const [partialExit, setPartialExit] = useState(saved?.partial_exit_1r ?? false)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [message, setMessage] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -62,7 +63,7 @@ export default function SettingsForm({
     setMessage(null)
     try {
       await api.put(`/api/v1/trading-settings/${accountId}/${mode}`, {
-        values,
+        values: { ...values, partial_exit_1r: partialExit },
         confirm: mode === 'LIVE' ? LIVE_CONFIRM_PHRASE : undefined,
       })
       toast.success(`${mode} settings saved for ${accountName}`)
@@ -140,6 +141,34 @@ export default function SettingsForm({
               </div>
             )
           })}
+
+          <div>
+            <label htmlFor={`${mode}-partial_exit_1r`} className="text-sm font-medium flex items-center gap-2">
+              <input
+                id={`${mode}-partial_exit_1r`}
+                type="checkbox"
+                className="h-4 w-4 accent-primary"
+                checked={partialExit}
+                disabled={readOnly || saving}
+                aria-describedby={`${mode}-partial_exit_1r-help`}
+                onChange={(e) => {
+                  setPartialExit(e.target.checked)
+                  setConfirming(false)
+                }}
+              />
+              {labels.partial_exit_1r}
+            </label>
+            <p id={`${mode}-partial_exit_1r-help`} className="text-xs text-muted-foreground mt-1">
+              On: sell half once the profit equals the risk (1R), run the rest to the target.
+              Off: run it all to the target or the stop.
+            </p>
+            {partialExit && Number(values.min_net_rr) >= 1.5 && (
+              <p role="alert" className="text-xs text-yellow-400 mt-1">
+                No trade can pass: selling half at 1R makes reward:risk 1.5 at best, before
+                charges. Set the minimum reward:risk below 1.5.
+              </p>
+            )}
+          </div>
 
           {confirming ? (
             <div className="border border-loss rounded-lg p-3 space-y-3">

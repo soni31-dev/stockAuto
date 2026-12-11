@@ -1,5 +1,20 @@
 -- Migration 052: user-editable trading settings, loss-limit halts, net P&L.
 
+-- Re-applying after a downgrade brings back what it archived.
+
+BEGIN;
+
+CREATE SCHEMA IF NOT EXISTS migration_archive;
+DO $$
+DECLARE t TEXT;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['trading_settings', 'settings_audit', 'trading_halts'] LOOP
+        IF to_regclass('migration_archive.' || t) IS NOT NULL THEN
+            EXECUTE format('ALTER TABLE migration_archive.%I SET SCHEMA public', t);
+        END IF;
+    END LOOP;
+END $$;
+
 -- One profile per account and mode. Deliberately not seeded: an account with
 -- no saved profile opens no new trades.
 CREATE TABLE IF NOT EXISTS trading_settings (
@@ -54,6 +69,16 @@ ALTER TABLE paper_positions ADD COLUMN IF NOT EXISTS net_pnl DOUBLE PRECISION;
 ALTER TABLE positions ADD COLUMN IF NOT EXISTS charges NUMERIC(12,2);
 ALTER TABLE positions ADD COLUMN IF NOT EXISTS net_pnl NUMERIC(12,2);
 
+DO $$ BEGIN
+    IF to_regclass('migration_archive.m052_paper_costs') IS NOT NULL THEN
+        UPDATE paper_positions p SET charges = c.charges, net_pnl = c.net_pnl
+        FROM migration_archive.m052_paper_costs c WHERE p.id = c.id;
+        UPDATE positions p SET charges = c.charges, net_pnl = c.net_pnl
+        FROM migration_archive.m052_live_costs c WHERE p.id = c.id;
+        DROP TABLE migration_archive.m052_paper_costs, migration_archive.m052_live_costs;
+    END IF;
+END $$;
+
 -- Backfill past trades at the default rates (backend/core/charges.py).
 UPDATE paper_positions SET charges = c.charges, net_pnl = ROUND((pnl - c.charges)::numeric, 2)
 FROM (
@@ -81,6 +106,12 @@ FROM (
 WHERE positions.id = c.id AND positions.pnl IS NOT NULL AND positions.charges IS NULL;
 
 -- These no longer do anything; stop the config page from offering them.
+CREATE TABLE IF NOT EXISTS migration_archive.m052_system_config AS
+    SELECT parameter_name, is_editable, description FROM system_config
+    WHERE parameter_name IN (
+        'paper_capital', 'live_capital', 'live_max_position_value', 'live_daily_loss_cap',
+        'live_min_confidence', 'daily_drawdown_enabled', 'daily_drawdown_loss_pct',
+        'daily_drawdown_warning_pct');
 UPDATE system_config
 SET is_editable = FALSE, description = 'No longer used: see Trading Settings'
 WHERE parameter_name IN (
@@ -91,3 +122,5 @@ WHERE parameter_name IN (
 ALTER TABLE trading_settings OWNER TO trading_user;
 ALTER TABLE settings_audit OWNER TO trading_user;
 ALTER TABLE trading_halts OWNER TO trading_user;
+
+COMMIT;

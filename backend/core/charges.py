@@ -29,15 +29,23 @@ def intraday_costs(
     rates: Settings | None = None,
 ) -> TradeCosts:
     """Round-trip cost of a closed intraday trade."""
+    return costs_with_exits(entry_price, [(exit_price, quantity)], direction, rates)
+
+
+def costs_with_exits(
+    entry_price, exits: list[tuple], direction: str, rates: Settings | None = None,
+) -> TradeCosts:
+    """Cost of one entry order and one exit order per (price, quantity)."""
     r = rates or get_settings()
-    entry = D(str(entry_price)) * quantity
-    exit_ = D(str(exit_price)) * quantity
+    entry = D(str(entry_price)) * sum(q for _, q in exits)
+    exit_orders = [D(str(price)) * q for price, q in exits]
+    exit_ = sum(exit_orders)
     buy, sell = (entry, exit_) if direction.upper() == "LONG" else (exit_, entry)
     turnover = buy + sell
 
     brokerage = sum(
         min(r.charge_brokerage_flat, order * r.charge_brokerage_pct)
-        for order in (buy, sell)
+        for order in (entry, *exit_orders)
     )
     exchange = turnover * r.charge_exchange_txn_pct
     charges = (

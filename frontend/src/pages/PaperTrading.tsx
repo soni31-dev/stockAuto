@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import api from '@/lib/api'
-import { getErrorDetail } from '@/lib/utils'
+import { usePolling } from '@/hooks/usePolling'
+import { isRefreshPaused } from '@/lib/refreshPause'
+import { getErrorDetail, isRateLimited } from '@/lib/utils'
 import type { PaperScanResult } from '@/lib/types'
 
 interface PaperPosition {
@@ -8,10 +10,10 @@ interface PaperPosition {
   symbol: string
   direction: string
   entry_price: number
-  current_price: number
+  current_price: number | null // null: no live price
   exit_price?: number
   stop_loss: number
-  pnl: number // before charges
+  pnl: number | null // before charges; null: unknown, no live price
   charges: number | null
   net_pnl: number | null
   pnl_percent: number
@@ -101,55 +103,64 @@ export default function PaperTrading() {
   const [toDate, setToDate] = useState<string>('')
   const [dataError, setDataError] = useState<string | null>(null)
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        // Build closed-trades URL with optional date filters
-        const closedParams = new URLSearchParams({ status: 'CLOSED', limit: '500' })
-        if (fromDate) closedParams.set('from_date', fromDate)
-        if (toDate) closedParams.set('to_date', toDate)
+  // A slow answer for old dates must not overwrite the new ones.
+  const requestRef = useRef(0)
 
-        const dailyParams = new URLSearchParams()
-        if (fromDate) dailyParams.set('from_date', fromDate)
-        if (toDate) dailyParams.set('to_date', toDate)
+  const fetchData = useCallback(async () => {
+    const request = ++requestRef.current
+    try {
+      // Build closed-trades URL with optional date filters
+      const closedParams = new URLSearchParams({ status: 'CLOSED', limit: '500' })
+      if (fromDate) closedParams.set('from_date', fromDate)
+      if (toDate) closedParams.set('to_date', toDate)
 
-        // If the totals can't be loaded, say so but keep showing the positions.
-        let failure: string | null = null
-        const optional = <T,>(request: Promise<T>) =>
-          request.catch((err) => {
-            failure = getErrorDetail(err) ?? 'Failed to load paper trading summary'
-            return null
-          })
+      const dailyParams = new URLSearchParams()
+      if (fromDate) dailyParams.set('from_date', fromDate)
+      if (toDate) dailyParams.set('to_date', toDate)
 
-        const [openRes, closedRes, sumRes, critRes, dailyRes] = await Promise.all([
-          api.get('/api/v1/paper-trading/positions?status=OPEN'),
-          api.get(`/api/v1/paper-trading/positions?${closedParams}`),
-          optional(api.get('/api/v1/paper-trading/summary')),
-          api.get('/api/v1/paper-trading/success-criteria'),
-          optional(api.get(`/api/v1/paper-trading/by-day?${dailyParams}`)),
-        ])
-        setOpenPositions(openRes.data.positions || [])
-        setClosedPositions(closedRes.data.positions || [])
-        setSummary(sumRes?.data ?? null)
-        setCriteriaData(critRes.data)
-        setByDay(dailyRes?.data ?? null)
-        setDataError(failure)
-      } catch (err) {
-        console.error('Failed to fetch paper trading data', err)
-      } finally {
-        setLoading(false)
-      }
+      // If the totals can't be loaded, say so but keep showing the positions.
+      let failure: string | null = null
+      const optional = <T,>(request: Promise<T>) =>
+        request.catch((err) => {
+          if (isRateLimited(err)) throw err
+          failure = getErrorDetail(err) ?? 'Failed to load paper trading summary'
+          return null
+        })
+
+      const [openRes, closedRes, sumRes, critRes, dailyRes] = await Promise.all([
+        api.get('/api/v1/paper-trading/positions?status=OPEN'),
+        api.get(`/api/v1/paper-trading/positions?${closedParams}`),
+        optional(api.get('/api/v1/paper-trading/summary')),
+        api.get('/api/v1/paper-trading/success-criteria'),
+        optional(api.get(`/api/v1/paper-trading/by-day?${dailyParams}`)),
+      ])
+      if (request !== requestRef.current) return
+      setOpenPositions(openRes.data.positions || [])
+      setClosedPositions(closedRes.data.positions || [])
+      setSummary(sumRes?.data ?? null)
+      setCriteriaData(critRes.data)
+      setByDay(dailyRes?.data ?? null)
+      setDataError(failure)
+    } catch (err) {
+      // Too many requests: keep what's shown; the banner says it's paused.
+      if (!isRateLimited(err)) console.error('Failed to fetch paper trading data', err)
+    } finally {
+      setLoading(false)
     }
-    fetchData()
-    const interval = setInterval(fetchData, 5000)
-    return () => clearInterval(interval)
   }, [fromDate, toDate])
+
+  useEffect(() => {
+    // Sets state only after the network answers.
+    fetchData()
+  }, [fetchData])
+  usePolling(fetchData, 15_000)
 
   const criteria = criteriaData?.criteria || []
   const allPassed = criteriaData?.all_met || false
 
   // Calculate capital invested
   const totalInvested = openPositions.reduce((sum, p) => sum + (p.entry_price || 0) * (p.quantity || 0), 0)
+  const pnlUnknown = openPositions.some((p) => p.pnl === null)
   const totalUnrealizedPnl = openPositions.reduce((sum, p) => sum + (p.pnl || 0), 0)
 
   const runScan = async () => {
@@ -158,6 +169,7 @@ export default function PaperTrading() {
     try {
       await api.post('/api/v1/paper-trading/run-scan')
       const poll = setInterval(async () => {
+        if (isRefreshPaused()) return
         try {
           const res = await api.get('/api/v1/paper-trading/scan-status')
           if (!res.data.running) {
@@ -165,11 +177,12 @@ export default function PaperTrading() {
             setScanResult(res.data.last_result)
             setScanning(false)
           }
-        } catch {
+        } catch (err) {
+          if (isRateLimited(err)) return // try again once refreshing resumes
           clearInterval(poll)
           setScanning(false)
         }
-      }, 2000)
+      }, 5000)
     } catch (err) {
       setScanning(false)
       setScanResult({ errors: [getErrorDetail(err) ?? 'Scan failed'] })
@@ -253,10 +266,11 @@ export default function PaperTrading() {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <SummaryCard label="Capital Invested" value={formatCurrency(totalInvested)}
               subtitle={`across ${openPositions.length} positions`} />
-            <SummaryCard label="Unrealized P&L" value={formatCurrency(totalUnrealizedPnl)}
-              color={totalUnrealizedPnl >= 0 ? 'text-profit' : 'text-loss'} />
-            <SummaryCard label="Total P&L (R+U)" value={formatCurrency((summary.total_pnl ?? 0) + totalUnrealizedPnl)}
-              color={((summary.total_pnl ?? 0) + totalUnrealizedPnl) >= 0 ? 'text-profit' : 'text-loss'} />
+            <SummaryCard label="Unrealized P&L" value={pnlUnknown ? 'unknown' : formatCurrency(totalUnrealizedPnl)}
+              subtitle={pnlUnknown ? 'no live prices' : undefined}
+              color={pnlUnknown ? undefined : totalUnrealizedPnl >= 0 ? 'text-profit' : 'text-loss'} />
+            <SummaryCard label="Total P&L (R+U)" value={pnlUnknown ? 'unknown' : formatCurrency((summary.total_pnl ?? 0) + totalUnrealizedPnl)}
+              color={pnlUnknown ? undefined : ((summary.total_pnl ?? 0) + totalUnrealizedPnl) >= 0 ? 'text-profit' : 'text-loss'} />
             <SummaryCard label="Positions" value={`${openPositions.filter(p => p.direction === 'LONG').length}L / ${openPositions.filter(p => p.direction === 'SHORT').length}S`}
               subtitle="Long / Short split" />
           </div>
@@ -395,10 +409,10 @@ export default function PaperTrading() {
                       </td>
                       <td className="px-3 py-2 text-right">{p.quantity || 0}</td>
                       <td className="px-3 py-2 text-right">{p.entry_price?.toFixed(2)}</td>
-                      <td className="px-3 py-2 text-right">{p.current_price?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right">{p.current_price?.toFixed(2) ?? '—'}</td>
                       <td className="px-3 py-2 text-right text-muted-foreground">{formatCurrency(invested)}</td>
                       <td className={`px-3 py-2 text-right font-bold ${(p.pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
-                        {formatCurrency(p.pnl ?? 0)}
+                        {p.pnl === null ? 'unknown' : formatCurrency(p.pnl)}
                       </td>
                       <td className="px-3 py-2 text-right">{p.stop_loss?.toFixed(2)}</td>
                       <td className="px-3 py-2 text-xs">{p.pattern_name}</td>
@@ -416,7 +430,7 @@ export default function PaperTrading() {
                     <td colSpan={6} className="px-3 py-2 text-right">Totals:</td>
                     <td className="px-3 py-2 text-right">{formatCurrency(totalInvested)}</td>
                     <td className={`px-3 py-2 text-right font-bold ${totalUnrealizedPnl >= 0 ? 'text-profit' : 'text-loss'}`}>
-                      {formatCurrency(totalUnrealizedPnl)}
+                      {pnlUnknown ? 'unknown' : formatCurrency(totalUnrealizedPnl)}
                     </td>
                     <td colSpan={3}></td>
                   </tr>

@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
-from backend.core.charges import intraday_costs
+from backend.core.charges import costs_with_exits, intraday_costs
 from backend.core.trading_settings import TradingSettings
 
 D = Decimal
@@ -31,7 +31,8 @@ class AccountState:
     open_positions: int = 0
     trades_today: int = 0
     capital_used: Decimal = D(0)
-    halted: bool = False             # daily loss limit hit today
+    halted: bool = False             # stopped for the day
+    halt_reason: str | None = None
     pnl_known: bool = True           # False: some open position has no price
 
 
@@ -41,7 +42,7 @@ class TradePlan:
     entry: Decimal
     stop: Decimal
     target: Decimal
-    charges: Decimal      # round trip, if the target is hit
+    charges: Decimal      # all orders, if the target is hit
     net_profit: Decimal   # if the target is hit
     net_loss: Decimal     # if the stop is hit (positive)
     net_rr: Decimal
@@ -72,6 +73,31 @@ def net_pnl(direction: str, entry, exit_price, quantity: int) -> tuple[Decimal, 
     return gross, charges, gross - charges
 
 
+def outcome_at_target(
+    direction: str, entry, stop, quantity: int, partial_exit: bool,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """(gross, charges, net) if the trade works out.
+
+    Whole position at the target; with ``partial_exit``, half at 1R and the
+    rest at the target, which is three orders. One share can't be split.
+    """
+    entry, stop = D(str(entry)), D(str(stop))
+    long = direction.upper() == "LONG"
+    one_r = entry + abs(entry - stop) * (1 if long else -1)
+    half = quantity // 2 if partial_exit else 0
+    exits = [(price, q) for price, q in (
+        (one_r, half), (target_price(direction, entry, stop), quantity - half)) if q]
+    gross = sum((price - entry) * q for price, q in exits) * (1 if long else -1)
+    charges = costs_with_exits(entry, exits, direction).charges
+    return gross, charges, gross - charges
+
+
+HALT_REASONS = {
+    "DAILY_LOSS_LIMIT": "loss limit hit",
+    "QUOTE_OUTAGE": "live prices were unavailable",
+}
+
+
 def plan_trade(
     settings: TradingSettings, state: AccountState, *,
     direction: str, entry, stop, confidence: float,
@@ -82,7 +108,8 @@ def plan_trade(
 
     # --- Account limits ---
     if state.halted:
-        return Skip(LIMITS, "halted", "trading stopped for today: loss limit hit")
+        return Skip(LIMITS, "halted", "trading stopped for today: "
+                    + HALT_REASONS.get(state.halt_reason, "loss limit hit"))
     if not state.pnl_known:
         return Skip(LIMITS, "pnl_unknown", "today's P&L can't be worked out (no live prices)")
     if confidence < settings.confidence_threshold:
@@ -128,7 +155,8 @@ def plan_trade(
 
     # --- Worth it after charges? ---
     target = target_price(direction, entry, stop)
-    gross, charges, profit = net_pnl(direction, entry, target, quantity)
+    _, charges, profit = outcome_at_target(
+        direction, entry, stop, quantity, settings.partial_exit_1r)
     loss = loss_at_stop(quantity)
     rr = (profit / loss).quantize(D("0.01")) if loss > 0 else D(0)
 

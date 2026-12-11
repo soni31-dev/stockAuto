@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import api from '@/lib/api'
-import { getErrorDetail } from '@/lib/utils'
+import { usePolling } from '@/hooks/usePolling'
+import { getErrorDetail, isRateLimited } from '@/lib/utils'
 import type { ConfigParameter, TradingSettingsAccount, TradingSettingsResponse } from '@/lib/types'
 
 interface ModeStatus {
@@ -45,16 +46,15 @@ export default function ModeBanner() {
         live_entry_end: getLive('live_entry_end') ?? '14:45',
         scan_universe_mode: getPaper('scan_universe_mode') ?? '80',
       })
-    } catch {
-      setStatus(null)
+    } catch (err) {
+      if (!isRateLimited(err)) setStatus(null)
     }
   }
 
   useEffect(() => {
     fetchStatus()
-    const id = setInterval(fetchStatus, 30000)
-    return () => clearInterval(id)
   }, [])
+  usePolling(fetchStatus, 30_000)
 
   const handleToggleLive = async () => {
     setToggling(true)

@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback } from 'react'
+import { usePolling } from '@/hooks/usePolling'
 import api from '@/lib/api'
 import { API_BASE_URL } from '@/lib/constants'
 
@@ -6,7 +7,6 @@ export function useKillSwitch() {
   const [globalStop, setGlobalStop] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const fetchState = useCallback(async () => {
     try {
@@ -22,17 +22,8 @@ export function useKillSwitch() {
 
   useEffect(() => {
     fetchState()
-
-    intervalRef.current = setInterval(() => {
-      fetchState()
-    }, 5000)
-
-    return () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current)
-      }
-    }
   }, [fetchState])
+  usePolling(fetchState, 5000)
 
   const activateKillSwitch = useCallback(async (): Promise<boolean> => {
     setIsLoading(true)

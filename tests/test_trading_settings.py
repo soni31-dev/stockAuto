@@ -10,7 +10,7 @@ from sqlalchemy import text
 
 from backend.api.auth import create_access_token
 from backend.api.routes import trading_settings as routes
-from backend.core.trading_settings import FIELD_NAMES, InvalidSettings, parse_settings
+from backend.core.trading_settings import ALL_NAMES, FIELD_NAMES, InvalidSettings, parse_settings
 from backend.main import app
 from tests.market_sim import ACCOUNT_ID, SETTINGS, reset_db
 
@@ -201,7 +201,7 @@ class TestAudit:
 
     async def test_records_who_when_old_and_new(self, db):
         await save()
-        assert len(await self._log()) == len(FIELD_NAMES)      # first save: all, from nothing
+        assert len(await self._log()) == len(ALL_NAMES)      # first save: all, from nothing
         assert all(c["old_value"] is None for c in await self._log())
 
         await save(user="viewer", total_capital=40000, confidence_threshold=75)

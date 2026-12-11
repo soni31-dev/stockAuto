@@ -1,4 +1,6 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback } from 'react'
+import { usePolling } from '@/hooks/usePolling'
+import { isRateLimited } from '@/lib/utils'
 import api from '@/lib/api'
 import { API_BASE_URL } from '@/lib/constants'
 import type { CalendarEvent } from '@/lib/types'
@@ -9,7 +11,6 @@ export function useEvents() {
   const [events, setEvents] = useState<CalendarEvent[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const fetchEvents = useCallback(async () => {
     try {
@@ -23,8 +24,8 @@ export function useEvents() {
         }))
       )
       setError(null)
-    } catch {
-      setError('Failed to load upcoming events')
+    } catch (err) {
+      if (!isRateLimited(err)) setError('Failed to load upcoming events')
     } finally {
       setIsLoading(false)
     }
@@ -32,15 +33,8 @@ export function useEvents() {
 
   useEffect(() => {
     fetchEvents()
-
-    intervalRef.current = setInterval(fetchEvents, POLL_INTERVAL_MS)
-
-    return () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current)
-      }
-    }
   }, [fetchEvents])
+  usePolling(fetchEvents, POLL_INTERVAL_MS)
 
   const refetch = useCallback(() => {
     setIsLoading(true)

@@ -24,6 +24,7 @@ LABELS = {
     "min_net_profit": "Minimum net profit per trade",
     "min_net_rr": "Minimum reward:risk",
     "confidence_threshold": "Confidence threshold",
+    "partial_exit_1r": "Partial exit at 1R",
 }
 _INTEGERS = {"max_open_positions", "max_trades_per_day", "confidence_threshold"}
 _MAX_VALUE = Decimal("1000000000")  # Rs 100 crore: well inside the columns
@@ -42,9 +43,14 @@ class TradingSettings:
     min_net_profit: Decimal
     min_net_rr: Decimal
     confidence_threshold: int = DEFAULT_CONFIDENCE_THRESHOLD
+    # Sell half at 1R and run the rest to the target, or run it all.
+    partial_exit_1r: bool = False
 
 
-FIELD_NAMES = tuple(f.name for f in fields(TradingSettings))
+FLAG_NAMES = ("partial_exit_1r",)
+FIELD_NAMES = tuple(f.name for f in fields(TradingSettings) if f.name not in FLAG_NAMES)
+ALL_NAMES = FIELD_NAMES + FLAG_NAMES
+_FLAG_VALUES = {"true": True, "false": False}
 
 
 class InvalidSettings(ValueError):
@@ -95,6 +101,13 @@ def parse_settings(values: dict, available_funds: Decimal | None = None) -> Trad
             errors[name] = f"{label} can have at most 2 decimal places"
         else:
             parsed[name] = round(value, 2)  # "35000" and "35000.00" read the same
+
+    for name in FLAG_NAMES:
+        value = _FLAG_VALUES.get(str(values.get(name, False)).strip().lower())
+        if value is None:
+            errors[name] = f"{LABELS[name]} must be on or off"
+        else:
+            parsed[name] = value
 
     def check(field: str, other: str, ok, words: str) -> None:
         if field in parsed and other in parsed and not ok(parsed[field], parsed[other]):

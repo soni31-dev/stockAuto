@@ -8,7 +8,7 @@ from decimal import Decimal
 from sqlalchemy import or_, select, text
 
 from backend.core.trade_gate import AccountState, net_pnl
-from backend.core.trading_settings import FIELD_NAMES, PAPER, TradingSettings, parse_settings
+from backend.core.trading_settings import ALL_NAMES, PAPER, TradingSettings, parse_settings
 from backend.models.paper_position import PaperPosition
 from backend.models.position import Position
 
@@ -55,19 +55,19 @@ async def save_settings(
     new = parse_settings(values, available_funds)
     old = await _settings_row(session, account_id, mode)
 
-    columns = ", ".join(FIELD_NAMES)
+    columns = ", ".join(ALL_NAMES)
     await session.execute(
         text(f"""
             INSERT INTO trading_settings (account_id, mode, {columns}, updated_by)
-            VALUES (:account_id, :mode, {", ".join(":" + f for f in FIELD_NAMES)}, :by)
+            VALUES (:account_id, :mode, {", ".join(":" + f for f in ALL_NAMES)}, :by)
             ON CONFLICT (account_id, mode) DO UPDATE SET
-                {", ".join(f"{f} = EXCLUDED.{f}" for f in FIELD_NAMES)},
+                {", ".join(f"{f} = EXCLUDED.{f}" for f in ALL_NAMES)},
                 updated_by = EXCLUDED.updated_by, updated_at = NOW()
         """),
         {"account_id": account_id, "mode": mode, "by": changed_by,
-         **{f: getattr(new, f) for f in FIELD_NAMES}},
+         **{f: getattr(new, f) for f in ALL_NAMES}},
     )
-    for field in FIELD_NAMES:
+    for field in ALL_NAMES:
         before, after = (old or {}).get(field), getattr(new, field)
         if before != after:
             await session.execute(
@@ -103,8 +103,8 @@ async def load_state(
 ) -> AccountState:
     """The account's net P&L, open exposure and trade count for ``day``.
 
-    ``marks`` are live prices by symbol. A paper position without one uses its
-    last stored price; a live one makes the P&L unknown.
+    ``marks`` are live prices by symbol. An open position without one makes
+    the P&L unknown (``pnl_known``): stored prices may be out of date.
     """
     marks = marks or {}
     day = day or today_ist()
@@ -145,8 +145,6 @@ async def load_state(
             open_count += 1
             used += D(str(r.entry_price)) * r.quantity
             price = marks.get(r.symbol)
-            if price is None and mode == PAPER:
-                price = r.current_price or r.entry_price
             if price is None:
                 known = False
             else:
@@ -162,15 +160,15 @@ async def load_state(
                 price = r.stop_loss if mode == PAPER else r.sl_price
             add(r.direction, r.entry_price, price or r.entry_price, r.quantity)
 
-    halted = (await session.execute(
-        text("SELECT 1 FROM trading_halts WHERE account_id = :a AND mode = :m AND halt_date = :d"),
+    halt = (await session.execute(
+        text("SELECT reason FROM trading_halts WHERE account_id = :a AND mode = :m AND halt_date = :d"),
         {"a": account_id, "m": mode, "d": day},
-    )).scalar() is not None
+    )).scalar()
 
     return AccountState(
         net_pnl=gross - charges, gross_pnl=gross, charges=charges,
         open_positions=open_count, trades_today=trades, capital_used=used,
-        halted=halted, pnl_known=known,
+        halted=halt is not None, halt_reason=halt, pnl_known=known,
     )
 
 
@@ -200,14 +198,51 @@ async def open_positions(session, account_id: str, mode: str) -> list[dict]:
 
 
 async def record_halt(
-    session, account_id: str, mode: str, pnl: Decimal, limit: Decimal,
-    day: date | None = None,
+    session, account_id: str, mode: str, pnl: Decimal | None, limit: Decimal | None,
+    day: date | None = None, reason: str = "DAILY_LOSS_LIMIT",
 ) -> bool:
     """Stop trading for the day. True if it wasn't already stopped."""
     row = (await session.execute(
-        text("INSERT INTO trading_halts (account_id, mode, halt_date, net_pnl, loss_limit) "
-             "VALUES (:a, :m, :d, :p, :l) ON CONFLICT DO NOTHING RETURNING 1"),
-        {"a": account_id, "m": mode, "d": day or today_ist(), "p": pnl, "l": limit},
+        text("INSERT INTO trading_halts (account_id, mode, halt_date, net_pnl, loss_limit, reason) "
+             "VALUES (:a, :m, :d, :p, :l, :r) ON CONFLICT DO NOTHING RETURNING 1"),
+        {"a": account_id, "m": mode, "d": day or today_ist(), "p": pnl, "l": limit, "r": reason},
     )).scalar()
     await session.commit()
     return row is not None
+
+
+# --- Quote outages ----------------------------------------------------------
+
+
+async def start_outage(session, account_id: str, mode: str, now: datetime) -> datetime:
+    """Note that live prices are missing; returns since when (today)."""
+    since = (await session.execute(
+        text("INSERT INTO quote_outages (account_id, mode, since) VALUES (:a, :m, :now) "
+             "ON CONFLICT (account_id, mode) DO UPDATE SET since = CASE "
+             "  WHEN quote_outages.since < :midnight THEN EXCLUDED.since "  # an old day's
+             "  ELSE quote_outages.since END RETURNING since"),
+        {"a": account_id, "m": mode, "now": now,
+         "midnight": datetime.combine(now.astimezone(IST).date(), time.min, IST)},
+    )).scalar()
+    await session.commit()
+    return since
+
+
+async def end_outage(session, account_id: str, mode: str) -> bool:
+    """Prices are back, or no longer needed. True if there was an outage."""
+    row = (await session.execute(
+        text("DELETE FROM quote_outages WHERE account_id = :a AND mode = :m RETURNING 1"),
+        {"a": account_id, "m": mode},
+    )).scalar()
+    await session.commit()
+    return row is not None
+
+
+async def accounts_without_quotes(session, mode: str) -> set[str]:
+    rows = await session.execute(
+        text("SELECT account_id FROM quote_outages WHERE mode = :m"), {"m": mode})
+    return {str(r[0]) for r in rows}
+
+
+async def accounts_to_monitor(session, mode: str) -> set[str]:
+    return await accounts_trading_today(session, mode) | await accounts_without_quotes(session, mode)

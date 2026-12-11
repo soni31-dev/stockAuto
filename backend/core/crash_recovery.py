@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models.position import Position
+from backend.services import orders
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,10 @@ class CrashRecoveryManager:
         for account_id, client in fyers_clients.items():
             logger.info("Starting crash recovery for account %s", account_id)
             try:
+                # 0. Finish orders that were cut off, before anything below
+                #    decides what is an orphan.
+                from backend.services.order_recovery import resolve_orders
+                await resolve_orders({account_id: client}, "Startup recovery")
                 # 1. Get broker positions
                 broker_positions = await self._get_broker_positions(client)
                 # 2. Get DB positions
@@ -147,7 +152,17 @@ class CrashRecoveryManager:
                 logger.warning(
                     "ORPHAN position at broker: %s (account=%s)", sym, account_id
                 )
-                await self._emergency_protect(client, bp)
+                if await orders.is_blocked(account_id, sym):
+                    # A close may already be on its way; another could open
+                    # the opposite side.
+                    from backend.services.critical_alert import send_critical_alert
+                    await send_critical_alert(
+                        f"orphan-unresolved:{account_id}:{sym}",
+                        f"Startup: {sym} (account {account_id}) is open at the broker but not "
+                        f"in our records, and one of its orders is unresolved. NOT closing "
+                        f"it automatically — check FYERS now.")
+                else:
+                    await self._emergency_protect(client, bp, account_id)
                 orphan_count += 1
             else:
                 matched_count += 1
@@ -173,7 +188,9 @@ class CrashRecoveryManager:
             "db_total": len(db_positions),
         }
 
-    async def _emergency_protect(self, client, broker_position: dict) -> None:
+    async def _emergency_protect(
+        self, client, broker_position: dict, account_id: str
+    ) -> None:
         """Place emergency market SL for unprotected position.
 
         Constructs a stop-loss order based on position direction and current
@@ -209,7 +226,7 @@ class CrashRecoveryManager:
         }
 
         try:
-            response = await client.place_order(order_data)
+            response = await orders.send(client, account_id, order_data, orders.CLOSE)
             if response.success:
                 logger.info(
                     "Emergency SL placed for %s: order_id=%s",
