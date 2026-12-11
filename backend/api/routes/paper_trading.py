@@ -1520,11 +1520,11 @@ async def _execute_paper_scan():
                                 if recent_candles_5m and len(recent_candles_5m) >= 2 and current_r >= 1.0:
                                     prev_candle = recent_candles_5m[-2]
                                     if pos.direction == "LONG":
-                                        trail_sl = float(round_stop(prev_candle[3], "LONG"))
+                                        trail_sl = float(round_stop(pos.symbol, prev_candle[3], "LONG"))
                                         if trail_sl > pos.stop_loss:
                                             pos.stop_loss = trail_sl
                                     else:
-                                        trail_sl = float(round_stop(prev_candle[2], "SHORT"))
+                                        trail_sl = float(round_stop(pos.symbol, prev_candle[2], "SHORT"))
                                         if trail_sl < pos.stop_loss:
                                             pos.stop_loss = trail_sl
                             except Exception:
@@ -1673,7 +1673,7 @@ async def _execute_paper_scan():
                                     if trail_candles and len(trail_candles) >= 2:
                                         prev = trail_candles[-2]
                                         if lpos.direction == "LONG":
-                                            new_sl = float(round_stop(prev[3], "LONG"))  # prev candle low
+                                            new_sl = float(round_stop(lpos.symbol, prev[3], "LONG"))  # prev candle low
                                             if new_sl > float(lpos.sl_price):
                                                 # Update DB
                                                 lpos.sl_price = new_sl
@@ -1695,7 +1695,7 @@ async def _execute_paper_scan():
                                                             lpos.symbol, mod_resp.message,
                                                         )
                                         else:
-                                            new_sl = float(round_stop(prev[2], "SHORT"))  # prev candle high
+                                            new_sl = float(round_stop(lpos.symbol, prev[2], "SHORT"))  # prev candle high
                                             if new_sl < float(lpos.sl_price):
                                                 lpos.sl_price = new_sl
                                                 if lpos.sl_order_id:
@@ -2217,7 +2217,7 @@ async def _execute_paper_scan():
                     # Entry at current market price (not pattern theoretical price)
                     # — the last completed candle can be up to an hour old.
                     current_price = ltp
-                    stop_price = float(round_stop(pattern.stop_loss, pattern.direction.value))
+                    stop_price = float(round_stop(symbol, pattern.stop_loss, pattern.direction.value))
                     sl_dist = abs(current_price - stop_price)
                     if sl_dist <= 0:
                         continue
@@ -2441,7 +2441,7 @@ async def _execute_paper_scan():
                                             orb_sl = orb_cur_price - orb_atr
                                         else:
                                             orb_sl = orb_cur_price + orb_atr
-                                        orb_sl = float(round_stop(orb_sl, orb_direction))
+                                        orb_sl = float(round_stop(symbol, orb_sl, orb_direction))
                                         orb_sl_dist = abs(orb_cur_price - orb_sl)
                                         if orb_sl_dist <= 0:
                                             orb_sl_dist = orb_cur_price * 0.005

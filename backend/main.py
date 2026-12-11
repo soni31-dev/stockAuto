@@ -145,6 +145,11 @@ async def lifespan(app: FastAPI):
             orchestrator.set_run_regime_check(_execute_regime_check)
             orchestrator.set_run_fii_dii(_execute_fii_dii_scrape)
 
+            # Tick sizes: now (in the background) and every morning
+            from backend.services.symbol_master import load_symbol_master
+            orchestrator.set_run_symbol_master(load_symbol_master)
+            app.state.symbol_master_task = _asyncio.create_task(load_symbol_master())
+
             # Wire daily re-authentication
             async def _daily_reauth():
                 """Re-authenticate all active accounts via TOTP."""

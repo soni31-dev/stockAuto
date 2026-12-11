@@ -5,36 +5,101 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.services import symbol_master
 from backend.core.charges import ChargeRates, intraday_costs
 from backend.core.live_executor import LiveTradeRequest, _build_sl_order
-from backend.core.tick_size import round_stop, round_to_tick, tick_for
+from backend.core.tick_size import round_stop, round_to_tick, set_ticks, tick_for
 
 
-@pytest.mark.parametrize("price,tick", [
-    (11.68, "0.05"), (500, "0.05"), (849, "0.05"),
-    (900, "0.10"),      # near the 1000 edge: 0.10 is valid either side
-    (1400, "0.10"), (6000, "0.50"), (12000, "1"), (25000, "5"),
-])
-def test_tick_bands(price, tick):
-    assert tick_for(price) == D(tick)
+@pytest.fixture(autouse=True)
+def no_symbol_master():
+    set_ticks({})
+    yield
+    set_ticks({})
 
 
-@pytest.mark.parametrize("price", [11.683, 99.99, 512.37, 999.97, 1403.333, 4999.9, 10000.1])
-def test_rounded_price_is_a_multiple_of_5_paise_and_its_tick(price):
-    r = round_to_tick(price)
-    assert r % D("0.05") == 0
-    assert r % tick_for(price) == 0
-    assert abs(r - D(str(price))) <= tick_for(price) / 2
+# Real rows from NSE_CM.csv, 2026-12-10.
+MASTER = """\
+101000000014366,VODAFONE IDEA LIMITED,0,1,0.01,INE669E01016,0915-1540|1815-1915:,2026-12-10,,NSE:IDEA-EQ,10,10,14366,IDEA,14366,-1.0,XX,101000000014366,None,1,2.8
+101000000010999,MARUTI SUZUKI INDIA LTD.,0,1,1.0,INE585B01010,0915-1540|1815-1915:,2026-12-10,,NSE:MARUTI-EQ,10,10,10999,MARUTI,10999,-1.0,XX,101000000010999,None,1,3.6
+10100000003045,STATE BANK OF INDIA,0,1,0.1,INE062A01020,0915-1540|1815-1915:,2026-12-10,,NSE:SBIN-EQ,10,10,3045,SBIN,3045,-1.0,XX,10100000003045,None,1,3.7
+"""
+
+
+class TestSymbolMaster:
+    def test_parse_real_rows(self):
+        assert symbol_master.parse(MASTER) == {
+            "NSE:IDEA-EQ": D("0.01"), "NSE:MARUTI-EQ": D("1"), "NSE:SBIN-EQ": D("0.1")}
+
+    @pytest.mark.parametrize("tick", ["", "abc", "0", "-0.05", "NaN", "Infinity"])
+    def test_unusable_ticks_skipped(self, tick):
+        assert symbol_master.parse(MASTER.replace(",0.01,", f",{tick},")).keys() == {
+            "NSE:MARUTI-EQ", "NSE:SBIN-EQ"}
+
+    def test_junk_is_not_a_symbol_master(self):
+        assert symbol_master.parse("<html>blocked</html>") == {}
+
+    async def _load(self, monkeypatch, download):
+        monkeypatch.setattr(symbol_master, "_download", download)
+        monkeypatch.setattr(symbol_master, "_MIN_SYMBOLS", 3)
+        monkeypatch.setattr(symbol_master, "_RETRY_SECONDS", 0)
+        return await symbol_master.load_symbol_master()
+
+    async def test_loaded_tick_beats_the_price_tier(self, monkeypatch, caplog):
+        async def ok():
+            return MASTER
+        assert await self._load(monkeypatch, ok) is True
+        # SBIN at 900 would be 0.05 by tier; the master says 0.10.
+        assert tick_for("NSE:SBIN-EQ", 900) == D("0.1")
+        assert round_to_tick("NSE:SBIN-EQ", 900.04) == D("900.0")
+        assert "NSE tier" not in caplog.text
+
+    async def test_retries_then_succeeds(self, monkeypatch):
+        calls = []
+
+        async def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise OSError("timeout")
+            return MASTER
+        assert await self._load(monkeypatch, flaky) is True and len(calls) == 3
+
+    @pytest.mark.parametrize("body", [MASTER.splitlines()[0], "", "<html></html>"])
+    async def test_bad_download_keeps_previous_ticks(self, monkeypatch, body):
+        set_ticks({"NSE:X-EQ": D("0.5")})
+
+        async def bad():
+            return body
+        assert await self._load(monkeypatch, bad) is False
+        assert tick_for("NSE:X-EQ", 100) == D("0.5")
+
+
+class TestTierFallback:
+    @pytest.mark.parametrize("price,tick", [
+        (11.68, "0.01"), (249.99, "0.01"), (250, "0.05"), (1000, "0.05"),
+        (1000.1, "0.10"), (6000, "0.50"), (12000, "1"), (25000, "5"),
+    ])
+    def test_tiers(self, price, tick):
+        assert tick_for("NSE:X-EQ", price) == D(tick)
+
+    def test_warns_once_per_symbol_until_reload(self, caplog):
+        for _ in range(3):
+            tick_for("NSE:X-EQ", 100)
+        assert caplog.text.count("NSE:X-EQ") == 1
+        tick_for("NSE:Y-EQ", 100)
+        assert "NSE:Y-EQ" in caplog.text
 
 
 def test_stop_never_rounds_tighter():
-    assert round_stop(100.03, "LONG") == D("100.00")    # below the price
-    assert round_stop(100.03, "SHORT") == D("100.05")   # above the price
-    assert round_stop(100.05, "LONG") == round_stop(100.05, "SHORT") == D("100.05")
+    set_ticks({"X": D("0.05")})
+    assert round_stop("X", 100.03, "LONG") == D("100.00")    # below the price
+    assert round_stop("X", 100.03, "SHORT") == D("100.05")   # above the price
+    assert round_stop("X", 100.05, "LONG") == round_stop("X", 100.05, "SHORT") == D("100.05")
 
 
-@pytest.mark.parametrize("direction,expected", [("LONG", 99.15), ("SHORT", 99.2)])
-def test_live_sl_order_is_on_tick(direction, expected):
+@pytest.mark.parametrize("direction,expected", [("LONG", 99.1), ("SHORT", 99.2)])
+def test_live_sl_order_uses_the_symbols_tick(direction, expected):
+    set_ticks({"NSE:X-EQ": D("0.1")})
     req = LiveTradeRequest("a", "NSE:X-EQ", "15M", direction, 1, 100.0, 99.1749, "p", 80)
     assert _build_sl_order(req)["stopPrice"] == expected
 

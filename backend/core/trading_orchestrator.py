@@ -98,6 +98,7 @@ class TradingOrchestrator:
         self._run_stock_selection_fn = None
         self._run_regime_check_fn = None
         self._run_fii_dii_fn = None
+        self._run_symbol_master_fn = None
 
     def set_execute_order(self, fn):
         """Set the async callback for placing orders."""
@@ -151,6 +152,10 @@ class TradingOrchestrator:
         """Set the async callback for FII/DII data scraping."""
         self._run_fii_dii_fn = fn
 
+    def set_run_symbol_master(self, fn):
+        """Set the async callback that loads tick sizes."""
+        self._run_symbol_master_fn = fn
+
     def set_active_accounts(self, accounts: list):
         """Set the list of active trading accounts."""
         self._active_accounts = accounts
@@ -176,6 +181,12 @@ class TradingOrchestrator:
         # Deliberately NOT gated on trading days: daily auth (the dashboard needs
         # a token every day) and the square-off (a wrong entry in the holiday
         # list must never strand open positions).
+
+        # 8:45 AM IST: tick sizes from the FYERS symbol master
+        self._scheduler.add_job(
+            self.run_symbol_master, "cron",
+            hour=8, minute=45, id="symbol_master", misfire_grace_time=1800,
+        )
 
         # 9:00 AM IST: Daily FYERS re-authentication (tokens expire every 24h)
         self._scheduler.add_job(
@@ -485,6 +496,14 @@ class TradingOrchestrator:
                 logger.info("Daily FYERS re-authentication completed")
             except Exception as e:
                 logger.error("Daily FYERS re-authentication failed: %s", e)
+
+    async def run_symbol_master(self) -> None:
+        """Load the day's tick sizes before the market opens."""
+        if self._run_symbol_master_fn:
+            try:
+                await self._run_symbol_master_fn()
+            except Exception as e:
+                logger.error("Symbol master load failed: %s", e)
 
     async def run_stock_selection(self) -> None:
         """Run daily stock selection at 9:10 AM IST."""

@@ -8,6 +8,7 @@ import pytest
 
 from backend.api.routes import paper_trading as pt
 from backend.core.config import get_settings
+from backend.core.tick_size import set_ticks
 from backend.services.stock_universe import EXPANDED_UNIVERSE
 from tests.market_sim import (
     ACCOUNT_ID, FakeFyers, SimulatedDay, paper_rows, reset_db, synthetic_candles,
@@ -15,6 +16,7 @@ from tests.market_sim import (
 
 pytestmark = [pytest.mark.database, pytest.mark.slow]
 
+TICK = Decimal("0.10")
 MARKET = {s: synthetic_candles(s, seed=1) for s in EXPANDED_UNIVERSE[:20]}
 
 
@@ -23,7 +25,9 @@ async def sim(monkeypatch):
     await reset_db()
     day = SimulatedDay(MARKET)
     day.install(monkeypatch)
+    set_ticks(dict.fromkeys(MARKET, TICK))
     yield day
+    set_ticks({})
     from backend.database import close_engine
     await close_engine()
 
@@ -50,7 +54,7 @@ async def test_full_day(sim):
     # Exactly one claim per entry.
     entries = [r for r in rows if r.exit_reason != "PARTIAL_1R"]
     assert len(entries) == sim.funnel["placed"]
-    assert all(Decimal(str(r.stop_loss)) % Decimal("0.05") < Decimal("1e-9")
+    assert all(Decimal(str(r.stop_loss)) % TICK == 0
                for r in entries if r.exit_reason == "STOP_LOSS" and r.stop_loss != r.entry_price)
 
     # The funnel only narrows, and agrees with the score histogram.

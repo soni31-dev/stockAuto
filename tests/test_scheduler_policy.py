@@ -72,6 +72,7 @@ async def test_startup_lock_held_for_the_whole_lifetime(monkeypatch):
 
     monkeypatch.setattr(main, "get_async_session", EmptySession)
     monkeypatch.setattr("backend.utils.seed_config.seed_config_if_empty", AsyncMock(return_value=0))
+    monkeypatch.setattr("backend.services.symbol_master.load_symbol_master", AsyncMock())
     monkeypatch.setattr("backend.api.routes.paper_trading._alert_unmanaged_live_positions", AsyncMock())
     app = SimpleNamespace(state=SimpleNamespace())
 
