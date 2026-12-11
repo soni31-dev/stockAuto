@@ -82,7 +82,7 @@ async def test_reconcile_marks_stale_positions():
     )
 
     result = await manager._reconcile(
-        "acct-1", [], [stale_pos], client, session
+        "acct-1", [_make_broker_position("NSE:STALE-EQ", net_qty=0)], [stale_pos], client, session
     )
 
     assert stale_pos.status == "CLOSED"

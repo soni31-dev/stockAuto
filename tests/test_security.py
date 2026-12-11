@@ -68,3 +68,14 @@ class TestRateLimiter:
         assert limiter.get_remaining("x") == 10
         limiter.is_allowed("x")
         assert limiter.get_remaining("x") == 9
+
+
+class TestEveryTestGetsAFreshApiLimiter:
+    """The 100-a-minute limit used to be shared by the whole test run."""
+
+    @pytest.mark.parametrize("run", [1, 2])
+    def test_using_it_up_does_not_affect_the_next_test(self, run):
+        from backend.core.security import get_rate_limiter
+        limiter = get_rate_limiter()
+        assert all(limiter.is_allowed("127.0.0.1") for _ in range(limiter.max_requests))
+        assert not limiter.is_allowed("127.0.0.1")

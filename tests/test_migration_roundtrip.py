@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "database/schemas/migrations"
 NEW = sorted(p.name for p in MIGRATIONS.glob("*.sql") if p.name >= "050")
 DB = "migration_roundtrip_test"
+TEMPLATE = "migration_template_test"
 ACCOUNTS = ("aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002")
 
 
@@ -124,6 +125,10 @@ INSERT INTO quote_outages VALUES ('{ACCOUNTS[0]}', 'LIVE', '*', '2026-12-11 11:0
 INSERT INTO symbol_halts VALUES ('{ACCOUNTS[0]}', 'LIVE', 'NSE:X-EQ', '2026-12-11', 'NO_PRICE', 2);
 INSERT INTO order_intents (tag, account_id, symbol, purpose, payload)
 VALUES ('SA1', '{ACCOUNTS[0]}', 'NSE:X-EQ', 'ENTRY', '{{"qty": 4}}');
+INSERT INTO order_intents (tag, account_id, symbol, purpose, status, payload, position_id)
+SELECT 'SB' || n, '{ACCOUNTS[0]}', 'NSE:Y' || n || '-EQ', 'CLOSE', s, '{{}}', n
+FROM unnest(ARRAY['CREATED', 'SENDING', 'ACCEPTED', 'REJECTED', 'UNKNOWN', 'FILLED',
+                  'CANCELLED', 'RESOLVED']) WITH ORDINALITY AS x(s, n);
 UPDATE paper_positions SET owner_account_id = '{ACCOUNTS[0]}', partial_exit_1r = (id % 2 = 0)
 WHERE id % 3 = 0;
 UPDATE positions SET partial_exit_1r = TRUE WHERE id % 4 = 0;
@@ -134,14 +139,16 @@ UPDATE paper_positions SET charges = 1.23, net_pnl = 4.56 WHERE id = 1;  -- not 
 
 
 @pytest.fixture(scope="module")
-def database():
+def template():
+    """A filled database at 049, as production is before the merge."""
     if not shutil.which("psql"):
         pytest.skip("psql is not installed")
     if psql("SELECT rolsuper FROM pg_roles WHERE rolname = current_user", "postgres") != "t":
         pytest.skip("needs a local superuser, to create a database and production's role")
     if not psql("SELECT 1 FROM pg_roles WHERE rolname = 'trading_user'", "postgres"):
         psql("CREATE ROLE trading_user LOGIN", "postgres")
-    psql(f"DROP DATABASE IF EXISTS {DB}", "postgres")
+    for db in (DB, TEMPLATE):
+        psql(f"DROP DATABASE IF EXISTS {db}", "postgres")
     psql(f"CREATE DATABASE {DB}", "postgres")
     try:
         subprocess.run([str(ROOT / "scripts/create_test_db.sh")], check=True, capture_output=True,
@@ -155,9 +162,23 @@ def database():
         assert result.returncode == 0, result.stderr
         psql("DROP SCHEMA migration_archive CASCADE")
         psql(SEED)
+        psql(f"ALTER DATABASE {DB} RENAME TO {TEMPLATE}", "postgres")
         yield
     finally:
-        psql(f"DROP DATABASE IF EXISTS {DB}", "postgres")
+        for db in (DB, TEMPLATE):
+            psql(f"DROP DATABASE IF EXISTS {db}", "postgres")
+
+
+@pytest.fixture
+def database(template):
+    """A copy of it, for one test."""
+    psql(f"DROP DATABASE IF EXISTS {DB}", "postgres")
+    psql(f"CREATE DATABASE {DB} TEMPLATE {TEMPLATE}", "postgres")
+
+
+@pytest.fixture
+def upgraded(database):
+    upgrade()
 
 
 def test_up_down_up(database):
@@ -200,6 +221,14 @@ def test_up_down_up(database):
     assert snapshot() == in_use
     assert psql("SELECT count(*) FROM pg_tables WHERE schemaname = 'migration_archive' "
                 "AND tablename NOT IN ('m050_system_config', 'm052_system_config')") == "0"
+    # So has the rule of one active close per position.
+    for position, symbol in (("3", "NSE:NEW-EQ"), ("NULL", "NSE:Y3-EQ")):
+        result = subprocess.run(
+            ["psql", url(DB), "-XqAt", "-v", "ON_ERROR_STOP=1"], capture_output=True, text=True,
+            input="INSERT INTO order_intents (tag, account_id, symbol, purpose, payload, "
+                  f"position_id) VALUES ('DUP', '{ACCOUNTS[0]}', '{symbol}', 'CLOSE', '{{}}', "
+                  f"{position})")
+        assert "one_active_close" in result.stderr
     # The audit log's counter came back with it.
     psql(f"INSERT INTO settings_audit (account_id, mode, field, new_value, changed_by) "
          f"VALUES ('{ACCOUNTS[0]}', 'PAPER', 'x', '1', 'admin')")
@@ -207,8 +236,8 @@ def test_up_down_up(database):
 
 
 def test_trades_made_while_rolled_back_survive(database):
-    if "owner_account_id" in snapshot()["paper_positions"][0]:
-        assert downgrade("049", "--yes").returncode == 0
+    upgrade()
+    assert downgrade("049", "--yes").returncode == 0
     count = int(psql("SELECT count(*) FROM paper_positions"))
     psql("INSERT INTO paper_positions (account_id, symbol, timeframe, direction, quantity, "
          "entry_price, exit_price, status, pnl) VALUES (1, 'NSE:NEW-EQ', '15M', 'LONG', 10, 100, 104, 'CLOSED', 40)")
@@ -217,7 +246,9 @@ def test_trades_made_while_rolled_back_survive(database):
     assert psql("SELECT charges > 0 FROM paper_positions WHERE symbol = 'NSE:NEW-EQ'") == "t"
 
 
-def test_one_step_at_a_time(database):
+def test_one_step_at_a_time(upgraded):
+    assert downgrade("053", "--yes").returncode == 0
+    assert "position_id" not in snapshot()["order_intents"][0]
     for target, gone in (("052", "order_intents"), ("051", "trading_settings"),
                          ("050", "signal_claims")):
         count = psql("SELECT count(*) FROM paper_positions")
@@ -228,7 +259,7 @@ def test_one_step_at_a_time(database):
     upgrade()
 
 
-def test_without_yes_it_only_says_what_it_would_do(database):
+def test_without_yes_it_only_says_what_it_would_do(upgraded):
     state = snapshot()
     result = downgrade("049")
     assert result.returncode == 0 and "will undo: 053" in result.stdout
@@ -236,12 +267,11 @@ def test_without_yes_it_only_says_what_it_would_do(database):
     assert "Nothing to undo" in downgrade(NEW[-1][:3]).stdout
 
 
-def test_a_failing_downgrade_changes_nothing(database):
+def test_a_failing_downgrade_changes_nothing(upgraded):
     psql("ALTER TABLE order_intents RENAME TO hidden")
     state = snapshot()
     assert downgrade("049", "--yes").returncode != 0
     assert snapshot() == state
-    psql("ALTER TABLE hidden RENAME TO order_intents")
 
 
 def test_every_new_migration_has_a_downgrade():

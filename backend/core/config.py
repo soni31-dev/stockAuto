@@ -78,6 +78,8 @@ class Settings(BaseSettings):
     quote_outage_feed_fraction: float = Field(default=0.5, gt=0, le=1)
     # An order FYERS never confirmed: how long to look for it before asking.
     order_reconcile_seconds: int = Field(default=60, ge=15)
+    # Orders sent while the database couldn't record it (see services/orders.py).
+    order_journal_file: str = "var/order_journal.txt"
 
     # System
     max_workers: int = 6

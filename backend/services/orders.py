@@ -1,15 +1,22 @@
 """Send orders to FYERS at most once. Nothing is ever sent again.
 
-Every order gets a unique tag and is saved in ``order_intents`` BEFORE it is
-sent; if it can't be saved it isn't sent. FYERS gets the tag with the order,
-so when an answer is lost (timeout, dropped connection, crash) the order can
-be looked for. Not finding it proves nothing — FYERS' books can lag — so it is
-not sent again: it stays UNKNOWN, its symbol takes no new trades, and
-order_recovery.py keeps looking for ORDER_RECONCILE_SECONDS before asking the
-user to say what happened (the Resolve button on the dashboard).
+Every order is an "intent" with a unique tag, saved in ``order_intents``
+before it is sent; if it can't be saved it isn't sent. Its status only ever
+moves forward (``IntentStore.mark`` is the one place that changes it):
 
-Statuses: PENDING (saved, perhaps sent: ``attempts`` says), PLACED (FYERS has
-it), UNKNOWN, and finished: DONE, REJECTED, NOT_PLACED.
+    CREATED -> SENDING -> ACCEPTED | REJECTED | UNKNOWN
+                          ACCEPTED -> FILLED | CANCELLED | RESOLVED
+                          UNKNOWN  -> whatever FYERS later says, or RESOLVED
+
+SENDING is on record before FYERS is called: in the database or, if that has
+just failed, in a local journal file. So CREATED (and not in the journal) means
+never sent, and such an order may be withdrawn: CREATED -> CANCELLED.
+
+FYERS gets the tag with the order, so when an answer is lost the order can be
+looked for. NOT FINDING IT PROVES NOTHING: FYERS' books can lag. It stays
+UNKNOWN, its symbol takes no new trades, and order_recovery.py keeps looking
+for ORDER_RECONCILE_SECONDS before asking the user (the Resolve button). Only
+FYERS' own rejection of that very order means it was not placed.
 
 After a start, an account sends nothing until its broker state was readable.
 """
@@ -19,16 +26,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time as clock
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
+from backend.core.config import get_settings
 from backend.database import get_async_session
-from backend.services.broker_api import AuthenticationError, OrderResponse
+from backend.services.broker_api import OrderResponse
 from backend.services.critical_alert import send_critical_alert
 
 logger = logging.getLogger(__name__)
@@ -36,8 +47,49 @@ logger = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 
 ENTRY, STOP_LOSS, CLOSE = "ENTRY", "STOP_LOSS", "CLOSE"
-PENDING, PLACED, REJECTED, NOT_PLACED, UNKNOWN, DONE = (
-    "PENDING", "PLACED", "REJECTED", "NOT_PLACED", "UNKNOWN", "DONE")
+CREATED, SENDING, ACCEPTED, REJECTED, UNKNOWN, FILLED, CANCELLED, RESOLVED = (
+    "CREATED", "SENDING", "ACCEPTED", "REJECTED", "UNKNOWN", "FILLED", "CANCELLED", "RESOLVED")
+
+# The only moves there are. Staying put is not a move.
+TRANSITIONS: dict[str, frozenset[str]] = {
+    CREATED: frozenset({SENDING, CANCELLED}),
+    SENDING: frozenset({ACCEPTED, REJECTED, UNKNOWN}),
+    ACCEPTED: frozenset({FILLED, CANCELLED, RESOLVED}),
+    UNKNOWN: frozenset({ACCEPTED, REJECTED, FILLED, CANCELLED, RESOLVED}),
+    REJECTED: frozenset(), FILLED: frozenset(), CANCELLED: frozenset(), RESOLVED: frozenset(),
+}
+ACTIVE = frozenset({CREATED, SENDING, ACCEPTED, UNKNOWN})
+
+
+class IllegalTransition(RuntimeError):
+    """An order's status can't go back, or skip ahead."""
+
+
+class ActiveCloseExists(RuntimeError):
+    """That position already has a close order that isn't finished."""
+
+
+def check_transition(tag: str, old: str, new: str) -> None:
+    if new not in TRANSITIONS[old]:
+        raise IllegalTransition(f"order {tag}: {old} -> {new} is not allowed")
+
+
+def steps_to(old: str, new: str) -> list[str]:
+    """The moves that record ``new``, when several facts arrive at once.
+
+    E.g. a crash left CREATED and FYERS lists the order: it was SENDING, too.
+    """
+    if old == new:
+        return []
+    if old == CREATED and new not in TRANSITIONS[CREATED]:
+        return [SENDING, *steps_to(SENDING, new)]
+    if old == SENDING and new in (FILLED, CANCELLED):
+        return [ACCEPTED, new]
+    if old == SENDING and new == RESOLVED:
+        return [UNKNOWN, new]
+    if old == ACCEPTED and new == REJECTED:
+        return [CANCELLED]      # the exchange refused what FYERS had accepted
+    return [new]
 
 # FYERS order-book statuses.
 ORDER_LIVE = frozenset({4, 6})      # in transit, pending
@@ -65,74 +117,127 @@ class Intent:
     request: dict | None
     order_id: str | None
     created_at: datetime
-    attempts: int = 1
     payload: dict | None = None
+    position_id: int | None = None
 
     @property
     def age(self) -> float:
         return (datetime.now(timezone.utc) - self.created_at).total_seconds()
 
     @property
-    def was_sent(self) -> bool:
-        """Sent, or can't be ruled out."""
-        return self.attempts > 0 and self.status not in (REJECTED, NOT_PLACED)
+    def may_exist(self) -> bool:
+        """FYERS may have it, or have had it."""
+        return self.status not in (CREATED, REJECTED) and not (
+            self.status == CANCELLED and self.order_id is None)     # withdrawn
+
+
+def _midnight() -> datetime:
+    return datetime.combine(datetime.now(IST).date(), time.min, IST)
 
 
 class IntentStore:
     """order_intents. Each call commits by itself: it must survive a crash."""
 
     _COLUMNS = ("tag, account_id, symbol, purpose, status, parent_tag, request, "
-                "order_id, created_at, attempts, payload")
+                "order_id, created_at, payload, position_id")
     # Today's only: day orders don't outlive the day, nor does the order book.
     _TODAY = "created_at >= :midnight"
-    # A stop-loss that is PLACED is doing its job; anything else unfinished
+    # A stop-loss that is ACCEPTED is doing its job; anything else unfinished
     # blocks new trades in its symbol.
-    _UNRESOLVED = ("(status IN ('PENDING', 'UNKNOWN') "
-                   "OR (status = 'PLACED' AND purpose IN ('ENTRY', 'CLOSE')))")
-    _UNFINISHED = "status IN ('PENDING', 'UNKNOWN', 'PLACED')"
+    _UNRESOLVED = ("(status IN ('CREATED', 'SENDING', 'UNKNOWN') "
+                   "OR (status = 'ACCEPTED' AND purpose IN ('ENTRY', 'CLOSE')))")
+    _UNFINISHED = "status IN ('CREATED', 'SENDING', 'ACCEPTED', 'UNKNOWN')"
 
-    async def record(self, tag, account_id, symbol, purpose, payload, parent, request) -> None:
-        async with get_async_session() as s:
-            await s.execute(text(
-                "INSERT INTO order_intents (tag, account_id, symbol, purpose, parent_tag, "
-                "payload, request) VALUES (:t, :a, :s, :p, :parent, "
-                "CAST(:payload AS JSONB), CAST(:request AS JSONB))"),
-                {"t": tag, "a": account_id, "s": symbol, "p": purpose, "parent": parent,
-                 "payload": json.dumps(payload, default=str),
-                 "request": json.dumps(request, default=str) if request else None})
-            await s.commit()
+    async def record(self, tag, account_id, symbol, purpose, payload, parent, request,
+                     position_id=None) -> None:
+        """Save a new order. Raises ActiveCloseExists for a second close."""
+        try:
+            async with self._session() as s:
+                await s.execute(text(
+                    "INSERT INTO order_intents (tag, account_id, symbol, purpose, parent_tag, "
+                    "payload, request, position_id) VALUES (:t, :a, :s, :p, :parent, "
+                    "CAST(:payload AS JSONB), CAST(:request AS JSONB), :position)"),
+                    {"t": tag, "a": account_id, "s": symbol, "p": purpose, "parent": parent,
+                     "payload": json.dumps(payload, default=str), "position": position_id,
+                     "request": json.dumps(request, default=str) if request else None})
+                await s.commit()
+        except IntegrityError as exc:
+            if "one_active_close" in str(exc):
+                raise ActiveCloseExists(
+                    f"{symbol} already has a close order that isn't finished") from exc
+            raise
 
     async def mark(self, tag, status, order_id=None, message=None, session=None) -> None:
-        """With ``session``, part of the caller's transaction."""
-        await self._execute(
-            "UPDATE order_intents SET status = :s, order_id = COALESCE(:o, order_id), "
-            "message = COALESCE(:m, message), updated_at = NOW() WHERE tag = :t",
-            {"t": tag, "s": status, "o": order_id or None, "m": message or None}, session)
+        """Move an order to ``status``: the only code that changes one.
 
-    async def finish_order(self, account_id, order_id, session=None) -> None:
-        """An order of ours is filled or gone, and has been accounted for."""
-        await self._execute(
-            "UPDATE order_intents SET status = 'DONE', updated_at = NOW() "
-            "WHERE account_id = :a AND order_id = :o AND status = 'PLACED'",
-            {"a": str(account_id), "o": str(order_id)}, session)
+        With ``session``, as part of the caller's transaction. Raises
+        IllegalTransition; recording the status it already has is fine.
+        """
+        if session is None:
+            async with self._session() as s:
+                await self._mark(s, tag, status, order_id, message)
+                await s.commit()
+        else:
+            await self._mark(session, tag, status, order_id, message)
+
+    async def _mark(self, s, tag, status, order_id, message) -> None:
+        old = (await s.execute(text(
+            "SELECT status FROM order_intents WHERE tag = :t FOR UPDATE"), {"t": tag})).scalar()
+        if old is None:
+            raise LookupError(f"no order {tag}")
+        if old != status:
+            check_transition(tag, old, status)
+        await s.execute(text(
+            "UPDATE order_intents SET status = :s, order_id = COALESCE(:o, order_id), "
+            "message = COALESCE(:m, message), updated_at = NOW() WHERE tag = :t"),
+            {"t": tag, "s": status, "o": order_id or None, "m": message or None})
 
     async def attempted(self, tag) -> None:
-        await self._execute("UPDATE order_intents SET attempts = attempts + 1, "
-                            "updated_at = NOW() WHERE tag = :t", {"t": tag})
-
-    async def release(self, *tags) -> None:
-        """Saved but not needed after all."""
-        await self._execute(
-            "UPDATE order_intents SET status = 'NOT_PLACED', updated_at = NOW() "
-            "WHERE tag = ANY(:t) AND status = 'PENDING' AND attempts = 0", {"t": list(tags)})
-
-    async def _execute(self, sql, params, session=None) -> None:
-        if session is not None:
-            await session.execute(text(sql), params)
-            return
-        async with get_async_session() as s:
-            await s.execute(text(sql), params)
+        """It is about to be handed to FYERS. Raises if it ever was before."""
+        async with self._session() as s:
+            old = (await s.execute(text(
+                "SELECT status FROM order_intents WHERE tag = :t FOR UPDATE"),
+                {"t": tag})).scalar()
+            if old != CREATED:      # SENDING -> SENDING would be a second try
+                raise IllegalTransition(f"order {tag} is {old}: it can't be sent again")
+            await self._mark(s, tag, SENDING, None, None)
             await s.commit()
+
+    async def finish_order(self, account_id, order_id, status, session) -> None:
+        """An order is filled or gone, and ``session`` accounts for it.
+
+        (Nothing to do for an order that isn't ours.)
+        """
+        tag = (await session.execute(text(
+            "SELECT tag FROM order_intents WHERE account_id = :a AND order_id = :o "
+            "AND status IN ('ACCEPTED', 'UNKNOWN')"),
+            {"a": str(account_id), "o": str(order_id)})).scalar()
+        if tag is not None:
+            await self._mark(session, tag, status, None, None)
+
+    async def by_order_id(self, account_id, order_id) -> Intent | None:
+        async with get_async_session() as s:
+            row = (await s.execute(text(
+                f"SELECT {self._COLUMNS} FROM order_intents "
+                "WHERE account_id = :a AND order_id = :o ORDER BY created_at DESC LIMIT 1"),
+                {"a": str(account_id), "o": str(order_id)})).mappings().first()
+        return Intent(**row) if row else None
+
+    async def expired(self) -> list[Intent]:
+        """Unfinished orders from earlier days."""
+        async with get_async_session() as s:
+            rows = (await s.execute(text(
+                f"SELECT {self._COLUMNS} FROM order_intents "
+                f"WHERE created_at < :midnight AND {self._UNFINISHED}"),
+                {"midnight": _midnight()})).mappings().all()
+        return [Intent(**r) for r in rows]
+
+    @asynccontextmanager
+    async def _session(self):
+        async with get_async_session() as s:
+            # Never wait forever for a row a caller's transaction has locked.
+            await s.execute(text("SET LOCAL lock_timeout = '3s'"))
+            yield s
 
     async def unresolved(self, account_id=None, symbol=None) -> list[Intent]:
         return await self._select(self._UNRESOLVED, account_id, symbol)
@@ -149,7 +254,7 @@ class IntentStore:
 
     async def _select(self, which, account_id, symbol) -> list[Intent]:
         sql = f"SELECT {self._COLUMNS} FROM order_intents WHERE {self._TODAY} AND {which}"
-        params: dict = {"midnight": datetime.combine(datetime.now(IST).date(), time.min, IST)}
+        params: dict = {"midnight": _midnight()}
         if account_id is not None:
             sql += " AND account_id = :a"
             params["a"] = str(account_id)
@@ -257,40 +362,91 @@ def is_unknown(response) -> bool:
     return getattr(response, "unknown", False) is True
 
 
-async def prepare(account_id, payload: dict, purpose: str, *,
-                  parent: str | None = None, request: dict | None = None) -> str:
+async def prepare(account_id, payload: dict, purpose: str, *, parent: str | None = None,
+                  request: dict | None = None, position_id: int | None = None) -> str:
     """Save an order that may be needed, without sending it. Returns its tag.
 
     Raises if it can't be saved, in which case it must not be sent.
     """
     tag = new_tag()
+    extra = {"position_id": position_id} if position_id is not None else {}
     await store.record(tag, str(account_id), payload["symbol"], purpose,
-                       {**payload, "orderTag": tag}, parent, request)
+                       {**payload, "orderTag": tag}, parent, request, **extra)
     return tag
 
 
-async def release(*tags) -> None:
-    """Drop prepared orders that were not sent. Best effort: recovery would."""
-    try:
-        await store.release(*[t for t in tags if t and t not in _sent])
-    except Exception as exc:
-        logger.warning("Could not release prepared orders: %s", exc)
-
-
-async def mark(tag, status, order_id=None, message=None) -> None:
-    """Best effort: if it fails, recovery finds out from the broker."""
-    try:
-        await store.mark(tag, status, order_id, message)
-    except Exception as exc:
-        logger.error("Could not mark order %s as %s: %s", tag, status, exc)
-
-
-# Sent by this process, whatever the database managed to note about it.
+# Handed to FYERS by this process, whatever the database managed to note.
 _sent: set[str] = set()
 
 
+def _journal_file() -> Path:
+    return Path(get_settings().order_journal_file)
+
+
+def _journal(tag: str) -> None:
+    """Note durably that this is about to be sent, as the database can't."""
+    path = _journal_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(tag + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _journaled() -> set[str]:
+    path = _journal_file()
+    return set(path.read_text().split()) if path.exists() else set()
+
+
+async def replay_journal() -> None:
+    """Move the journal into the database, now that it works again."""
+    tags = _journaled()
+    for tag in tags:
+        intent = await store.get(tag)
+        if intent is not None and intent.status == CREATED:
+            await store.mark(tag, SENDING)
+    if tags:
+        _journal_file().unlink()
+
+
 def never_sent(intent: Intent) -> bool:
-    return intent.attempts == 0 and intent.tag not in _sent
+    """By our own record, made before anything is sent. (FYERS not showing an
+    order says nothing of the kind.)"""
+    try:
+        return (intent.status == CREATED and intent.tag not in _sent
+                and intent.tag not in _journaled())
+    except OSError as exc:
+        logger.error("The order journal is unreadable: %s", exc)
+        return False
+
+
+async def withdraw(*tags) -> None:
+    """Cancel prepared orders that were never sent. Best effort: recovery would."""
+    for tag in tags:
+        if not tag or tag in _sent:
+            continue
+        try:
+            intent = await store.get(tag)
+            if intent is not None and never_sent(intent):
+                await store.mark(tag, CANCELLED, message="not needed")
+        except Exception as exc:
+            logger.warning("Could not withdraw prepared order %s: %s", tag, exc)
+
+
+async def learn(intent: Intent, status: str, order_id=None, message=None, session=None) -> None:
+    """Record what became of an order, through any moves in between."""
+    for step in steps_to(intent.status, status):
+        await store.mark(intent.tag, step, order_id, message, session)
+
+
+async def note(tag: str, status: str, order_id=None, message=None) -> None:
+    """Like ``learn``, best effort: if it fails, recovery finds out later."""
+    try:
+        intent = await store.get(tag)
+        if intent is not None:
+            await learn(intent, status, order_id, message)
+    except Exception as exc:
+        logger.error("Could not mark order %s as %s: %s", tag, status, exc)
 
 
 # Accounts whose broker state has been read since this process started.
@@ -322,6 +478,9 @@ async def send(
         if not await reconcile_account(client, account_id):
             return await refuse("FYERS' orders and positions can't be read since the restart")
 
+    if getattr(client, "_fyers_model", client) is None:
+        return await refuse("the account isn't connected to FYERS")
+
     tag = tag or new_tag()
     if not prepared:
         try:
@@ -329,22 +488,30 @@ async def send(
                                {**payload, "orderTag": tag}, parent, request)
             await store.attempted(tag)
         except Exception as exc:
-            await release(tag)
+            await withdraw(tag)
             return await refuse(f"the database could not save it first ({exc}). Stop-losses "
                                 f"at the broker stay in place")
     else:
         try:
             await store.attempted(tag)
+        except IllegalTransition as exc:
+            return await refuse(str(exc))
         except Exception as exc:
-            # It is saved, so it may be sent even if the database has just failed.
+            # It is saved, and real money waits for it, so it may go out even
+            # though the database has just failed: on record in the journal.
+            if tag in _sent:
+                return await refuse("it has been sent before")
             logger.error("Could not note that %s is being sent: %s", tag, exc)
+            try:
+                _journal(tag)
+            except OSError as err:
+                return await refuse(f"that can't be recorded anywhere ({exc}; {err})")
 
     _sent.add(tag)
     try:
         response = await client.place_order({**payload, "orderTag": tag})
-    except AuthenticationError as exc:
-        response = OrderResponse(message=str(exc))          # never left this machine
     except Exception as exc:
+        # Whatever went wrong, it may have left this machine.
         response = OrderResponse(message=str(exc), unknown=True)
 
     if is_unknown(response):
@@ -360,7 +527,7 @@ async def send(
         else:
             why = ("not in the order book so far" if found == ABSENT
                    else "the order book can't be read")
-            await mark(tag, UNKNOWN, message=why)
+            await note(tag, UNKNOWN, message=why)
             await send_critical_alert(
                 f"order-unknown:{account_id}:{symbol}",
                 f"{what}: NOT KNOWN whether FYERS has it ({why}). It will not be sent again, "
@@ -368,7 +535,7 @@ async def send(
             return OrderResponse(status="unknown", message=why, unknown=True)
 
     if response.success:
-        await mark(tag, PLACED, response.order_id)
+        await note(tag, ACCEPTED, response.order_id)
     else:
-        await mark(tag, REJECTED, response.order_id, response.message)
+        await note(tag, REJECTED, response.order_id, response.message)
     return response

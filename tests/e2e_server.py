@@ -118,8 +118,8 @@ async def scenario(name: str):
             for tag, symbol, age in (("SAold", "NSE:SBIN-EQ", 90), ("SAnew", "NSE:TCS-EQ", 5)):
                 await s.execute(text(
                     "INSERT INTO order_intents (tag, account_id, symbol, purpose, status, "
-                    "payload, attempts, created_at) VALUES (:t, :a, :s, 'ENTRY', 'UNKNOWN', "
-                    "'{\"qty\": 10, \"side\": 1}', 1, NOW() - :age * INTERVAL '1 second')"),
+                    "payload, created_at) VALUES (:t, :a, :s, 'ENTRY', 'UNKNOWN', "
+                    "'{\"qty\": 10, \"side\": 1}', NOW() - :age * INTERVAL '1 second')"),
                     {"t": tag, "a": ACCOUNT_ID, "s": symbol, "age": age})
             await s.commit()
     elif name == "quotes-down":

@@ -1,10 +1,11 @@
-"""IntentStore without a database."""
+"""IntentStore without a database: same moves, same one-active-close rule."""
 
 from dataclasses import replace
 from datetime import datetime, timezone
 
 from backend.services.orders import (
-    CLOSE, DONE, ENTRY, NOT_PLACED, PENDING, PLACED, UNKNOWN, Intent, IntentStore,
+    ACCEPTED, ACTIVE, CLOSE, CREATED, ENTRY, SENDING, UNKNOWN, ActiveCloseExists,
+    IllegalTransition, Intent, IntentStore, check_transition,
 )
 
 
@@ -12,29 +13,38 @@ class MemoryIntentStore(IntentStore):
     def __init__(self):
         self.rows: dict[str, Intent] = {}
 
-    async def record(self, tag, account_id, symbol, purpose, payload, parent, request):
-        self.rows[tag] = Intent(tag, account_id, symbol, purpose, PENDING, parent, request,
-                                None, datetime.now(timezone.utc), 0, payload)
+    async def record(self, tag, account_id, symbol, purpose, payload, parent, request,
+                     position_id=None):
+        if purpose == CLOSE and any(
+                r.purpose == CLOSE and r.status in ACTIVE
+                and (r.account_id, r.symbol) == (account_id, symbol) for r in self.rows.values()):
+            raise ActiveCloseExists(f"{symbol} already has a close order that isn't finished")
+        self.rows[tag] = Intent(tag, account_id, symbol, purpose, CREATED, parent, request,
+                                None, datetime.now(timezone.utc), payload, position_id)
 
     async def mark(self, tag, status, order_id=None, message=None, session=None):
-        if tag in self.rows:
-            row = self.rows[tag]
-            self.rows[tag] = replace(row, status=status, order_id=order_id or row.order_id)
-
-    async def finish_order(self, account_id, order_id, session=None):
-        for row in list(self.rows.values()):
-            if (row.account_id, row.order_id, row.status) == (
-                    str(account_id), str(order_id), PLACED):
-                await self.mark(row.tag, DONE)
+        row = self.rows[tag]
+        if row.status != status:
+            check_transition(tag, row.status, status)
+        self.rows[tag] = replace(row, status=status, order_id=order_id or row.order_id)
 
     async def attempted(self, tag):
-        self.rows[tag] = replace(self.rows[tag], attempts=self.rows[tag].attempts + 1)
+        if self.rows[tag].status != CREATED:
+            raise IllegalTransition(f"order {tag} can't be sent again")
+        await self.mark(tag, SENDING)
 
-    async def release(self, *tags):
-        for tag in tags:
-            row = self.rows.get(tag)
-            if row and row.status == PENDING and row.attempts == 0:
-                await self.mark(tag, NOT_PLACED)
+    async def finish_order(self, account_id, order_id, status, session):
+        row = await self.by_order_id(account_id, order_id)
+        if row and row.status in (ACCEPTED, UNKNOWN):
+            await self.mark(row.tag, status)
+
+    async def by_order_id(self, account_id, order_id):
+        found = [r for r in self.rows.values()
+                 if (r.account_id, r.order_id) == (str(account_id), str(order_id))]
+        return found[-1] if found else None
+
+    async def expired(self):
+        return []
 
     async def get(self, tag):
         return self.rows.get(tag)
@@ -45,12 +55,11 @@ class MemoryIntentStore(IntentStore):
                 and (symbol is None or r.symbol == symbol)]
 
     async def unresolved(self, account_id=None, symbol=None):
-        return self._where(lambda r: r.status in (PENDING, UNKNOWN) or (
-            r.status == PLACED and r.purpose in (ENTRY, CLOSE)), account_id, symbol)
+        return self._where(lambda r: r.status in (CREATED, SENDING, UNKNOWN) or (
+            r.status == ACCEPTED and r.purpose in (ENTRY, CLOSE)), account_id, symbol)
 
     async def unfinished(self, account_id=None, symbol=None):
-        return self._where(
-            lambda r: r.status in (PENDING, UNKNOWN, PLACED), account_id, symbol)
+        return self._where(lambda r: r.status in ACTIVE, account_id, symbol)
 
     async def last_child(self, parent, purpose):
         found = [r for r in self.rows.values() if (r.parent_tag, r.purpose) == (parent, purpose)]

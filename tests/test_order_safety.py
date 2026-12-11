@@ -51,7 +51,7 @@ class TestSend:
         resp = await send(broker)
         assert resp.success and resp.order_id == "O1" and len(broker.sent) == 1
         [row] = order_store.rows.values()
-        assert row.status == orders.PLACED and alerts == []
+        assert row.status == orders.ACCEPTED and alerts == []
 
     async def test_every_order_has_its_own_valid_tag(self, alerts):
         broker = FakeBroker()
@@ -68,7 +68,7 @@ class TestSend:
         broker.place_order = lambda data: (seen.append(order_store.rows[data["orderTag"]].status),
                                            real(data))[1]
         await send(broker)
-        assert seen == [orders.PENDING]
+        assert seen == [orders.SENDING]
 
     @pytest.mark.parametrize("fault", ["lost_after", "raise_after", "502", "201"])
     @pytest.mark.parametrize("purpose", [orders.ENTRY, orders.CLOSE, orders.STOP_LOSS])
@@ -78,7 +78,7 @@ class TestSend:
         assert len(broker.sent) == 1 and len(broker.orders) == 1
         assert resp.success and resp.order_id == "O1" and alerts == []
         [row] = order_store.rows.values()
-        assert (row.status, row.order_id) == (orders.PLACED, "O1")
+        assert (row.status, row.order_id) == (orders.ACCEPTED, "O1")
 
     @pytest.mark.parametrize("purpose", [orders.ENTRY, orders.CLOSE, orders.STOP_LOSS])
     async def test_never_arrived_is_still_not_sent_again(self, alerts, order_store, purpose):
@@ -180,20 +180,26 @@ class TestSend:
                                  tag=tag, prepared=True)
         assert resp.success and broker.sent[0]["orderTag"] == tag
         # ...and isn't mistaken for one that was never sent.
-        await orders.release(tag)
-        assert order_store.rows[tag].status == orders.PLACED
+        await orders.withdraw(tag)
+        assert order_store.rows[tag].status == orders.ACCEPTED
         assert not orders.never_sent(order_store.rows[tag])
 
     async def test_sent_while_nothing_could_be_noted_is_not_taken_for_unsent(
-            self, alerts, order_store):
+            self, alerts, order_store, monkeypatch):
         tag = await orders.prepare(ACCOUNT_ID, MARKET, orders.STOP_LOSS)
         attempted, mark = order_store.attempted, order_store.mark
         order_store.attempted = order_store.mark = AsyncMock(side_effect=RuntimeError("db down"))
         await orders.send(client_for(FakeBroker()), ACCOUNT_ID, MARKET, orders.STOP_LOSS,
                           tag=tag, prepared=True)
         order_store.attempted, order_store.mark = attempted, mark    # back up again
-        await orders.release(tag)
-        assert order_store.rows[tag].status == orders.PENDING
+        await orders.withdraw(tag)
+        assert order_store.rows[tag].status == orders.CREATED
+        assert not orders.never_sent(order_store.rows[tag])
+        # A new process knows it too, and puts it on record.
+        monkeypatch.setattr(orders, "_sent", set())
+        assert not orders.never_sent(order_store.rows[tag])
+        await orders.replay_journal()
+        assert order_store.rows[tag].status == orders.SENDING
 
     async def test_blocked_if_state_cannot_be_read(self, order_store):
         order_store.unresolved = AsyncMock(side_effect=RuntimeError("db down"))
@@ -218,7 +224,6 @@ def test_calls_to_fyers_have_a_time_limit():
 @pytest.fixture
 async def world(alerts, monkeypatch):
     await reset_db()
-    monkeypatch.setattr(order_recovery, "MIN_AGE_TO_WRITE_OFF", 0)
     from backend.core.config import get_settings
     monkeypatch.setattr(get_settings(), "order_reconcile_seconds", 0)   # no waiting
     yield alerts
@@ -249,7 +254,8 @@ async def statuses():
     """Of the orders that were sent."""
     async with get_async_session() as s:
         return [tuple(r) for r in await s.execute(text(
-            "SELECT purpose, status FROM order_intents WHERE attempts > 0 ORDER BY purpose"))]
+            "SELECT purpose, status FROM order_intents "
+            "WHERE NOT (status = 'CANCELLED' AND order_id IS NULL) ORDER BY purpose"))]
 
 
 async def user_resolves(client, outcome):
@@ -296,7 +302,7 @@ class TestEntry:
         broker = FakeBroker()
         assert (await enter(client_for(broker))).success
         protected_once(broker)
-        assert await statuses() == [("ENTRY", "DONE"), ("STOP_LOSS", "PLACED")]
+        assert await statuses() == [("ENTRY", "FILLED"), ("STOP_LOSS", "ACCEPTED")]
         assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
 
     async def test_both_answers_lost_still_one_position(self, world):
@@ -514,8 +520,7 @@ class TestRestartMidOrder:
         assert (await enter(client)).success
         protected_once(broker)
 
-    @pytest.mark.parametrize("listed", [True, False])
-    async def test_closed_at_the_broker_while_we_were_down(self, world, listed):
+    async def test_closed_at_the_broker_while_we_were_down(self, world):
         """FYERS lists a position closed today with quantity 0."""
         broker = FakeBroker()
         client = client_for(broker)
@@ -523,11 +528,42 @@ class TestRestartMidOrder:
         for o in broker.working_stops:
             o["status"] = 1
         sent = len(broker.sent)
-        broker.net = {}
-        if listed:
-            broker.positions = lambda: {"s": "ok", "netPositions": [{"symbol": SYMBOL, "netQty": 0}]}
+        broker.net = {SYMBOL: 0}
         await self._restart(client)
         assert (await positions())[0].status == "CLOSED" and len(broker.sent) == sent
+
+    async def test_not_listed_at_the_broker_is_not_closed(self, world):
+        broker = FakeBroker()
+        client = client_for(broker)
+        await enter(client)
+        sent = len(broker.sent)
+        broker.net = {}
+        await self._restart(client)
+        await recover(client)
+        assert await close(client) is False
+        assert (await positions())[0].status == "OPEN" and len(broker.sent) == sent
+        assert len(broker.working_stops) == 1
+        assert any("doesn't list it. NOT assuming" in a for a in world)
+
+    async def test_not_listed_but_from_an_earlier_day_is_closed(self, world):
+        """An intraday position can't have outlived its day."""
+        await add_position(opened_at=datetime.now(timezone.utc) - timedelta(days=1))
+        broker = FakeBroker()
+        await self._restart(client_for(broker))
+        assert (await positions())[0].status == "CLOSED" and broker.sent == []
+
+    @pytest.mark.parametrize("purpose,when", [("entry", "after"), ("sl", "after")])
+    async def test_killed_outright(self, world, monkeypatch, purpose, when):
+        """No chance to tidy up: the prepared orders are left behind as CREATED."""
+        with monkeypatch.context() as m:
+            m.setattr(orders, "withdraw", AsyncMock())
+            broker = FakeBroker()
+            client = await self._crash(m, broker, purpose, when)
+        monkeypatch.setattr(orders, "_sent", set())
+        await self._restart(client)
+        await recover(client)
+        protected_once(broker)
+        assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
 
     async def test_partly_closed_while_we_were_down(self, world, monkeypatch):
         monkeypatch.setattr(orders, "_ready", set())
@@ -623,12 +659,48 @@ class TestRestartMidOrder:
         monkeypatch.setattr(orders, "send", actual_send)
         client = client_for(broker)  # a new process, same broker
         await recover(client)
-        assert any(i.purpose == orders.CLOSE and i.status == orders.PLACED
+        assert any(i.purpose == orders.CLOSE and i.status == orders.ACCEPTED
                    for i in await orders.store.unresolved(ACCOUNT_ID, SYMBOL))
         await close(client)
 
         working_closes = [o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]
         assert len(working_closes) == 1, "restart retry left duplicate working close orders"
+
+    @pytest.mark.database
+    async def test_db_outage_after_prepare_cannot_make_sent_close_look_unsent(
+            self, world, monkeypatch, order_store):
+        """A restart must not clear an accepted close when journaling the attempt failed."""
+        broker = FakeBroker("lost_after")
+        broker.pending_market = True
+        broker.net[SYMBOL] = 10
+        client = client_for(broker)
+        await add_position(sl_order_id=None)
+        close_payload = {**MARKET, "side": -1}
+        # FYERS accepted the order, but its eventually consistent books hide it.
+        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
+        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        tag = await orders.prepare(ACCOUNT_ID, close_payload, orders.CLOSE)
+        attempted, mark = order_store.attempted, order_store.mark
+        monkeypatch.setattr(order_store, "attempted", AsyncMock(side_effect=RuntimeError("db down")))
+        monkeypatch.setattr(order_store, "mark", AsyncMock(side_effect=RuntimeError("db down")))
+
+        response = await orders.send(client, ACCOUNT_ID, close_payload, orders.CLOSE,
+                                     tag=tag, prepared=True)
+        assert response.unknown and len(broker.sent) == 1
+
+        # A fresh process has neither the in-memory sent set nor durable evidence
+        # that attempts was incremented. The broker books still lag.
+        monkeypatch.setattr(order_store, "attempted", attempted)
+        monkeypatch.setattr(order_store, "mark", mark)
+        monkeypatch.setattr(orders, "_sent", set())
+        monkeypatch.setattr(orders, "_ready", set())
+        await order_recovery.resolve_orders({ACCOUNT_ID: client}, "restart")
+
+        row = await order_store.get(tag)
+        await close(client)       # loss-limit/square-off retry after recovery
+        working_closes = [o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]
+        assert len(working_closes) == 1, (
+            f"restart treated {row.status} intent as unsent; working closes: {working_closes}")
 
 
 @pytest.mark.database
@@ -647,49 +719,65 @@ class TestClose:
         await recover(client)
         assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
 
-    async def test_close_that_never_arrived_is_not_sent_again_and_keeps_its_stop(self, world):
+    async def test_close_that_never_arrived_is_neither_sent_again_nor_given_a_stop(self, world):
+        """With a new stop, a close that does turn up would sell twice."""
         broker, client = await self._open("lost_before")
         assert await close(client) is False
-        protected_once(broker)                       # its stop is back
+        assert broker.net == {SYMBOL: 10} and broker.working_stops == []
+        assert any("NO STOP-LOSS" in a and "Resolve" in a for a in world)
         sent = len(broker.sent)
         for _ in range(3):                           # e.g. square-off retries
             assert await close(client) is False
             await recover(client)
         assert len(broker.sent) == sent
-        protected_once(broker)
         assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
-        assert any("press Resolve" in a for a in world)
 
-        # The user confirms; then it can be closed.
+        # The user confirms: now it gets a stop, and can be closed.
         assert (await user_resolves(client, "never_arrived")).status_code == 200
         protected_once(broker)
         assert await close(client) is True
         assert broker.net == {SYMBOL: 0} and broker.working_stops == []
 
     @pytest.mark.parametrize("state", ["working", "filled"])
-    async def test_close_that_turns_up_after_its_stop_is_back(self, world, state):
+    async def test_close_that_turns_up_late(self, world, state):
         broker, client = await self._open("lost_after")
         broker.pending_market = True
         books = broker.orderbook, broker.tradebook
         broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
         broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
         assert await close(client) is False
+        for _ in range(3):
+            await recover(client)
         broker.orderbook, broker.tradebook = books
         late = broker.of_type(2)[-1]
-        assert len(broker.working_stops) == 1
         if state == "filled":
             late.update(status=2, filledQty=10, tradedPrice=100.0)
             broker._fill(late)
         sent = len(broker.sent)
         for _ in range(3):
             await recover(client)
-        assert len(broker.sent) == sent
+        assert len(broker.sent) == sent and broker.working_stops == []
+        [p] = await positions()
         if state == "filled":
-            assert broker.net == {SYMBOL: 0} and broker.working_stops == []
-            assert (await positions())[0].status == "CLOSED"
+            assert broker.net == {SYMBOL: 0} and p.status == "CLOSED"
+            assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
         else:
-            protected_once(broker)                   # the late close is cancelled
-            assert late["status"] == 1
+            assert p.sl_order_id == late["id"]       # its standing exit
+            broker.pending_market = False
+            assert await close(client) is True       # cancels that, then sells once
+            assert late["status"] == 1 and broker.net == {SYMBOL: 0}
+
+    async def test_accepted_but_not_listed_is_not_taken_for_filled(self, world):
+        broker, client = await self._open()
+        broker.pending_market = True
+        books = broker.orderbook
+        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": [
+            o for o in books()["orderBook"] if o["type"] == 3]}
+        assert await close(client) is False
+        assert (await positions())[0].status == "OPEN"
+        assert len([o for o in broker.of_type(2) if o["status"] == 6]) == 1
+        assert await close(client) is False          # can't be cancelled for sure? no second one
+        assert len([o for o in broker.of_type(2) if o["status"] == 6]) <= 1
 
     async def test_unknown_close_that_did_fill_is_recorded_from_the_position(self, world):
         """The books are down, but FYERS shows no position any more."""
@@ -729,7 +817,7 @@ class TestClose:
         assert len(working_closes) == 0, "a close was sent without being saved first"
         assert len(broker.working_stops) == 1, "its stop-loss must stay at the broker"
 
-    async def test_stop_goes_back_once_the_book_is_readable(self, world):
+    async def test_readable_book_without_the_close_is_no_reason_for_a_stop(self, world):
         broker, client = await self._open("lost_before")
         real = broker.place_order
 
@@ -738,10 +826,11 @@ class TestClose:
             return real(data)
         broker.place_order = book_fails
         await close(client)
-        assert broker.working_stops == []            # could be sold twice
         broker.place_order, broker.book_up = real, True
-        await recover(client)
-        protected_once(broker)
+        sent = len(broker.sent)
+        for _ in range(3):
+            await recover(client)
+        assert len(broker.sent) == sent and broker.working_stops == []
 
     async def test_closing_works_with_an_order_already_filled_as_the_standing_exit(self, world):
         """A filled exit can't be cancelled, and is no reason to refuse."""
@@ -757,6 +846,7 @@ class TestClose:
 class TestNewTradesBlocked:
     async def test_symbol_takes_no_new_trades(self, world, monkeypatch):
         await orders.store.record("T1", ACCOUNT_ID, SYMBOL, orders.CLOSE, {}, None, None)
+        await orders.store.attempted("T1")
         await orders.store.mark("T1", orders.UNKNOWN)
         monkeypatch.setattr(pt, "evaluate_preflight",
                             AsyncMock(return_value=SimpleNamespace(allowed=True, reason="")))
@@ -777,7 +867,7 @@ class TestNewTradesBlocked:
 
         assert await place(SYMBOL) is False and skipped == ["order_unresolved"]
         assert await place("NSE:OTHER-EQ") is True
-        await orders.store.mark("T1", orders.NOT_PLACED)
+        await orders.store.mark("T1", orders.RESOLVED)
         assert await place(SYMBOL) is True
 
     async def test_yesterdays_order_does_not_block_today(self, world):
@@ -792,7 +882,7 @@ class TestNewTradesBlocked:
         await orders.store.attempted("T1")
         with orders.in_progress("T1"):
             await recover(client_for(FakeBroker()))
-        assert await statuses() == [("ENTRY", "PENDING")]
+        assert await statuses() == [("ENTRY", "SENDING")]
 
 
 @pytest.mark.database
@@ -822,11 +912,19 @@ class TestLivePartialExit:
         assert broker.net == {SYMBOL: 0} and broker.working_stops == []
         assert p.quantity == 10 and float(p.pnl) == 5 * 2 + 5 * 4
 
-    @pytest.mark.parametrize("fault,left", [("lost_after", 5), ("lost_before", 10)])
-    async def test_lost_answer(self, world, fault, left):
-        broker, client = await self._open(fault)
+    async def test_lost_answer(self, world):
+        broker, client = await self._open("lost_after")
         await close(client, part=5)
-        protected_once(broker, qty=left)
+        protected_once(broker, qty=5)
+
+    async def test_never_arrived(self, world):
+        broker, client = await self._open("lost_before")
+        await close(client, part=5)
+        for _ in range(3):
+            await recover(client)
+        assert broker.net == {SYMBOL: 10} and broker.working_stops == []
+        await user_resolves(client, "never_arrived")
+        protected_once(broker, qty=10)
 
     async def test_unknown_then_found(self, world):
         broker, client = await self._open("lost_after")
@@ -861,8 +959,8 @@ class DatabaseDown:
     def __init__(self, monkeypatch):
         async def fail(*a, **kw):
             raise RuntimeError("database is down")
-        for name in ("record", "mark", "attempted", "release", "unresolved", "unfinished",
-                     "get", "finish_order", "last_child"):
+        for name in ("record", "mark", "attempted", "by_order_id", "unresolved", "unfinished",
+                     "get", "finish_order", "last_child", "expired"):
             monkeypatch.setattr(orders.store, name, fail)
 
         def no_session():
@@ -1095,3 +1193,288 @@ class TestKillSwitchSweep:
         assert broker.net == {SYMBOL: 10, "NSE:OTHER-EQ": 0}
         await order_recovery.sweep_account(client, ACCOUNT_ID)
         assert broker.net == {SYMBOL: 10, "NSE:OTHER-EQ": 0}
+
+
+ALL = (orders.CREATED, orders.SENDING, orders.ACCEPTED, orders.REJECTED, orders.UNKNOWN,
+       orders.FILLED, orders.CANCELLED, orders.RESOLVED)
+LEGAL = {
+    (orders.CREATED, orders.SENDING), (orders.CREATED, orders.CANCELLED),
+    (orders.SENDING, orders.ACCEPTED), (orders.SENDING, orders.REJECTED),
+    (orders.SENDING, orders.UNKNOWN),
+    (orders.ACCEPTED, orders.FILLED), (orders.ACCEPTED, orders.CANCELLED),
+    (orders.ACCEPTED, orders.RESOLVED),
+    (orders.UNKNOWN, orders.ACCEPTED), (orders.UNKNOWN, orders.REJECTED),
+    (orders.UNKNOWN, orders.FILLED), (orders.UNKNOWN, orders.CANCELLED),
+    (orders.UNKNOWN, orders.RESOLVED),
+}
+
+
+async def put(tag, status, purpose=orders.CLOSE, symbol=SYMBOL, position_id=None):
+    """An order in exactly this status."""
+    await orders.store.record(tag, ACCOUNT_ID, symbol, purpose, {}, None, None, position_id)
+    async with get_async_session() as s:
+        await s.execute(text("UPDATE order_intents SET status = :s WHERE tag = :t"),
+                        {"s": status, "t": tag})
+        await s.commit()
+
+
+@pytest.mark.database
+class TestStateMachine:
+    @pytest.mark.parametrize("old", ALL)
+    @pytest.mark.parametrize("new", ALL)
+    @pytest.mark.parametrize("in_session", [False, True])
+    async def test_every_move(self, world, old, new, in_session):
+        await put("T1", old)
+        async with get_async_session() as s:
+            move = orders.store.mark("T1", new, session=s if in_session else None)
+            if old == new or (old, new) in LEGAL:
+                await move
+                await s.commit()
+                expected = new
+            else:
+                with pytest.raises(orders.IllegalTransition, match=f"{old} -> {new}"):
+                    await move
+                expected = old
+        assert (await orders.store.get("T1")).status == expected
+
+    @pytest.mark.parametrize("status", [st for st in ALL if st != orders.CREATED])
+    @pytest.mark.parametrize("purpose", [orders.ENTRY, orders.CLOSE, orders.STOP_LOSS])
+    async def test_nothing_is_ever_sent_twice(self, world, status, purpose):
+        await put("T1", status, purpose)
+        broker = FakeBroker()
+        resp = await orders.send(client_for(broker), ACCOUNT_ID, MARKET, purpose,
+                                 tag="T1", prepared=True)
+        assert broker.sent == [] and not resp.success
+        assert (await orders.store.get("T1")).status == status
+        assert any("can't be sent again" in a for a in world)
+
+    @pytest.mark.parametrize("status", [orders.SENDING, orders.UNKNOWN, orders.ACCEPTED])
+    @pytest.mark.parametrize("purpose", [orders.ENTRY, orders.CLOSE, orders.STOP_LOSS])
+    async def test_not_found_at_the_broker_never_finishes_an_order(self, world, status, purpose):
+        """Empty order book, empty trade book, no position: proves nothing."""
+        await put("T1", status, purpose)
+        broker = FakeBroker()
+        client = client_for(broker)
+        for _ in range(5):
+            await recover(client)
+            async with get_async_session() as s:
+                await crash_recovery.CrashRecoveryManager().run_startup_recovery(
+                    [ACCOUNT_ID], s, {ACCOUNT_ID: client})
+        now = (await orders.store.get("T1")).status
+        assert now == (status if status == orders.ACCEPTED else orders.UNKNOWN)
+        assert broker.sent == []
+        if purpose != orders.STOP_LOSS or status != orders.ACCEPTED:
+            assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+
+    async def test_only_fyers_own_rejection_of_that_order_means_not_placed(self, world):
+        await put("T1", orders.UNKNOWN, orders.ENTRY)
+        broker = FakeBroker()
+        for tag in ("OTHER", "T1"):
+            assert (await orders.store.get("T1")).status == orders.UNKNOWN
+            broker._accept({**MARKET, "orderTag": tag}).update(status=5, filledQty=0)
+            broker.net = {SYMBOL: 0}
+            await recover(client_for(broker))
+        assert (await orders.store.get("T1")).status == orders.REJECTED
+        assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+
+    async def test_unknown_order_number(self, world):
+        with pytest.raises(LookupError):
+            await orders.store.mark("NOPE", orders.FILLED)
+
+    async def test_an_earlier_days_orders_expire_with_their_day(self, world):
+        await put("T1", orders.UNKNOWN)
+        async with get_async_session() as s:
+            await s.execute(text("UPDATE order_intents SET created_at = NOW() - INTERVAL '2 days'"))
+            await s.commit()
+        await recover(client_for(FakeBroker()))
+        assert (await orders.store.get("T1")).status == orders.RESOLVED
+
+
+def test_status_is_changed_in_one_place_only():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / "backend"
+    found = [p.relative_to(root).as_posix() for p in root.rglob("*.py")
+             for _ in range(p.read_text().count("UPDATE order_intents"))]
+    assert found == ["services/orders.py"]
+
+
+def test_the_memory_store_has_the_same_rules():
+    """Tests without a database must not be more forgiving."""
+    assert {(a, b) for a, allowed in orders.TRANSITIONS.items() for b in allowed} == LEGAL
+
+
+class TestJournal:
+    """Sending is on record before it happens, even if the database fails."""
+
+    async def _send(self, store, broker):
+        tag = await orders.prepare(ACCOUNT_ID, MARKET, orders.CLOSE)
+        store.attempted = AsyncMock(side_effect=RuntimeError("db down"))
+        resp = await orders.send(client_for(broker), ACCOUNT_ID, MARKET, orders.CLOSE,
+                                 tag=tag, prepared=True)
+        return tag, resp
+
+    async def test_written_before_it_is_sent(self, alerts, order_store):
+        broker = FakeBroker()
+        seen = []
+        real = broker.place_order
+        broker.place_order = lambda data: (seen.append(data["orderTag"] in orders._journaled()),
+                                           real(data))[1]
+        await self._send(order_store, broker)
+        assert seen == [True]
+
+    async def test_nowhere_to_record_it_means_not_sent(self, alerts, order_store, monkeypatch):
+        monkeypatch.setattr(orders, "_journal", lambda tag: (_ for _ in ()).throw(OSError("disk full")))
+        broker = FakeBroker()
+        _, resp = await self._send(order_store, broker)
+        assert broker.sent == [] and not resp.success
+        assert any("can't be recorded anywhere" in a for a in alerts)
+
+    async def test_unreadable_journal_means_possibly_sent(self, alerts, order_store, monkeypatch):
+        tag = await orders.prepare(ACCOUNT_ID, MARKET, orders.CLOSE)
+        assert orders.never_sent(order_store.rows[tag])
+        monkeypatch.setattr(orders, "_journaled", lambda: (_ for _ in ()).throw(OSError("bad disk")))
+        assert not orders.never_sent(order_store.rows[tag])
+
+    async def test_normally_not_used(self, alerts, order_store):
+        await send(FakeBroker())
+        assert orders._journaled() == set()
+
+
+@pytest.mark.database
+class TestOneActiveClose:
+    """Enforced by the database, whatever the code does."""
+
+    ACTIVE = [orders.CREATED, orders.SENDING, orders.ACCEPTED, orders.UNKNOWN]
+    FINISHED = [orders.REJECTED, orders.FILLED, orders.CANCELLED, orders.RESOLVED]
+
+    async def _position_id(self):
+        await add_position()
+        return (await positions())[0].id
+
+    @pytest.mark.parametrize("status", ACTIVE)
+    @pytest.mark.parametrize("symbol", [SYMBOL, "NSE:RENAMED-EQ"])
+    async def test_second_for_the_same_position_is_refused(self, world, status, symbol):
+        position = await self._position_id()
+        await put("T1", status, position_id=position)
+        with pytest.raises(orders.ActiveCloseExists):
+            await orders.store.record("T2", ACCOUNT_ID, symbol, orders.CLOSE, {}, None, None, position)
+
+    @pytest.mark.parametrize("status", ACTIVE)
+    async def test_second_for_the_same_symbol_without_a_position_is_refused(self, world, status):
+        await put("T1", status)
+        with pytest.raises(orders.ActiveCloseExists):
+            await orders.store.record("T2", ACCOUNT_ID, SYMBOL, orders.CLOSE, {}, None, None)
+
+    @pytest.mark.parametrize("status", FINISHED)
+    async def test_allowed_once_the_first_is_finished(self, world, status):
+        position = await self._position_id()
+        await put("T1", status, position_id=position)
+        await orders.store.record("T2", ACCOUNT_ID, SYMBOL, orders.CLOSE, {}, None, None, position)
+
+    async def test_other_symbols_accounts_and_purposes_are_free(self, world):
+        await put("T1", orders.UNKNOWN)
+        for i, (account, symbol, purpose) in enumerate([
+                (ACCOUNT_ID, "NSE:OTHER-EQ", orders.CLOSE), ("other", SYMBOL, orders.CLOSE),
+                (ACCOUNT_ID, SYMBOL, orders.STOP_LOSS), (ACCOUNT_ID, SYMBOL, orders.ENTRY)]):
+            await orders.store.record(f"N{i}", account, symbol, purpose, {}, None, None)
+
+    async def test_two_at_the_same_moment(self, world):
+        import asyncio
+        results = await asyncio.gather(*[
+            orders.prepare(ACCOUNT_ID, {"symbol": SYMBOL}, orders.CLOSE) for _ in range(8)
+        ], return_exceptions=True)
+        assert sum(isinstance(r, str) for r in results) == 1
+        assert sum(isinstance(r, orders.ActiveCloseExists) for r in results) == 7
+
+    async def test_it_stops_a_close_even_if_nothing_else_does(self, world, monkeypatch):
+        """With every other safeguard switched off."""
+        broker = FakeBroker()
+        client = client_for(broker)
+        await enter(client)
+        await put("T1", orders.UNKNOWN)
+        monkeypatch.setattr(pt, "settle_position_exits", AsyncMock(return_value=True))
+        sent = len(broker.sent)
+        assert await close(client) is False
+        assert len(broker.sent) == sent
+        protected_once(broker)                       # and the stop wasn't touched
+        assert any("isn't finished" in a for a in world)
+
+    async def test_the_close_names_its_position(self, world):
+        broker = FakeBroker()
+        client = client_for(broker)
+        await enter(client)
+        await close(client)
+        async with get_async_session() as s:
+            rows = (await s.execute(text(
+                "SELECT position_id, status FROM order_intents "
+                "WHERE purpose = 'CLOSE' AND position_id IS NOT NULL"))).all()
+        assert [tuple(r) for r in rows] == [((await positions())[0].id, orders.FILLED)]
+
+
+@pytest.mark.database
+class TestNotFoundIsNotProof:
+    """Every other place where FYERS not showing something could mislead."""
+
+    async def test_entry_that_filled_but_whose_position_is_not_listed(self, world):
+        broker = FakeBroker("lost_after")
+        broker.book_up = False
+        client = client_for(broker)
+        await enter(client)
+        broker.book_up, broker.net = True, {}
+        for _ in range(3):
+            await recover(client)
+        assert len(broker.sent) == 1 and await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+        assert any("doesn't list the position" in a for a in world)
+        broker.net = {SYMBOL: 10}
+        await recover(client)
+        protected_once(broker)
+
+    async def test_leftover_stop_is_kept_unless_the_position_is_known_to_be_closed(self, world):
+        broker = FakeBroker()
+        client = client_for(broker)
+        await put("T1", orders.ACCEPTED, orders.STOP_LOSS)
+        broker._accept({"symbol": SYMBOL, "qty": 10, "side": -1, "type": 3, "stopPrice": 98,
+                        "orderTag": "T1"})
+        await recover(client)
+        assert len(broker.working_stops) == 1        # not listed
+        broker.net = {SYMBOL: 0}
+        await recover(client)
+        assert broker.working_stops == []            # listed, and closed
+
+    async def test_orphan_that_disappears_from_the_list_is_not_taken_for_closed(self, world):
+        broker = FakeBroker()
+        client = client_for(broker)
+        assert await order_recovery.close_orphan(
+            client, ACCOUNT_ID, {"symbol": "NSE:ORPHAN-EQ", "netQty": 5}, "Test") is False
+        assert broker.sent == [] and any("can't be confirmed" in a for a in world)
+
+    async def test_flat_position_does_not_settle_an_unknown_close(self, world):
+        """It may still be on its way, and would then sell short."""
+        broker = FakeBroker()
+        client = client_for(broker)
+        await enter(client)
+        await put("T1", orders.UNKNOWN)
+        broker.net = {SYMBOL: 0}
+        await recover(client)
+        assert (await positions())[0].status == "CLOSED"
+        assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+
+    @pytest.mark.parametrize("reason", ["AUTO_SQUAREOFF", "DAILY_LOSS_LIMIT", "QUOTE_OUTAGE",
+                                        "NO_PRICE", "KILL_SWITCH"])
+    async def test_no_kind_of_close_overrides_an_unknown_one(self, world, monkeypatch, reason):
+        broker = FakeBroker("ok", "ok", "lost_before")
+        client = client_for(broker)
+        monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: {ACCOUNT_ID: client})
+        await enter(client)
+        await pt.close_live_positions("TARGET_2R")
+        sent = len(broker.sent)
+        for _ in range(3):
+            assert await pt.close_live_positions(reason) == (0, 1)
+        assert len(broker.sent) == sent
+
+    async def test_an_error_while_sending_may_have_left_the_machine(self, world):
+        from backend.services.broker_api import AuthenticationError, BrokerName
+        client = client_for(FakeBroker())
+        client.place_order = AsyncMock(side_effect=AuthenticationError(BrokerName.FYERS, "expired"))
+        resp = await orders.send(client, ACCOUNT_ID, MARKET, orders.ENTRY)
+        assert resp.unknown and await orders.is_blocked(ACCOUNT_ID, SYMBOL)

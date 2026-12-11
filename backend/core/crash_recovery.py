@@ -6,7 +6,7 @@ for any unprotected holdings.
 """
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +14,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.models.position import Position
 
 logger = logging.getLogger(__name__)
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _from_an_earlier_day(position) -> bool:
+    opened = position.opened_at
+    return isinstance(opened, datetime) and (
+        opened.astimezone(IST).date() < datetime.now(IST).date())
 
 
 class CrashRecoveryManager:
@@ -173,9 +182,18 @@ class CrashRecoveryManager:
             else:
                 matched_count += 1
 
-        # Stale in DB but not at broker — mark closed
+        # In our records but not held at the broker — mark closed, if FYERS
+        # says so. Not being listed at all only counts for an earlier day's
+        # position, which can't have outlived its day.
+        listed = {p.get("symbol") for p in broker_positions}
         for dp in db_positions:
-            if dp.symbol not in broker_symbols:
+            if dp.symbol not in listed and not _from_an_earlier_day(dp):
+                from backend.services.critical_alert import send_critical_alert
+                await send_critical_alert(
+                    f"not-listed:{account_id}:{dp.symbol}",
+                    f"Startup: {dp.symbol} (account {account_id}) is open in our records but "
+                    f"FYERS doesn't list it. NOT assuming it is closed; check FYERS.")
+            elif dp.symbol not in broker_symbols:
                 logger.warning(
                     "STALE position in DB: %s (account=%s)", dp.symbol, account_id
                 )

@@ -140,7 +140,7 @@ async def _emergency_exit(
             return
         why = resp.message
     else:
-        await orders.release(tag)
+        await orders.withdraw(tag)
         why = "FYERS doesn't show the position yet"
     await send_critical_alert(
         f"emergency-exit:{req.account_id}:{req.symbol}",
@@ -173,7 +173,7 @@ async def execute_live_trade(
             exit_tag = await orders.prepare(
                 request.account_id, _build_exit_order(request), orders.CLOSE, parent=tag)
         except Exception as exc:
-            await orders.release(sl_tag)
+            await orders.withdraw(sl_tag)
             await send_critical_alert(
                 f"order-not-sent:{request.account_id}:{request.symbol}:ENTRY",
                 f"No new trade in {request.symbol}: the database could not save its orders "
@@ -203,7 +203,7 @@ async def execute_live_trade(
                 fyers_client, request, db, tag, entry_resp.order_id,
                 sl_tag=sl_tag, exit_tag=exit_tag)
         finally:
-            await orders.release(sl_tag, exit_tag)      # whichever wasn't sent
+            await orders.withdraw(sl_tag, exit_tag)      # whichever wasn't sent
 
 
 def _failed(code: str, message: str | None, entry_order_id=None) -> LiveExecutionResult:
@@ -256,7 +256,7 @@ async def protect_entry(
                     "Live SL order REJECTED for %s after entry placed: %s — emergency-exiting",
                     request.symbol, sl_resp.message,
                 )
-                # The entry stays PLACED: recovery checks that the exit worked.
+                # The entry stays ACCEPTED: recovery checks that the exit worked.
                 await _emergency_exit(
                     fyers_client, request, f"SL rejected: {sl_resp.message}", exit_tag)
                 return _failed("SL_REJECTED", sl_resp.message, entry_order_id)
@@ -267,7 +267,7 @@ async def protect_entry(
                     request.symbol, request.stop_loss_price, sl_order_id,
                 )
         finally:
-            await orders.release(exit_tag)
+            await orders.withdraw(exit_tag)
 
     # 3. Persist Position row
     try:
@@ -294,7 +294,7 @@ async def protect_entry(
             position.id, request.symbol, request.direction,
             request.entry_price, request.stop_loss_price, request.quantity,
         )
-        await orders.mark(entry_tag, orders.DONE)
+        await orders.note(entry_tag, orders.FILLED)
         return LiveExecutionResult(
             success=True, position_id=position.id,
             entry_order_id=entry_order_id, sl_order_id=sl_order_id,
@@ -306,7 +306,7 @@ async def protect_entry(
             request.symbol, exc,
         )
         # Don't unwind broker orders here — they're real money working.
-        # The entry is still marked PLACED, so order_recovery will record it.
+        # The entry is still marked ACCEPTED, so order_recovery will record it.
         return LiveExecutionResult(
             success=False, position_id=None,
             entry_order_id=entry_order_id, sl_order_id=sl_order_id,

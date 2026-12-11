@@ -39,7 +39,8 @@ async def list_unresolved(username: str = Depends(get_current_user)):
         # Until the window is over, it is still being looked for.
         "needs_you": i.age >= window,
     } for i in await orders.store.unfinished()
-        if i.status != orders.PLACED and i.attempts > 0]}
+        if i.status != orders.ACCEPTED and not orders.being_placed(i.tag)
+        and not orders.being_placed(i.parent_tag)]}
 
 
 @router.post("/{tag}/resolve")
@@ -48,7 +49,8 @@ async def resolve(tag: str, body: ResolveRequest, username: str = Depends(requir
     if body.confirm != CONFIRM_PHRASE:
         raise HTTPException(status_code=400, detail=f"Requires confirm='{CONFIRM_PHRASE}'")
     intent = await orders.store.get(tag)
-    if intent is None or intent.status not in (orders.PENDING, orders.UNKNOWN):
+    if intent is None or intent.status not in (
+            orders.CREATED, orders.SENDING, orders.UNKNOWN):
         raise HTTPException(status_code=404, detail="That order is not waiting to be resolved")
     if intent.age < get_settings().order_reconcile_seconds:
         raise HTTPException(status_code=409, detail="Still looking for it; try again in a minute")

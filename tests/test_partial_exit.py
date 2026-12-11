@@ -59,6 +59,38 @@ class TestChargeFilter:
 
         assert realized == filtered, f"{mode} books ₹{realized} charges; filter priced ₹{filtered}"
 
+    def test_recorded_charges_match_filter_for_every_share_count_and_exit_mode(self):
+        """Exercise paise rounding and brokerage caps from 1 to 10,000 shares."""
+        from types import SimpleNamespace
+
+        def recorded(quantity, exit_price, direction, **stored):
+            row = SimpleNamespace(
+                status="CLOSED", entry_price=100, exit_price=exit_price,
+                quantity=quantity, direction=direction, pnl=0, charges=None, net_pnl=None,
+                **stored,
+            )
+            record_closed_trade_costs(row)
+            return D(str(row.charges))
+
+        for quantity in range(1, 10_001):
+            for direction in ("LONG", "SHORT"):
+                first, target = ((102, 104) if direction == "LONG" else (98, 96))
+                for partial in (False, True):
+                    half = quantity // 2 if partial else 0
+                    exits = ([(first, half), (target, quantity - half)] if half
+                             else [(target, quantity)])
+                    filtered = costs_with_exits(100, exits, direction).charges
+                    live_average = sum(p * q for p, q in exits) / quantity
+                    live = recorded(quantity, live_average, direction,
+                                    exit_fills=[[p, q] for p, q in exits])
+                    paper = D(0)
+                    earlier = []
+                    for price, qty in exits:
+                        paper += recorded(qty, price, direction, earlier_exits=earlier)
+                        earlier.append([price, qty])
+                    assert live == filtered, ("LIVE", quantity, direction, partial, live, filtered)
+                    assert paper == filtered, ("PAPER", quantity, direction, partial, paper, filtered)
+
     def test_the_filter_charges_for_all_three(self):
         _, charges, _ = outcome_at_target("LONG", 100, 98, 10000, True)
         assert charges == costs_with_exits(100, [(102, 5000), (104, 5000)], "LONG").charges

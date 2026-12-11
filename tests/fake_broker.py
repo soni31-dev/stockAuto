@@ -77,7 +77,7 @@ class FakeBroker:
         if not self.positions_up:
             return dict(SDK_FAILURE)
         return {"s": "ok", "netPositions": [
-            {"symbol": s, "netQty": n, "side": 1 if n > 0 else -1} for s, n in self.net.items() if n]}
+            {"symbol": s, "netQty": n, "side": 1 if n > 0 else -1} for s, n in self.net.items()]}
 
     def quotes(self, data):
         if self.price is None:

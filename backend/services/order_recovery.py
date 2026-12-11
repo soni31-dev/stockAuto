@@ -9,8 +9,10 @@ book and positions, and then
   order, which the next close cancels and accounts for first;
 * a position the broker no longer holds is closed in our records.
 
-It never sends an order again. One that can't be found for
-ORDER_RECONCILE_SECONDS is left for the user to resolve.
+It never sends an order again, and never takes "not listed" for an answer: an
+order that FYERS doesn't show is UNKNOWN, and a position that FYERS doesn't
+list (it lists closed ones with a quantity of 0) is not known to be closed.
+What can't be found for ORDER_RECONCILE_SECONDS is left for the user.
 """
 
 from __future__ import annotations
@@ -28,10 +30,6 @@ from backend.services import orders
 from backend.services.critical_alert import send_critical_alert
 
 logger = logging.getLogger(__name__)
-
-# One that was saved but never sent is dropped after this long.
-MIN_AGE_TO_WRITE_OFF = 15.0
-
 
 # --- At startup ----------------------------------------------------------------
 
@@ -82,6 +80,10 @@ def broker_positions(client) -> dict[str, int] | None:
 
 
 async def resolve_orders(clients: dict, context: str) -> None:
+    await orders.replay_journal()
+    for intent in await orders.store.expired():
+        # A day order can't outlive its day.
+        await orders.learn(intent, orders.RESOLVED, message="expired with its trading day")
     intents = await orders.store.unfinished()
     # Exits first: whether an entry still needs protecting depends on them.
     for intent in sorted(intents, key=lambda i: i.purpose == orders.ENTRY):
@@ -126,7 +128,7 @@ async def _still_unfinished(intent) -> bool:
 
 def _is_linked(intent, position) -> bool:
     """A working stop-loss its position knows about: all is well."""
-    return (intent.purpose == orders.STOP_LOSS and intent.status == orders.PLACED
+    return (intent.purpose == orders.STOP_LOSS and intent.status == orders.ACCEPTED
             and position is not None and position.sl_order_id == intent.order_id)
 
 
@@ -155,8 +157,10 @@ async def _resolve_exit(intent, client, context: str) -> None:
             found = orders.find(client, intent.tag)
             price = found["price"] if isinstance(found, dict) and found["filled"] else None
             await _close_live_position(client, position, "RECOVERED", price, session)
-            if intent.purpose == orders.CLOSE and not settled:
-                await orders.store.mark(intent.tag, orders.DONE, message="position is closed")
+            if not settled:
+                # It may still be on its way, with nothing left to close.
+                await _alert(intent, context, "FYERS doesn't show it, though its position "
+                                              "is closed")
             return
         if not settled:
             await _alert(intent, context, "FYERS doesn't show it")
@@ -165,11 +169,14 @@ async def _resolve_exit(intent, client, context: str) -> None:
 
 
 async def _cancel_leftover_stop(client, intent, net) -> None:
-    """A working stop-loss with nothing to protect could open a position."""
+    """A working stop-loss with nothing to protect could open a position.
+
+    ``net`` is 0 only if FYERS says so; None if it doesn't list the symbol.
+    """
     if intent.purpose != orders.STOP_LOSS or net != 0:
         return
     entry = await orders.store.get(intent.parent_tag) if intent.parent_tag else None
-    if entry is not None and entry.status in (orders.PENDING, orders.UNKNOWN):
+    if entry is not None and entry.status in orders.ACTIVE:
         return
     found = orders.find(client, intent.tag)
     if isinstance(found, dict) and found["status"] in orders.ORDER_LIVE:
@@ -183,13 +190,8 @@ async def _restore_stop(client, position, net) -> None:
     if position.sl_order_id or not net or (net > 0) != (position.direction == "LONG"):
         return
     for other in await orders.store.unfinished(position.account_id, position.symbol):
-        if other.purpose == orders.ENTRY or not other.was_sent:
-            continue
-        found = orders.find(client, other.tag)
-        if found == orders.UNREADABLE or other.purpose == orders.STOP_LOSS:
-            return      # there may be one already
-        if isinstance(found, dict) and found["status"] in orders.ORDER_LIVE:
-            return      # a close is working; with a stop it could sell twice
+        if other.purpose != orders.ENTRY:
+            return      # there may be one already, or a close that would sell twice
     await _replace_protective_sl(client, position)
 
 
@@ -202,48 +204,51 @@ async def settle_exit(client, intent, position, session) -> bool:
     if _is_linked(intent, position):
         return True
     found = orders.find(client, intent.tag)
-    if found == orders.UNREADABLE:
+    if not isinstance(found, dict):
+        if orders.never_sent(intent):
+            await orders.learn(intent, orders.CANCELLED, message="never sent", session=session)
+            return True
+        # Not in the books, or they can't be read: either way, not known.
+        if intent.status in (orders.CREATED, orders.SENDING):
+            await orders.learn(intent, orders.UNKNOWN, session=session)
         return False
-    if found == orders.ABSENT:
-        if orders.never_sent(intent) and intent.age >= MIN_AGE_TO_WRITE_OFF:
-            await orders.store.mark(intent.tag, orders.NOT_PLACED, session=session)
-        return orders.never_sent(intent)
 
     async def mark(status):
-        await orders.store.mark(intent.tag, status, found["id"], session=session)
+        await orders.learn(intent, status, found["id"], found["message"], session)
 
     if found["status"] in orders.ORDER_DEAD and not found["filled"]:
         if position is not None and position.sl_order_id == found["id"]:
             position.sl_order_id = None
-        await mark(orders.REJECTED if intent.status != orders.PLACED else orders.DONE)
+        await mark(orders.REJECTED)     # (or cancelled, if it had been accepted)
         return True
 
     if found["status"] in orders.ORDER_LIVE:
         if position is not None and position.sl_order_id not in (None, found["id"]):
             # Two exit orders could sell twice. Cancelling one can't hurt.
             logger.error("%s has two exit orders; cancelling %s", intent.symbol, found["id"])
+            await mark(orders.ACCEPTED)
             await client.cancel_order(found["id"])
             return False
         if position is not None:
             position.sl_order_id = found["id"]
-        await mark(orders.PLACED)
+        await mark(orders.ACCEPTED)
         return True
 
     # It filled.
     if position is None:
-        await mark(orders.DONE)
+        await mark(orders.FILLED)
     elif found["filled"] >= position.quantity:
         if position.sl_order_id in (None, found["id"]):
             position.sl_order_id = found["id"]      # the close books it from here
-            await mark(orders.PLACED)
+            await mark(orders.ACCEPTED)
         else:
-            await mark(orders.DONE)
+            await mark(orders.FILLED)
     else:
         from backend.api.routes.paper_trading import _book_partial_exit
         _book_partial_exit(position, found["filled"], found["price"])
         if position.sl_order_id == found["id"]:
             position.sl_order_id = None
-        await mark(orders.DONE)
+        await mark(orders.FILLED)
     return True
 
 
@@ -253,7 +258,7 @@ async def settle_position_exits(client, position, session) -> bool:
     for intent in await orders.store.unfinished(position.account_id, position.symbol):
         # (The standing exit order is accounted for by the close itself.)
         if intent.purpose != orders.ENTRY and not (
-                intent.status == orders.PLACED and intent.order_id == position.sl_order_id):
+                intent.status == orders.ACCEPTED and intent.order_id == position.sl_order_id):
             settled = await settle_exit(client, intent, position, session) and settled
     return settled
 
@@ -265,7 +270,7 @@ async def _resolve_entry(intent, client, context: str) -> None:
         if not await _still_unfinished(intent):
             return
         if await _open_position(session, intent) is not None:
-            await orders.store.mark(intent.tag, orders.DONE)
+            await orders.learn(intent, orders.FILLED)
             return
 
         known = {f.name for f in fields(LiveTradeRequest)}
@@ -278,28 +283,29 @@ async def _resolve_entry(intent, client, context: str) -> None:
             # The books don't list it (yet), but the position is there.
             found = {"id": intent.order_id or "", "status": 2, "message": "",
                      "filled": min(abs(net), request["quantity"]), "price": 0.0}
-        if found == orders.UNREADABLE:
-            await _alert(intent, context, "the order book can't be read")
-            return
-        if found == orders.ABSENT:
+        if not isinstance(found, dict):
             if orders.never_sent(intent):
-                if intent.age >= MIN_AGE_TO_WRITE_OFF:
-                    await orders.store.mark(intent.tag, orders.NOT_PLACED)
-            else:
-                await _alert(intent, context, "FYERS doesn't show it")
+                await orders.learn(intent, orders.CANCELLED, message="never sent")
+                return
+            if intent.status in (orders.CREATED, orders.SENDING):
+                await orders.learn(intent, orders.UNKNOWN)
+            await _alert(intent, context, "FYERS doesn't show it" if found == orders.ABSENT
+                         else "the order book can't be read")
             return
         if found["status"] in orders.ORDER_LIVE:
+            await orders.learn(intent, orders.ACCEPTED, found["id"])
             return      # not filled yet: look again in 20 seconds
         if not found["filled"]:
-            await orders.store.mark(intent.tag, orders.REJECTED, found["id"], found["message"])
+            await orders.learn(intent, orders.REJECTED, found["id"], found["message"])
             return
+        await orders.learn(intent, orders.ACCEPTED, found["id"])
 
         # It filled. Is the position still there?
         if net is None:
-            await _alert(intent, context, "the broker's positions can't be read")
+            await _alert(intent, context, "it filled, but FYERS doesn't list the position")
             return
         if net * sign <= 0:
-            await orders.store.mark(intent.tag, orders.DONE)
+            await orders.note(intent.tag, orders.FILLED)
             await send_critical_alert(
                 f"order-unresolved:{intent.tag}:flat",
                 f"{context}: entry in {intent.symbol} (account {intent.account_id}) did fill, "
@@ -308,7 +314,7 @@ async def _resolve_entry(intent, client, context: str) -> None:
 
         # An emergency exit already on its way is left to finish.
         leaving = await orders.store.last_child(intent.tag, orders.CLOSE)
-        if leaving is not None and leaving.was_sent:
+        if leaving is not None and leaving.may_exist:
             state = orders.find(client, leaving.tag)
             if not isinstance(state, dict) or state["status"] not in orders.ORDER_DEAD:
                 await _alert(intent, context, "its emergency exit hasn't completed")
@@ -318,7 +324,7 @@ async def _resolve_entry(intent, client, context: str) -> None:
         request["quantity"] = min(found["filled"], abs(net))
         sl_order_id, place_stop = None, True
         stop = await orders.store.last_child(intent.tag, orders.STOP_LOSS)
-        if stop is not None and stop.was_sent:
+        if stop is not None and stop.may_exist:
             state = orders.find(client, stop.tag)
             if not isinstance(state, dict):
                 place_stop = False
@@ -347,8 +353,8 @@ async def resolve_by_user(intent, client, arrived: bool, username: str) -> None:
     """
     if client is not None and isinstance(orders.find(client, intent.tag), dict):
         raise ValueError("FYERS does list this order, so it is being handled automatically")
-    await orders.store.mark(
-        intent.tag, orders.DONE if arrived else orders.NOT_PLACED,
+    await orders.learn(
+        intent, orders.RESOLVED,
         message=f"resolved by {username}: {'it reached FYERS' if arrived else 'never arrived'}")
     logger.warning("Order %s (%s %s) resolved by %s: arrived=%s",
                    intent.tag, intent.purpose, intent.symbol, username, arrived)
@@ -400,23 +406,30 @@ async def close_orphan(client, account_id: str, position: dict, context: str) ->
         "limitPrice": 0, "stopPrice": 0, "validity": "DAY", "disclosedQty": 0,
         "offlineOrder": False,
     }
+    tag = None
     try:
         tag = await orders.prepare(account_id, payload, orders.CLOSE)
+        with orders.in_progress(tag):
+            return await _close_orphan(client, account_id, symbol, net, payload, tag, working,
+                                       context, leave)
     except Exception as exc:
-        return await leave(f"the database could not save the order ({exc})")
+        return await leave(f"the close could not be prepared or sent ({exc})")
+    finally:
+        await orders.withdraw(tag)      # unless it was sent
+
+
+async def _close_orphan(client, account_id, symbol, net, payload, tag, working, context,
+                        leave) -> bool:
     for o in working:
         if not (await client.cancel_order(str(o.get("id")))).success:
-            await orders.release(tag)
             return await leave("its stop-loss can't be cancelled")
 
     # Again after cancelling: one of those may have just filled.
-    held = broker_positions(client)
-    now = (held or {}).get(symbol, 0)
-    if held is None or (now and (now > 0) != (net > 0)):
-        await orders.release(tag)
-        return await leave("its position can't be confirmed")
+    now = (broker_positions(client) or {}).get(symbol)
+    if now is None or (now and (now > 0) != (net > 0)):
+        return await leave("its position can't be confirmed, and its stop-loss is cancelled"
+                           if working else "its position can't be confirmed")
     if not now:
-        await orders.release(tag)
         return True
     payload["qty"] = abs(now)
     resp = await orders.send(client, account_id, payload, orders.CLOSE, tag=tag, prepared=True)

@@ -94,7 +94,42 @@ def refuse_real_settings():
 
 
 @pytest.fixture(autouse=True)
-def order_store(request, monkeypatch):
+def clean_process_state(monkeypatch, tmp_path):
+    """Every test starts like a new process: nothing left from the one before.
+
+    In particular the API's 100-requests-a-minute limiter, which counts all
+    the tests' requests as one client's and used to refuse the later ones.
+    """
+    from backend import database
+    from backend.core import kill_switch, security, tick_size
+    from backend.core.config import get_settings
+    from backend.services import (
+        account_auth_manager, critical_alert, fyers_rate_limiter, loss_limit, orders)
+
+    monkeypatch.setattr(security, "_rate_limiter", security.RateLimiter(
+        max_requests=security._rate_limiter.max_requests,
+        window_seconds=security._rate_limiter.window_seconds))
+    monkeypatch.setattr(fyers_rate_limiter, "_limiters", {})
+    monkeypatch.setattr(critical_alert, "_last_sent", {})
+    monkeypatch.setattr(loss_limit, "_marks", {})
+    monkeypatch.setattr(orders, "_sent", set())
+    monkeypatch.setattr(orders, "_in_progress", set())
+    monkeypatch.setattr(get_settings(), "order_journal_file", str(tmp_path / "journal.txt"))
+    monkeypatch.setattr(kill_switch, "_kill_switch_instance", None)
+    monkeypatch.setattr(account_auth_manager, "_account_auth_manager", None)
+    # A database engine belongs to the event loop (i.e. the test) that made it.
+    monkeypatch.setattr(database, "_engine", None)
+    monkeypatch.setattr(database, "_async_session_factory", None)
+    yield
+    if database._engine is not None:
+        database._engine.sync_engine.dispose(close=False)
+    if "backend.main" in sys.modules:
+        sys.modules["backend.main"].app.dependency_overrides.clear()
+    tick_size.set_ticks({})
+
+
+@pytest.fixture(autouse=True)
+def order_store(request, monkeypatch, clean_process_state):
     """Order tracking without a database, and without waiting."""
     from backend.services import orders
     monkeypatch.setattr(orders, "_LOOK_UP_DELAYS", (0, 0, 0))

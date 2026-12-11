@@ -34,7 +34,8 @@ def _client(close_ok=True, message="", ltp=101.0):
         "s": "ok", "d": [{"n": "NSE:IDEA-EQ", "v": {"lp": ltp}}]}
     c._fyers_model.positions.return_value = {
         "s": "ok", "netPositions": [{"symbol": "NSE:IDEA-EQ", "netQty": 4}]}
-    c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": []}
+    c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": [
+        {"id": "X1", "status": 2, "filledQty": 4, "tradedPrice": ltp}]}
     return c
 
 
@@ -167,7 +168,8 @@ class TestNoReversePosition:
     async def test_flat_at_broker_sends_no_close_order(self, world):
         c = _client()
         c.cancel_order.return_value = OrderResponse(success=False)
-        c._fyers_model.positions.return_value = {"s": "ok", "netPositions": []}
+        c._fyers_model.positions.return_value = {"s": "ok", "netPositions": [
+            {"symbol": "NSE:IDEA-EQ", "netQty": 0}]}      # listed, and closed
         pos = _position(ACCT_A)
         assert await pt._close_live_position(c, pos, "STOP_LOSS", 99.0, AsyncMock()) is True
         c.place_order.assert_not_called()
@@ -178,7 +180,8 @@ class TestNoReversePosition:
             c = _client()
             c.cancel_order.return_value = OrderResponse(success=False)
             c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": [
-                {"id": f"SL-{ACCT_A}", "filledQty": 0, "status": status}]}
+                {"id": f"SL-{ACCT_A}", "filledQty": 0, "status": status},
+                {"id": "X1", "filledQty": 4, "tradedPrice": 101.0, "status": 2}]}
             pos = _position(ACCT_A)
             assert await pt._close_live_position(c, pos, "TARGET_2R", 101.0, AsyncMock()) is True
             c.place_order.assert_awaited_once()
@@ -217,6 +220,8 @@ class TestCloseOrderFill:
         # Retry: X1 cancels with 1 filled, so 3 are left.
         c._fyers_model.positions.return_value["netPositions"][0]["netQty"] = 3
         c.place_order.return_value = OrderResponse(order_id="X2", success=True)
+        c._fyers_model.orderbook.return_value["orderBook"].append(
+            {"id": "X2", "filledQty": 3, "tradedPrice": 101.0, "status": 2})
         assert await pt._close_live_position(c, pos, "X", 101.0, AsyncMock()) is True
         c.cancel_order.assert_awaited_with("X1")
         assert c.place_order.call_args.args[0]["qty"] == 3
