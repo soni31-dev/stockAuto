@@ -17,10 +17,10 @@ Checks (short-circuit on first failure):
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, time as dt_time, timedelta, timezone
 
-from backend.core.config import get_settings
+from backend.core.trading_settings import DEFAULT_CONFIDENCE_THRESHOLD
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +37,8 @@ class PreflightConfig:
     """Tunable live-trading guardrails. Loaded from system_config."""
 
     enabled: bool = False                          # MUST be true for any live trade
-    # Never below the global MIN_CONFIDENCE; live may be set stricter.
-    min_confidence: int = field(default_factory=lambda: get_settings().min_confidence)
+    # The scan replaces these four with the account's LIVE trading settings.
+    min_confidence: int = DEFAULT_CONFIDENCE_THRESHOLD
     max_position_value: float = 50_000.0           # ₹50K per trade — start tiny
     daily_loss_cap: float = 5_000.0                # halt after ₹5K real loss in a day
     capital: float = 500_000.0                     # for sizing reference
@@ -87,12 +87,6 @@ async def load_preflight_config(session) -> PreflightConfig:
 
     def _b(k, d):
         v = params.get(k);  return str(v).strip().lower() in ("true","1","yes") if v is not None else d
-    def _f(k, d):
-        try: return float(params[k]) if k in params else d
-        except (ValueError, TypeError): return d
-    def _i(k, d):
-        try: return int(params[k]) if k in params else d
-        except (ValueError, TypeError): return d
     def _t(k, d):
         try:
             v = params.get(k)
@@ -103,13 +97,6 @@ async def load_preflight_config(session) -> PreflightConfig:
 
     return PreflightConfig(
         enabled=_b("live_trading_enabled", False),
-        min_confidence=max(
-            get_settings().min_confidence,
-            _i("live_min_confidence", get_settings().min_confidence),
-        ),
-        max_position_value=_f("live_max_position_value", 50_000.0),
-        daily_loss_cap=_f("live_daily_loss_cap", 5_000.0),
-        capital=_f("live_capital", 500_000.0),
         entry_start=_t("live_entry_start", LIVE_DEFAULT_ENTRY_START),
         entry_end=_t("live_entry_end", LIVE_DEFAULT_ENTRY_END),
     )

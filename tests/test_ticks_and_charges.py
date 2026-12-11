@@ -143,12 +143,35 @@ class TestCharges:
         assert intraday_costs(500, 510, 100, "LONG", rates).charges == D("17.35")
 
 
-def test_net_pnl_fields():
-    from backend.api.routes.paper_trading import _net_pnl_fields
-    p = SimpleNamespace(status="CLOSED", exit_price=510.0, entry_price=500.0,
-                        quantity=100, direction="LONG", pnl=1000.0)
-    f = _net_pnl_fields(p)
-    assert f["gross_pnl"] == 1000.0
-    assert f["net_pnl"] == round(1000.0 - f["charges"] - f["slippage_cost"], 2) < 1000.0
-    p.status = "OPEN"
-    assert _net_pnl_fields(p)["net_pnl"] is None
+def test_closed_trades_record_charges_and_net_pnl():
+    from backend.core.charges import record_closed_trade_costs
+    p = SimpleNamespace(status="OPEN", exit_price=None, entry_price=500.0, quantity=100,
+                        direction="LONG", pnl=1000.0, charges=None, net_pnl=None)
+    record_closed_trade_costs(p)
+    assert p.charges is None
+    p.status, p.exit_price = "CLOSED", 510.0
+    record_closed_trade_costs(p)
+    assert (p.charges, p.net_pnl) == (53.64, 946.36)
+
+
+class TestMissingSymbols:
+    async def test_warns_about_each_one(self, caplog):
+        from backend.services.stock_universe import EXPANDED_UNIVERSE
+        listed = dict.fromkeys(EXPANDED_UNIVERSE, D("0.05"))
+        del listed["NSE:SBIN-EQ"]
+        missing = await symbol_master.warn_missing_symbols(listed)
+        assert missing == ["NSE:SBIN-EQ"]
+        assert "NSE:SBIN-EQ is not in the FYERS symbol master" in caplog.text
+
+    async def test_runs_on_every_load(self, monkeypatch, caplog):
+        async def ok():
+            return MASTER
+        monkeypatch.setattr(symbol_master, "_download", ok)
+        monkeypatch.setattr(symbol_master, "_MIN_SYMBOLS", 3)
+        assert await symbol_master.load_symbol_master()
+        assert "NSE:TCS-EQ is not in the FYERS symbol master" in caplog.text
+
+    def test_dead_symbols_replaced(self):
+        from backend.services.stock_universe import EXPANDED_UNIVERSE
+        assert not {"NSE:TATAMOTORS-EQ", "NSE:LTIM-EQ"} & set(EXPANDED_UNIVERSE)
+        assert {"NSE:TMPV-EQ", "NSE:TMCV-EQ", "NSE:LTM-EQ"} <= set(EXPANDED_UNIVERSE)

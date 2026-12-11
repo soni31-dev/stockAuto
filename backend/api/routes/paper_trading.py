@@ -6,7 +6,7 @@ Story 17.1 & 17.2: Paper Trading Mode and Performance Tracking
 import asyncio
 import functools
 import logging
-import math
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
@@ -26,11 +26,6 @@ from backend.core.live_executor import LiveTradeRequest, execute_live_trade
 from backend.core.live_preflight import evaluate_preflight, load_preflight_config
 from backend.core.market_calendar import is_trading_day
 from backend.core.obi_service import get_obi_service
-from backend.core.config import get_settings
-from backend.core.daily_drawdown import (
-    evaluate_drawdown,
-    fetch_today_pnl,
-)
 from backend.core.event_gate import evaluate_events, EventGateConfig
 from backend.core.mtf_confirmation import check_mtf_confirmation
 from backend.core.performance_tracker import evaluate_success_criteria
@@ -42,8 +37,9 @@ from backend.core.sector_flow import (
 )
 from backend.core.sector_limits import check_sector_limits
 from backend.core.smart_time_stop import evaluate_smart_time_stop
-from backend.core.charges import intraday_costs
-from backend.core.tick_size import round_stop
+from backend.core.tick_size import round_stop, round_to_tick
+from backend.core.trade_gate import CHARGES, LIMITS, TARGET_R, Skip, plan_trade
+from backend.core.trading_settings import LIVE, PAPER, TradingSettings
 from backend.core.symbol_cooldown import (
     evaluate_cooldown,
     fetch_last_big_loss,
@@ -59,6 +55,9 @@ from backend.database import get_async_session
 from backend.models.paper_position import PaperPosition
 from backend.models.position import Position
 from backend.services.critical_alert import send_critical_alert
+from backend.services.trading_account import (
+    SettingsUnavailable, load_settings, load_state, open_positions,
+)
 from backend.services.paper_trading import (
     get_open_paper_positions,
     get_paper_trading_summary,
@@ -105,60 +104,17 @@ BANNED_SYMBOLS: frozenset[str] = frozenset({
     "NSE:BAJFINANCE-EQ", #  36 trades · WR 0% · net -₹1,674
 })
 
-# Minimum invested value per trade — below this, ₹54 broker cost kills profit.
-# The ≥₹30K bucket is the ONLY one with positive net P&L (53.6% WR, +₹9,604).
-MIN_POSITION_VALUE: float = 30_000.0
-
-
-class PaperCapitalUnavailable(RuntimeError):
-    """paper_capital is missing, unusable, or can't be read."""
-
-
-async def _load_paper_capital(db) -> float:
-    """paper_capital from system_config. Alerts and raises if unavailable.
-
-    There is deliberately no default: a guessed capital sizes every trade
-    wrongly (the old ₹1L fallback made every trade smaller than
-    MIN_POSITION_VALUE, so it silently stopped all trading).
-    """
-    raw = None
-    try:
-        raw = (await db.execute(
-            text("SELECT parameter_value FROM system_config WHERE parameter_name = 'paper_capital'")
-        )).scalar()
-        if raw is None:
-            raise ValueError("no paper_capital row in system_config")
-        capital = float(raw)
-        if not (math.isfinite(capital) and capital > 0):
-            raise ValueError(f"paper_capital is {raw!r}")
-        return capital
-    except Exception as exc:
-        await send_critical_alert(
-            "paper-capital",
-            f"paper_capital could not be loaded ({exc}). No new trades will be "
-            f"opened until it is fixed in system_config.",
-        )
-        raise PaperCapitalUnavailable(str(exc)) from exc
-
-
-async def _paper_capital_or_503(db) -> float:
-    try:
-        return await _load_paper_capital(db)
-    except PaperCapitalUnavailable as exc:
-        raise HTTPException(status_code=503, detail=f"paper_capital unavailable: {exc}")
-
-
 def _net_pnl_fields(p: PaperPosition) -> dict:
-    """Costs and net P&L of a paper trade. ``pnl`` itself stays gross."""
-    if p.status != "CLOSED" or p.exit_price is None or p.pnl is None:
-        return {"gross_pnl": p.pnl, "charges": None, "slippage_cost": None, "net_pnl": None}
-    costs = intraday_costs(p.entry_price, p.exit_price, p.quantity, p.direction)
-    return {
-        "gross_pnl": p.pnl,
-        "charges": float(costs.charges),
-        "slippage_cost": float(costs.slippage),
-        "net_pnl": round(p.pnl - float(costs.total), 2),
-    }
+    """A paper trade's P&L before and after charges (None while open)."""
+    return {"gross_pnl": p.pnl, "charges": p.charges, "net_pnl": p.net_pnl}
+
+
+async def _paper_capital(db) -> float | None:
+    """Total capital over all accounts' PAPER settings; None if none is set."""
+    total = (await db.execute(text(
+        "SELECT SUM(total_capital) FROM trading_settings WHERE mode = 'PAPER'"
+    ))).scalar()
+    return float(total) if total is not None else None
 
 
 @router.get("/positions")
@@ -245,8 +201,7 @@ async def paper_trading_by_day(
     Powers the 'view by date' filter on the Paper Trading page.
     Each row: { date, trades, wins, losses, day_pnl, cumulative_pnl, pct_of_capital }
     """
-    PAPER_CAPITAL = await _paper_capital_or_503(db)
-    from sqlalchemy import text
+    capital = await _paper_capital(db)
 
     where_clauses = ["status = 'CLOSED'", "exit_time IS NOT NULL"]
     params: dict = {}
@@ -265,9 +220,11 @@ async def paper_trading_by_day(
         SELECT
             (exit_time AT TIME ZONE 'Asia/Kolkata')::date AS day,
             COUNT(*) AS trades,
-            COUNT(*) FILTER (WHERE pnl > 0) AS wins,
-            COUNT(*) FILTER (WHERE pnl < 0) AS losses,
-            ROUND(SUM(pnl)::numeric, 2) AS day_pnl
+            COUNT(*) FILTER (WHERE COALESCE(net_pnl, pnl) > 0) AS wins,
+            COUNT(*) FILTER (WHERE COALESCE(net_pnl, pnl) < 0) AS losses,
+            ROUND(SUM(pnl)::numeric, 2) AS gross_pnl,
+            ROUND(SUM(COALESCE(charges, 0))::numeric, 2) AS charges,
+            ROUND(SUM(COALESCE(net_pnl, pnl))::numeric, 2) AS day_pnl
         FROM paper_positions
         WHERE {where_sql}
         GROUP BY day
@@ -286,17 +243,19 @@ async def paper_trading_by_day(
             "trades": int(r.trades),
             "wins": int(r.wins),
             "losses": int(r.losses),
-            "day_pnl": round(day_pnl, 2),
+            "gross_pnl": float(r.gross_pnl or 0),
+            "charges": float(r.charges or 0),
+            "day_pnl": round(day_pnl, 2),          # net of charges
             "cumulative_pnl": round(cumulative, 2),
-            "pct_of_capital": round(day_pnl / PAPER_CAPITAL * 100, 3),
+            "pct_of_capital": round(day_pnl / capital * 100, 3) if capital else None,
         })
 
     return {
         "days": days,
         "count": len(days),
         "total_pnl": round(cumulative, 2),
-        "ending_balance": round(PAPER_CAPITAL + cumulative, 2),
-        "paper_capital": PAPER_CAPITAL,
+        "ending_balance": round(capital + cumulative, 2) if capital else None,
+        "paper_capital": capital,
     }
 
 
@@ -320,15 +279,21 @@ async def paper_trading_summary(
 
     winners = await db.execute(
         select(func.count()).select_from(PaperPosition).where(
-            PaperPosition.status == "CLOSED", PaperPosition.pnl > 0
+            PaperPosition.status == "CLOSED",
+            func.coalesce(PaperPosition.net_pnl, PaperPosition.pnl) > 0
         )
     )
     winner_count = winners.scalar() or 0
 
-    total_pnl = await db.execute(
-        select(func.coalesce(func.sum(PaperPosition.pnl), 0)).where(PaperPosition.status == "CLOSED")
-    )
-    pnl_sum = float(total_pnl.scalar() or 0)
+    totals = (await db.execute(
+        select(
+            func.coalesce(func.sum(PaperPosition.pnl), 0),
+            func.coalesce(func.sum(PaperPosition.charges), 0),
+            func.coalesce(func.sum(
+                func.coalesce(PaperPosition.net_pnl, PaperPosition.pnl)), 0),
+        ).where(PaperPosition.status == "CLOSED")
+    )).one()
+    gross_sum, charges_sum, pnl_sum = (float(v) for v in totals)
 
     win_rate = (winner_count / closed_count * 100) if closed_count > 0 else 0.0
 
@@ -339,15 +304,7 @@ async def paper_trading_summary(
     )
     total_invested = float(invested_result.scalar() or 0)
 
-    PAPER_CAPITAL = await _paper_capital_or_503(db)
-
-    closed_rows = (await db.execute(
-        select(PaperPosition).where(PaperPosition.status == "CLOSED")
-    )).scalars().all()
-    costs = sum(
-        f["charges"] + f["slippage_cost"]
-        for f in map(_net_pnl_fields, closed_rows) if f["net_pnl"] is not None
-    )
+    capital = await _paper_capital(db)
 
     return {
         "total_trades": total_count,
@@ -355,14 +312,14 @@ async def paper_trading_summary(
         "closed_trades": closed_count,
         "winning_trades": winner_count,
         "losing_trades": closed_count - winner_count,
-        "total_pnl": round(pnl_sum, 2),          # gross
-        "total_costs": round(costs, 2),          # charges + slippage
-        "total_net_pnl": round(pnl_sum - costs, 2),
+        "gross_pnl": round(gross_sum, 2),
+        "total_charges": round(charges_sum, 2),
+        "total_pnl": round(pnl_sum, 2),          # net of charges
         "win_rate": round(win_rate, 1),
         "avg_pnl": round(pnl_sum / closed_count, 2) if closed_count > 0 else 0.0,
-        "paper_capital": PAPER_CAPITAL,
+        "paper_capital": capital,
         "capital_invested": round(total_invested, 2),
-        "capital_available": round(PAPER_CAPITAL - total_invested, 2),
+        "capital_available": round(capital - total_invested, 2) if capital else None,
     }
 
 
@@ -388,7 +345,7 @@ async def success_criteria_report(
 
     trades = [
         {
-            "pnl": p.pnl or 0,
+            "pnl": (p.net_pnl if p.net_pnl is not None else p.pnl) or 0,
             "entry_time": p.entry_time,
             "entry_price": p.entry_price,
             "stop_loss": p.stop_loss,
@@ -551,11 +508,6 @@ def _get_fyers_client():
     return None
 
 
-def _get_data_account_id() -> str | None:
-    """Account whose client ``_get_fyers_client`` returns."""
-    return next(iter(_get_all_fyers_clients()), None)
-
-
 def _get_all_fyers_clients() -> dict:
     """Return {account_id: FyersAuthManager} for every authenticated account.
 
@@ -608,6 +560,40 @@ async def _alert_unmanaged_live_positions(context: str) -> None:
         logger.error("%s: could not check for unmanaged live positions: %s", context, exc)
 
 
+# Held by everything that manages or closes positions (scan, square-off, loss
+# limit, kill switch), so two of them can't act on the same position at once.
+_position_lock = asyncio.Lock()
+
+
+async def close_paper_positions(
+    reason: str, account_id: str | None = None,
+) -> tuple[int, int]:
+    """Close open paper positions (all, or one account's) at the live price."""
+    query = select(PaperPosition).where(PaperPosition.status == "OPEN")
+    if account_id is not None:
+        query = query.where(PaperPosition.owner_account_id == account_id)
+
+    closed = 0
+    async with _position_lock, get_async_session() as session:
+        rows = (await session.execute(query)).scalars().all()
+        client = _get_fyers_client()
+        ltps = _batch_ltps(client, [p.symbol for p in rows]) if client and rows else {}
+        for pos in rows:
+            try:
+                price = ltps.get(pos.symbol) or pos.current_price or pos.entry_price
+                sign = 1 if pos.direction == "LONG" else -1
+                pos.status = "CLOSED"
+                pos.exit_price = pos.current_price = price
+                pos.exit_time = datetime.now(IST)
+                pos.exit_reason = reason
+                pos.pnl = round(sign * (price - pos.entry_price) * pos.quantity, 2)
+                closed += 1
+            except Exception as exc:
+                logger.warning("%s: closing paper %s failed: %s", reason, pos.symbol, exc)
+        await session.commit()
+    return closed, len(rows)
+
+
 async def close_live_positions(reason: str, account_id: str | None = None) -> tuple[int, int]:
     """Close open live positions, each through its own account's client.
 
@@ -620,7 +606,7 @@ async def close_live_positions(reason: str, account_id: str | None = None) -> tu
         query = query.where(Position.account_id == account_id)
 
     closed = 0
-    async with get_async_session() as session:
+    async with _position_lock, get_async_session() as session:
         positions = (await session.execute(query)).scalars().all()
         for position in positions:
             try:
@@ -1251,11 +1237,215 @@ async def _claim_signal(
         return False
 
 
+@dataclass
+class _Book:
+    """One account's side of a scan."""
+
+    account_id: str
+    settings: TradingSettings
+    manager: object                 # FyersAuthManager
+    open: list[dict] = field(default_factory=list)   # {"symbol", "direction"}
+
+    def holds(self, symbol: str) -> bool:
+        return any(p["symbol"] == symbol for p in self.open)
+
+
+async def _load_books(mode: str, clients: dict, scan_result: dict) -> dict[str, _Book]:
+    """The accounts allowed to open trades this scan.
+
+    An account without valid settings is left out, with an alert; its open
+    positions are still managed.
+    """
+    books = {}
+    for account_id, manager in clients.items():
+        try:
+            async with get_async_session() as session:
+                settings = await load_settings(session, account_id, mode)
+                held = await open_positions(session, account_id, mode)
+            books[account_id] = _Book(account_id, settings, manager, held)
+        except Exception as exc:
+            if not isinstance(exc, SettingsUnavailable):
+                exc = SettingsUnavailable(f"account {account_id}: {exc}")
+            scan_result["errors"].append(f"settings unavailable: {str(exc)[:150]}")
+            await send_critical_alert(
+                f"settings:{account_id}:{mode}",
+                f"No new trades will be opened — {exc}. Set them on the Trading "
+                f"Settings page.",
+            )
+    return books
+
+
+async def _place_trade(
+    mode: str, books: dict[str, _Book], scan_result: dict, *,
+    symbol: str, timeframe: str, direction: str, pattern: str, candle_time,
+    stop, price: float, confidence: float, size_multiplier: float,
+    sector_config, live_config,
+) -> bool:
+    """Offer one candidate to every account; True if any of them traded it."""
+    from backend.services.loss_limit import recent_marks, refresh_marks
+
+    funnel = scan_result["funnel"]
+    label = f"{symbol} {pattern}({timeframe})"
+    stop = round_stop(symbol, stop, direction)
+    placed = False
+
+    def skip(code: str, reason: str) -> None:
+        scan_result["trades_skipped"] += 1
+        scan_result["skipped_reasons"].append(f"{label}: {reason}")
+        scan_result["trade_skips"][code] = scan_result["trade_skips"].get(code, 0) + 1
+        logger.info("%s (%s %s): %s", label, mode, book.account_id, reason)
+
+    for book in books.values():
+        if book.holds(symbol):
+            continue
+        if sector_config.enabled:
+            sector = check_sector_limits(
+                candidate_symbol=symbol, candidate_direction=direction,
+                open_positions=book.open, config=sector_config,
+            )
+            if not sector.allowed:
+                skip("sector", sector.reason)
+                continue
+
+        marks = recent_marks()
+        held = sorted({p["symbol"] for p in book.open})
+        if mode == LIVE and any(s not in marks for s in held):
+            marks = refresh_marks(book.manager, held)
+        async with get_async_session() as session:
+            state = await load_state(session, book.account_id, mode, marks)
+
+        plan = plan_trade(
+            book.settings, state, direction=direction, entry=price, stop=stop,
+            confidence=confidence, size_multiplier=size_multiplier,
+        )
+        rejected_at = plan.stage if isinstance(plan, Skip) else None
+        if rejected_at != LIMITS:
+            funnel["after_limits"] += 1
+            if rejected_at != CHARGES:
+                funnel["after_charge_filter"] += 1
+        if rejected_at:
+            skip(plan.code, f"SKIPPED: {plan.reason}")
+            continue
+        funnel["after_loss_limit"] += 1
+
+        args = (book, scan_result, plan, symbol, timeframe, direction, pattern,
+                candle_time, confidence, skip)
+        if mode == LIVE:
+            ok = await _place_live(*args, live_config)
+        else:
+            ok = await _place_paper(*args)
+        if ok:
+            placed = True
+            book.open.append({"symbol": symbol, "direction": direction})
+
+    if placed:
+        scan_result["trades_opened"] += 1
+    return placed
+
+
+async def _place_paper(
+    book, scan_result, plan, symbol, timeframe, direction, pattern, candle_time,
+    confidence, skip,
+) -> bool:
+    if not await _claim_signal(
+        f"PAPER:{book.account_id}", symbol, timeframe, pattern, direction, candle_time,
+    ):
+        skip("duplicate", "duplicate signal")
+        return False
+    async with get_async_session() as session:
+        session.add(PaperPosition(
+            owner_account_id=book.account_id,
+            symbol=symbol,
+            timeframe=timeframe,
+            direction=direction,
+            quantity=plan.quantity,
+            entry_price=float(plan.entry),
+            current_price=float(plan.entry),
+            stop_loss=float(plan.stop),
+            target_price=float(round_to_tick(symbol, plan.target)),
+            confidence_score=float(confidence),
+            pattern_name=f"{pattern} ({timeframe})",
+            status="OPEN",
+            pnl=0.0,
+            pnl_percent=0.0,
+            slippage_applied=0.05,
+        ))
+        await session.commit()
+    logger.info(
+        "Paper trade: acct=%s %s %s %s(%s) qty=%d entry=%s sl=%s target=%s conf=%s "
+        "net profit=%s net loss=%s charges=%s",
+        book.account_id, symbol, direction, pattern, timeframe, plan.quantity, plan.entry,
+        plan.stop, plan.target, confidence, plan.net_profit, plan.net_loss, plan.charges,
+    )
+    return True
+
+
+async def _place_live(
+    book, scan_result, plan, symbol, timeframe, direction, pattern, candle_time,
+    confidence, skip, live_config,
+) -> bool:
+    try:
+        from backend.core.kill_switch import get_kill_switch_manager
+        stopped = get_kill_switch_manager().is_account_stopped(book.account_id)
+    except Exception as exc:
+        logger.error("Kill switch state unreadable, not trading: %s", exc)
+        stopped = True
+
+    try:
+        async with get_async_session() as session:
+            preflight = await evaluate_preflight(
+                session,
+                account_id=book.account_id,
+                candidate_confidence=confidence,
+                candidate_position_value=float(plan.quantity * plan.entry),
+                is_account_authenticated=True,
+                is_kill_switch_active=stopped,
+                config=replace(
+                    live_config,
+                    min_confidence=book.settings.confidence_threshold,
+                    max_position_value=float(book.settings.max_capital_per_trade),
+                    daily_loss_cap=float(book.settings.daily_loss_limit),
+                    capital=float(book.settings.total_capital),
+                ),
+            )
+    except Exception as exc:
+        logger.error("Preflight error acct=%s sym=%s: %s", book.account_id, symbol, exc)
+        return False
+    if not preflight.allowed:
+        skip("preflight", preflight.reason)
+        return False
+
+    if not await _claim_signal(
+        f"LIVE:{book.account_id}", symbol, timeframe, pattern, direction, candle_time,
+    ):
+        skip("duplicate", "duplicate signal")
+        return False
+
+    request = LiveTradeRequest(
+        account_id=book.account_id, symbol=symbol, timeframe=timeframe,
+        direction=direction, quantity=plan.quantity, entry_price=float(plan.entry),
+        stop_loss_price=float(plan.stop), pattern_name=f"{pattern} ({timeframe})",
+        confidence_score=confidence,
+    )
+    async with get_async_session() as session:
+        result = await execute_live_trade(book.manager, request, session)
+    if not result.success:
+        logger.error("LIVE TRADE FAILED: acct=%s %s reason=%s",
+                     book.account_id, symbol, result.error_code)
+        return False
+    logger.warning(
+        "LIVE TRADE: acct=%s %s %s entry=%s sl=%s qty=%d oid=%s",
+        book.account_id, symbol, direction, plan.entry, plan.stop, plan.quantity,
+        result.entry_order_id,
+    )
+    return True
+
+
 # Scan stages in order. Per symbol up to "fetched"; per pattern after that.
 FUNNEL_STAGES = (
     "universe", "fetched", "patterns_raw", "patterns_unique", "after_bans",
     "after_volume", "after_regime_event", "confidence_ok", "after_mtf",
-    "after_risk", "placed",
+    "after_limits", "after_charge_filter", "after_loss_limit", "placed",
 )
 
 
@@ -1281,12 +1471,13 @@ async def _execute_paper_scan():
         # How many candidates survive each stage, in order (see _log_funnel).
         "funnel": dict.fromkeys(FUNNEL_STAGES, 0),
         "score_histogram": {},
+        # Why well-scored candidates were still not traded, by rule.
+        "trade_skips": {},
     }
     funnel = scan_result["funnel"]
 
     try:
         fyers_client = _get_fyers_client()
-        owner_account_id = _get_data_account_id()
         if not fyers_client:
             scan_result["errors"].append("No authenticated FYERS account")
             await _alert_unmanaged_live_positions("Scan")
@@ -1351,17 +1542,6 @@ async def _execute_paper_scan():
         )
 
         # --- TRADE-QUALITY FILTERS: load config + compute one-shot decisions ---
-        # Capital base for sizing, drawdown, cooldown — sourced from system_config
-        # (row paper_capital). Without it there are no new entries this scan,
-        # but open positions are still managed: stops must keep working.
-        PAPER_CAPITAL: float | None = None
-        try:
-            async with get_async_session() as pc_session:
-                PAPER_CAPITAL = await _load_paper_capital(pc_session)
-            logger.info("Paper scan using capital=₹%.0f", PAPER_CAPITAL)
-        except Exception as exc:
-            logger.critical("Scan: no new entries, paper_capital unavailable: %s", exc)
-            scan_result["errors"].append(f"paper_capital unavailable: {str(exc)[:100]}")
         tq_cfg = None
         blocklist_decisions: dict = {}
         try:
@@ -1397,26 +1577,9 @@ async def _execute_paper_scan():
         live_mode_active = bool(live_cfg and live_cfg.enabled)
         if live_mode_active:
             logger.warning("LIVE TRADING MODE ACTIVE — real broker orders will be placed")
-        # All authenticated accounts — live trades execute on each in parallel
-        all_live_clients: dict = {}
-        live_account_id_for_orders: str | None = None
-        try:
-            all_live_clients = _get_all_fyers_clients()
-            if all_live_clients:
-                live_account_id_for_orders = next(iter(all_live_clients))
-                logger.info("Live clients available: %d account(s)", len(all_live_clients))
-        except Exception as exc:
-            logger.debug("Could not resolve live accounts: %s", exc)
-        # Cached kill-switch flag for the scan
-        try:
-            from backend.core.kill_switch import get_kill_switch_manager
-            ks = get_kill_switch_manager()
-            kill_switch_active = (
-                ks.is_account_stopped(live_account_id_for_orders)
-                if live_account_id_for_orders else False
-            )
-        except Exception:
-            kill_switch_active = False
+        # Every connected account trades its own book.
+        all_live_clients = _get_all_fyers_clients()
+        mode = LIVE if live_mode_active else PAPER
 
         # Time-of-day filter — early return if outside entry window
         time_check = check_entry_time(tq_cfg.time_filter, now=_now_ist())
@@ -1428,24 +1591,7 @@ async def _execute_paper_scan():
         else:
             new_entries_allowed_by_time = True
 
-        # Daily drawdown circuit breaker
-        new_entries_allowed_by_drawdown = True
-        try:
-            db_dd = get_async_session()
-            async with db_dd as dd_session:
-                today_pnl = await fetch_today_pnl(dd_session)
-            dd = evaluate_drawdown(today_pnl, PAPER_CAPITAL or 0, tq_cfg.drawdown)
-            if dd.warning:
-                logger.warning(
-                    "Daily drawdown %s: pnl=₹%.0f loss=%.2f%%",
-                    dd.reason, dd.daily_pnl, dd.loss_pct * 100,
-                )
-            if dd.blocked:
-                logger.warning("Paper scan: drawdown circuit breaker tripped (%s)", dd.reason)
-                scan_result["skipped_reasons"].append(f"drawdown: {dd.reason}")
-                new_entries_allowed_by_drawdown = False
-        except Exception as exc:
-            logger.warning("Drawdown check failed: %s", exc)
+        new_entries_allowed_by_event = True
 
         # Event-aware gate: high-impact events block; medium-impact resize.
         # Decision is made once per scan since we use scan-wide trade time.
@@ -1466,7 +1612,7 @@ async def _execute_paper_scan():
                 scan_result["skipped_reasons"].append(
                     f"event: {event_gate_decision.reason}"
                 )
-                new_entries_allowed_by_drawdown = False  # reuse global gate flag
+                new_entries_allowed_by_event = False
             elif event_gate_decision.action == "RESIZE":
                 event_size_multiplier = event_gate_decision.size_multiplier
                 logger.info("Event gate: %s — sizing × %.2f",
@@ -1474,367 +1620,353 @@ async def _execute_paper_scan():
         except Exception as exc:
             logger.warning("Event gate check failed: %s", exc)
 
-        # --- PHASE 1: Update positions — price, SL, profit targets, trailing ---
-        try:
-            db_upd = get_async_session()
-            async with db_upd as session:
-                open_positions = await session.execute(
-                    select(PaperPosition).where(PaperPosition.status == "OPEN")
-                )
-                open_pos = open_positions.scalars().all()
-                paper_ltps = _batch_ltps(fyers_client, [p.symbol for p in open_pos])
-
-                for pos in open_pos:
-                    try:
-                        ltp = paper_ltps.get(pos.symbol)
-                        if ltp is None:
-                            continue
-                        pos.current_price = ltp
-
-                        # Calculate P&L
-                        if pos.direction == "LONG":
-                            pnl_per_share = ltp - pos.entry_price
-                        else:
-                            pnl_per_share = pos.entry_price - ltp
-                        pos.pnl = round(pnl_per_share * pos.quantity, 2)
-                        if pos.entry_price > 0:
-                            pos.pnl_percent = round(pos.pnl / (pos.entry_price * pos.quantity) * 100, 2)
-
-                        # R-value calculation
-                        sl_distance = abs(pos.entry_price - pos.stop_loss)
-                        if sl_distance <= 0:
-                            sl_distance = pos.entry_price * 0.003  # fallback 0.3%
-                        current_r = pnl_per_share / sl_distance if sl_distance > 0 else 0
-
-                        # ===== EXIT CHECK 1: STOP LOSS =====
-                        sl_hit = False
-                        if pos.direction == "LONG" and ltp <= pos.stop_loss:
-                            sl_hit = True
-                        elif pos.direction == "SHORT" and ltp >= pos.stop_loss:
-                            sl_hit = True
-
-                        if sl_hit:
-                            pos.status = "CLOSED"
-                            pos.exit_time = datetime.now(IST)
-                            pos.exit_price = pos.stop_loss
-                            pos.exit_reason = "STOP_LOSS"
-                            if pos.direction == "LONG":
-                                pos.pnl = round((pos.stop_loss - pos.entry_price) * pos.quantity, 2)
-                            else:
-                                pos.pnl = round((pos.entry_price - pos.stop_loss) * pos.quantity, 2)
-                            scan_result["positions_closed"] += 1
-                            logger.info("SL HIT: %s %s P&L=%.0f (%.1fR)", pos.symbol, pos.direction, pos.pnl, current_r)
-                            continue
-
-                        # ===== EXIT CHECK 2: TARGET at 2R — close full position =====
-                        if current_r >= 2.0:
-                            pos.status = "CLOSED"
-                            pos.exit_time = datetime.now(IST)
-                            pos.exit_price = ltp
-                            pos.exit_reason = "TARGET_2R"
-                            pos.pnl = round(pnl_per_share * pos.quantity, 2)
-                            scan_result["positions_closed"] += 1
-                            logger.info("TARGET 2R: %s %s P&L=%.0f (%.1fR)", pos.symbol, pos.direction, pos.pnl, current_r)
-                            continue
-
-                        # ===== EXIT CHECK 3: PARTIAL PROFIT at 1R — close 50% =====
-                        if current_r >= 1.0 and pos.quantity > 1:
-                            # Check if we already took partial (quantity would have been reduced)
-                            # Use slippage_applied field to track if partial was taken (0.05=no, 1.0=yes)
-                            partial_taken = (pos.slippage_applied or 0) >= 0.5
-
-                            if not partial_taken:
-                                half_qty = pos.quantity // 2
-                                if half_qty > 0:
-                                    # Close half
-                                    partial_pnl = round(pnl_per_share * half_qty, 2)
-                                    pos.quantity = pos.quantity - half_qty
-                                    pos.slippage_applied = 1.0  # Mark partial taken
-
-                                    # Move SL to breakeven on remaining
-                                    pos.stop_loss = pos.entry_price
-
-                                    # Record the partial exit as a separate closed trade
-                                    partial_pos = PaperPosition(
-                                        account_id=pos.account_id,
-                                        owner_account_id=pos.owner_account_id,
-                                        symbol=pos.symbol,
-                                        timeframe=pos.timeframe,
-                                        direction=pos.direction,
-                                        quantity=half_qty,
-                                        entry_price=pos.entry_price,
-                                        current_price=ltp,
-                                        exit_price=ltp,
-                                        stop_loss=pos.entry_price,
-                                        confidence_score=pos.confidence_score,
-                                        pattern_name=pos.pattern_name,
-                                        status="CLOSED",
-                                        pnl=partial_pnl,
-                                        pnl_percent=round(pnl_per_share / pos.entry_price * 100, 2) if pos.entry_price > 0 else 0,
-                                        exit_reason="PARTIAL_1R",
-                                        exit_time=datetime.now(IST),
-                                        slippage_applied=1.0,
-                                    )
-                                    session.add(partial_pos)
-                                    scan_result["positions_closed"] += 1
-                                    logger.info("PARTIAL 1R: %s %s closed %d/%d P&L=%.0f, SL→breakeven",
-                                               pos.symbol, pos.direction, half_qty, pos.quantity + half_qty, partial_pnl)
-
-                        # ===== TRAILING SL (after 1R, trail prev candle low/high) =====
-                        # Also reuses fetched candles for SMART_TIME_STOP momentum check.
-                        recent_candles_5m: list = []
-                        if current_r >= 1.0 or tq_cfg.smart_time_stop.enabled:
-                            try:
-                                candle_data = fyers_client.history(data={
-                                    "symbol": pos.symbol, "resolution": "5",
-                                    "date_format": "1",
-                                    "range_from": str(date.today()),
-                                    "range_to": str(date.today()),
-                                    "cont_flag": "1",
-                                })
-                                recent_candles_5m = candle_data.get("candles", []) or []
-                                if recent_candles_5m and len(recent_candles_5m) >= 2 and current_r >= 1.0:
-                                    prev_candle = recent_candles_5m[-2]
-                                    if pos.direction == "LONG":
-                                        trail_sl = float(round_stop(pos.symbol, prev_candle[3], "LONG"))
-                                        if trail_sl > pos.stop_loss:
-                                            pos.stop_loss = trail_sl
-                                    else:
-                                        trail_sl = float(round_stop(pos.symbol, prev_candle[2], "SHORT"))
-                                        if trail_sl < pos.stop_loss:
-                                            pos.stop_loss = trail_sl
-                            except Exception:
-                                pass  # Trailing is best-effort
-
-                        # ===== EXIT CHECK 4: SMART TIME-STOP (momentum-confirmed dead trade) =====
-                        if (
-                            tq_cfg.smart_time_stop.enabled
-                            and recent_candles_5m
-                            and len(recent_candles_5m) >= 30
-                            and pos.entry_time is not None
-                        ):
-                            try:
-                                # candles_open: count of completed 5M candles since entry
-                                entry_ts = pos.entry_time.timestamp()
-                                candles_after_entry = [
-                                    c for c in recent_candles_5m if c[0] >= entry_ts
-                                ]
-                                candles_open_n = max(0, len(candles_after_entry) - 1)
-
-                                closes = [float(c[4]) for c in recent_candles_5m]
-
-                                # RSI gradient (last - prior)
-                                from backend.core.indicators.rsi_engine import RSICalculator
-                                from backend.core.indicators.macd_engine import MACDCalculator
-                                rsi_vals = RSICalculator().calculate_rsi(closes, 14)
-                                rsi_grad = (
-                                    rsi_vals[-1] - rsi_vals[-2]
-                                    if rsi_vals and len(rsi_vals) >= 2 else None
-                                )
-                                # MACD histogram (last value)
-                                _, _, hist = MACDCalculator().calculate_macd(closes)
-                                macd_hist = hist[-1] if hist else None
-
-                                sts_decision = evaluate_smart_time_stop(
-                                    direction=pos.direction,
-                                    entry_price=float(pos.entry_price),
-                                    current_price=float(ltp),
-                                    sl_distance=float(sl_distance),
-                                    candles_open=candles_open_n,
-                                    rsi_gradient=rsi_grad,
-                                    macd_histogram=macd_hist,
-                                    config=tq_cfg.smart_time_stop,
-                                )
-                                if sts_decision.should_exit:
-                                    pos.status = "CLOSED"
-                                    pos.exit_time = datetime.now(IST)
-                                    pos.exit_price = float(ltp)
-                                    pos.exit_reason = "SMART_TIME_STOP"
-                                    pos.pnl = round(pnl_per_share * pos.quantity, 2)
-                                    scan_result["positions_closed"] += 1
-                                    logger.info(
-                                        "SMART_TIME_STOP: %s %s P&L=%.0f (%s)",
-                                        pos.symbol, pos.direction, pos.pnl, sts_decision.reason,
-                                    )
-                                    continue
-                            except Exception as exc:
-                                logger.debug("Smart time-stop check failed for %s: %s", pos.symbol, exc)
-
-                        scan_result["positions_updated"] += 1
-
-                    except Exception as e:
-                        logger.debug("Position update failed for %s: %s", pos.symbol, e)
-
-                await session.commit()
-        except Exception as e:
-            scan_result["errors"].append(f"Position update: {str(e)[:100]}")
-
-        # --- PHASE 1B: Update live Position records — check SL, 2R target, trailing ---
-        if live_mode_active:
+        async with _position_lock:
+            # --- PHASE 1: Update positions — price, SL, profit targets, trailing ---
             try:
-                db_live_upd = get_async_session()
-                async with db_live_upd as live_session:
-                    live_pos_result = await live_session.execute(
-                        select(Position).where(Position.status == "OPEN")
+                db_upd = get_async_session()
+                async with db_upd as session:
+                    open_positions = await session.execute(
+                        select(PaperPosition).where(PaperPosition.status == "OPEN")
                     )
-                    live_open_pos = live_pos_result.scalars().all()
+                    open_pos = open_positions.scalars().all()
+                    paper_ltps = _batch_ltps(fyers_client, [p.symbol for p in open_pos])
 
-                    for lpos in live_open_pos:
+                    for pos in open_pos:
                         try:
-                            live_fyers = await _own_account_client(
-                                lpos, all_live_clients, "Live monitoring"
-                            )
-                            if live_fyers is None:
+                            ltp = paper_ltps.get(pos.symbol)
+                            if ltp is None:
                                 continue
+                            pos.current_price = ltp
 
-                            quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
-                            if quote.get("s") != "ok" or not quote.get("d"):
-                                continue
-
-                            ltp = float(quote["d"][0]["v"]["lp"])
-                            entry = float(lpos.entry_price)
-                            sl = float(lpos.sl_price)
-
-                            if lpos.direction == "LONG":
-                                pnl_per_share = ltp - entry
+                            # Calculate P&L
+                            if pos.direction == "LONG":
+                                pnl_per_share = ltp - pos.entry_price
                             else:
-                                pnl_per_share = entry - ltp
+                                pnl_per_share = pos.entry_price - ltp
+                            pos.pnl = round(pnl_per_share * pos.quantity, 2)
+                            if pos.entry_price > 0:
+                                pos.pnl_percent = round(pos.pnl / (pos.entry_price * pos.quantity) * 100, 2)
 
-                            sl_distance = abs(entry - sl)
+                            # R-value calculation
+                            # R is fixed at entry: the target set then, not the stop,
+                            # which trails. (Older rows have no target.)
+                            if pos.target_price:
+                                sl_distance = abs(pos.target_price - pos.entry_price) / TARGET_R
+                            else:
+                                sl_distance = abs(pos.entry_price - pos.stop_loss)
                             if sl_distance <= 0:
-                                sl_distance = entry * 0.003
+                                sl_distance = pos.entry_price * 0.003  # fallback 0.3%
                             current_r = pnl_per_share / sl_distance if sl_distance > 0 else 0
 
-                            # EXIT CHECK 1: STOP LOSS
-                            sl_hit = (
-                                (lpos.direction == "LONG" and ltp <= sl)
-                                or (lpos.direction == "SHORT" and ltp >= sl)
-                            )
+                            # ===== EXIT CHECK 1: STOP LOSS =====
+                            sl_hit = False
+                            if pos.direction == "LONG" and ltp <= pos.stop_loss:
+                                sl_hit = True
+                            elif pos.direction == "SHORT" and ltp >= pos.stop_loss:
+                                sl_hit = True
+
                             if sl_hit:
-                                if not await _close_live_position(
-                                    live_fyers, lpos, "STOP_LOSS", sl, live_session
-                                ):
-                                    continue  # still open (SL restored); retry next scan
+                                pos.status = "CLOSED"
+                                pos.exit_time = datetime.now(IST)
+                                pos.exit_price = pos.stop_loss
+                                pos.exit_reason = "STOP_LOSS"
+                                if pos.direction == "LONG":
+                                    pos.pnl = round((pos.stop_loss - pos.entry_price) * pos.quantity, 2)
+                                else:
+                                    pos.pnl = round((pos.entry_price - pos.stop_loss) * pos.quantity, 2)
                                 scan_result["positions_closed"] += 1
-                                logger.warning(
-                                    "LIVE SL HIT: %s %s ltp=%.2f sl=%.2f",
-                                    lpos.symbol, lpos.direction, ltp, sl,
-                                )
+                                logger.info("SL HIT: %s %s P&L=%.0f (%.1fR)", pos.symbol, pos.direction, pos.pnl, current_r)
                                 continue
 
-                            # EXIT CHECK 2: TARGET at 2R
-                            if current_r >= 2.0:
-                                if not await _close_live_position(
-                                    live_fyers, lpos, "TARGET_2R", ltp, live_session
-                                ):
-                                    continue  # still open (SL restored); retry next scan
+                            # ===== EXIT CHECK 2: TARGET at 2R — close full position =====
+                            if current_r >= TARGET_R - 1e-9:
+                                pos.status = "CLOSED"
+                                pos.exit_time = datetime.now(IST)
+                                pos.exit_price = ltp
+                                pos.exit_reason = "TARGET_2R"
+                                pos.pnl = round(pnl_per_share * pos.quantity, 2)
                                 scan_result["positions_closed"] += 1
-                                logger.warning(
-                                    "LIVE TARGET 2R: %s %s ltp=%.2f R=%.1f",
-                                    lpos.symbol, lpos.direction, ltp, current_r,
-                                )
+                                logger.info("TARGET 2R: %s %s P&L=%.0f (%.1fR)", pos.symbol, pos.direction, pos.pnl, current_r)
                                 continue
 
-                            # TRAILING SL (after 1R)
-                            if current_r >= 1.0:
+                            # ===== EXIT CHECK 3: PARTIAL PROFIT at 1R — close 50% =====
+                            if current_r >= 1.0 and pos.quantity > 1:
+                                # Check if we already took partial (quantity would have been reduced)
+                                # Use slippage_applied field to track if partial was taken (0.05=no, 1.0=yes)
+                                partial_taken = (pos.slippage_applied or 0) >= 0.5
+
+                                if not partial_taken:
+                                    half_qty = pos.quantity // 2
+                                    if half_qty > 0:
+                                        # Close half
+                                        partial_pnl = round(pnl_per_share * half_qty, 2)
+                                        pos.quantity = pos.quantity - half_qty
+                                        pos.slippage_applied = 1.0  # Mark partial taken
+
+                                        # Move SL to breakeven on remaining
+                                        pos.stop_loss = pos.entry_price
+
+                                        # Record the partial exit as a separate closed trade
+                                        partial_pos = PaperPosition(
+                                            account_id=pos.account_id,
+                                            owner_account_id=pos.owner_account_id,
+                                            symbol=pos.symbol,
+                                            timeframe=pos.timeframe,
+                                            direction=pos.direction,
+                                            quantity=half_qty,
+                                            entry_price=pos.entry_price,
+                                            current_price=ltp,
+                                            exit_price=ltp,
+                                            stop_loss=pos.entry_price,
+                                            confidence_score=pos.confidence_score,
+                                            pattern_name=pos.pattern_name,
+                                            status="CLOSED",
+                                            pnl=partial_pnl,
+                                            pnl_percent=round(pnl_per_share / pos.entry_price * 100, 2) if pos.entry_price > 0 else 0,
+                                            exit_reason="PARTIAL_1R",
+                                            exit_time=datetime.now(IST),
+                                            slippage_applied=1.0,
+                                        )
+                                        session.add(partial_pos)
+                                        scan_result["positions_closed"] += 1
+                                        logger.info("PARTIAL 1R: %s %s closed %d/%d P&L=%.0f, SL→breakeven",
+                                                   pos.symbol, pos.direction, half_qty, pos.quantity + half_qty, partial_pnl)
+
+                            # ===== TRAILING SL (after 1R, trail prev candle low/high) =====
+                            # Also reuses fetched candles for SMART_TIME_STOP momentum check.
+                            recent_candles_5m: list = []
+                            if current_r >= 1.0 or tq_cfg.smart_time_stop.enabled:
                                 try:
-                                    trail_data = live_fyers._fyers_model.history(data={
-                                        "symbol": lpos.symbol, "resolution": "5",
+                                    candle_data = fyers_client.history(data={
+                                        "symbol": pos.symbol, "resolution": "5",
                                         "date_format": "1",
                                         "range_from": str(date.today()),
                                         "range_to": str(date.today()),
                                         "cont_flag": "1",
                                     })
-                                    trail_candles = trail_data.get("candles", []) or []
-                                    if trail_candles and len(trail_candles) >= 2:
-                                        prev = trail_candles[-2]
-                                        if lpos.direction == "LONG":
-                                            new_sl = float(round_stop(lpos.symbol, prev[3], "LONG"))  # prev candle low
-                                            if new_sl > float(lpos.sl_price):
-                                                # Update DB
-                                                lpos.sl_price = new_sl
-                                                # Update broker SL order
-                                                if lpos.sl_order_id:
-                                                    mod_resp = await live_fyers.modify_order({
-                                                        "id": lpos.sl_order_id,
-                                                        "type": 3,  # SL-MKT
-                                                        "stopPrice": float(new_sl),
-                                                    })
-                                                    if mod_resp.success:
-                                                        logger.info(
-                                                            "LIVE TRAIL SL updated: %s sl=%.2f→%.2f",
-                                                            lpos.symbol, sl, new_sl,
-                                                        )
-                                                    else:
-                                                        logger.warning(
-                                                            "LIVE TRAIL SL modify failed: %s %s",
-                                                            lpos.symbol, mod_resp.message,
-                                                        )
+                                    recent_candles_5m = candle_data.get("candles", []) or []
+                                    if recent_candles_5m and len(recent_candles_5m) >= 2 and current_r >= 1.0:
+                                        prev_candle = recent_candles_5m[-2]
+                                        if pos.direction == "LONG":
+                                            trail_sl = float(round_stop(pos.symbol, prev_candle[3], "LONG"))
+                                            if trail_sl > pos.stop_loss:
+                                                pos.stop_loss = trail_sl
                                         else:
-                                            new_sl = float(round_stop(lpos.symbol, prev[2], "SHORT"))  # prev candle high
-                                            if new_sl < float(lpos.sl_price):
-                                                lpos.sl_price = new_sl
-                                                if lpos.sl_order_id:
-                                                    mod_resp = await live_fyers.modify_order({
-                                                        "id": lpos.sl_order_id,
-                                                        "type": 3,
-                                                        "stopPrice": float(new_sl),
-                                                    })
-                                                    if mod_resp.success:
-                                                        logger.info(
-                                                            "LIVE TRAIL SL updated: %s sl=%.2f→%.2f",
-                                                            lpos.symbol, sl, new_sl,
-                                                        )
-                                                    else:
-                                                        logger.warning(
-                                                            "LIVE TRAIL SL modify failed: %s %s",
-                                                            lpos.symbol, mod_resp.message,
-                                                        )
-                                except Exception as trail_exc:
-                                    logger.debug("Trail SL update failed for %s: %s", lpos.symbol, trail_exc)
+                                            trail_sl = float(round_stop(pos.symbol, prev_candle[2], "SHORT"))
+                                            if trail_sl < pos.stop_loss:
+                                                pos.stop_loss = trail_sl
+                                except Exception:
+                                    pass  # Trailing is best-effort
+
+                            # ===== EXIT CHECK 4: SMART TIME-STOP (momentum-confirmed dead trade) =====
+                            if (
+                                tq_cfg.smart_time_stop.enabled
+                                and recent_candles_5m
+                                and len(recent_candles_5m) >= 30
+                                and pos.entry_time is not None
+                            ):
+                                try:
+                                    # candles_open: count of completed 5M candles since entry
+                                    entry_ts = pos.entry_time.timestamp()
+                                    candles_after_entry = [
+                                        c for c in recent_candles_5m if c[0] >= entry_ts
+                                    ]
+                                    candles_open_n = max(0, len(candles_after_entry) - 1)
+
+                                    closes = [float(c[4]) for c in recent_candles_5m]
+
+                                    # RSI gradient (last - prior)
+                                    from backend.core.indicators.rsi_engine import RSICalculator
+                                    from backend.core.indicators.macd_engine import MACDCalculator
+                                    rsi_vals = RSICalculator().calculate_rsi(closes, 14)
+                                    rsi_grad = (
+                                        rsi_vals[-1] - rsi_vals[-2]
+                                        if rsi_vals and len(rsi_vals) >= 2 else None
+                                    )
+                                    # MACD histogram (last value)
+                                    _, _, hist = MACDCalculator().calculate_macd(closes)
+                                    macd_hist = hist[-1] if hist else None
+
+                                    sts_decision = evaluate_smart_time_stop(
+                                        direction=pos.direction,
+                                        entry_price=float(pos.entry_price),
+                                        current_price=float(ltp),
+                                        sl_distance=float(sl_distance),
+                                        candles_open=candles_open_n,
+                                        rsi_gradient=rsi_grad,
+                                        macd_histogram=macd_hist,
+                                        config=tq_cfg.smart_time_stop,
+                                    )
+                                    if sts_decision.should_exit:
+                                        pos.status = "CLOSED"
+                                        pos.exit_time = datetime.now(IST)
+                                        pos.exit_price = float(ltp)
+                                        pos.exit_reason = "SMART_TIME_STOP"
+                                        pos.pnl = round(pnl_per_share * pos.quantity, 2)
+                                        scan_result["positions_closed"] += 1
+                                        logger.info(
+                                            "SMART_TIME_STOP: %s %s P&L=%.0f (%s)",
+                                            pos.symbol, pos.direction, pos.pnl, sts_decision.reason,
+                                        )
+                                        continue
+                                except Exception as exc:
+                                    logger.debug("Smart time-stop check failed for %s: %s", pos.symbol, exc)
 
                             scan_result["positions_updated"] += 1
 
-                        except Exception as exc:
-                            logger.debug("Live position update failed for %s: %s", lpos.symbol, exc)
+                        except Exception as e:
+                            logger.debug("Position update failed for %s: %s", pos.symbol, e)
 
-                    await live_session.commit()
-            except Exception as exc:
-                scan_result["errors"].append(f"Live position update: {str(exc)[:100]}")
+                    await session.commit()
+            except Exception as e:
+                scan_result["errors"].append(f"Position update: {str(e)[:100]}")
 
-        # --- PHASE 2: Check existing open symbols (skip scanning them) ---
-        db_check = get_async_session()
-        async with db_check as session:
-            open_result = await session.execute(
-                select(PaperPosition.symbol).where(PaperPosition.status == "OPEN")
-            )
-            open_symbols = {r[0] for r in open_result.fetchall()}
+            # --- PHASE 1B: Update live Position records — check SL, 2R target, trailing ---
+            if live_mode_active:
+                try:
+                    db_live_upd = get_async_session()
+                    async with db_live_upd as live_session:
+                        live_pos_result = await live_session.execute(
+                            select(Position).where(Position.status == "OPEN")
+                        )
+                        live_open_pos = live_pos_result.scalars().all()
 
-        # --- PHASE 3: Capital limit only (₹5L total).
-        #
-        # Pre-cap (commit before d911d73) used: quantity = max(1, int(5000 / sl_dist))
-        # with NO per-trade cap and NO position-count cap. The R-multiple math
-        # works the same at any scale — we just enforce a total notional cap of
-        # ₹5L so the strategy can run as it always did, scaled to the available
-        # capital. No per-trade percentage cap, no position-count cap. The
-        # capital cap is the only structural limit; safety filters above
-        # provide the rest.
-        db_cap = get_async_session()
-        async with db_cap as cap_session:
-            inv_result = await cap_session.execute(
-                select(func.coalesce(func.sum(PaperPosition.entry_price * PaperPosition.quantity), 0))
-                .where(PaperPosition.status == "OPEN")
-            )
-            current_invested = float(inv_result.scalar() or 0)
+                        for lpos in live_open_pos:
+                            try:
+                                live_fyers = await _own_account_client(
+                                    lpos, all_live_clients, "Live monitoring"
+                                )
+                                if live_fyers is None:
+                                    continue
 
-        remaining_capital = max(0.0, (PAPER_CAPITAL or 0) - current_invested)
-        if PAPER_CAPITAL is not None and remaining_capital <= 0:
-            logger.info(
-                "Paper scan: no capital remaining (₹%.0f invested of ₹%.0f)",
-                current_invested, PAPER_CAPITAL,
-            )
+                                quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
+                                if quote.get("s") != "ok" or not quote.get("d"):
+                                    continue
 
-        min_confidence = get_settings().min_confidence
+                                ltp = float(quote["d"][0]["v"]["lp"])
+                                entry = float(lpos.entry_price)
+                                sl = float(lpos.sl_price)
+
+                                if lpos.direction == "LONG":
+                                    pnl_per_share = ltp - entry
+                                else:
+                                    pnl_per_share = entry - ltp
+
+                                # R is fixed at entry; the stop trails.
+                                sl_distance = float(lpos.initial_sl_distance or abs(entry - sl))
+                                if sl_distance <= 0:
+                                    sl_distance = entry * 0.003
+                                current_r = pnl_per_share / sl_distance if sl_distance > 0 else 0
+
+                                # EXIT CHECK 1: STOP LOSS
+                                sl_hit = (
+                                    (lpos.direction == "LONG" and ltp <= sl)
+                                    or (lpos.direction == "SHORT" and ltp >= sl)
+                                )
+                                if sl_hit:
+                                    if not await _close_live_position(
+                                        live_fyers, lpos, "STOP_LOSS", sl, live_session
+                                    ):
+                                        continue  # still open (SL restored); retry next scan
+                                    scan_result["positions_closed"] += 1
+                                    logger.warning(
+                                        "LIVE SL HIT: %s %s ltp=%.2f sl=%.2f",
+                                        lpos.symbol, lpos.direction, ltp, sl,
+                                    )
+                                    continue
+
+                                # EXIT CHECK 2: TARGET at 2R
+                                if current_r >= 2.0:
+                                    if not await _close_live_position(
+                                        live_fyers, lpos, "TARGET_2R", ltp, live_session
+                                    ):
+                                        continue  # still open (SL restored); retry next scan
+                                    scan_result["positions_closed"] += 1
+                                    logger.warning(
+                                        "LIVE TARGET 2R: %s %s ltp=%.2f R=%.1f",
+                                        lpos.symbol, lpos.direction, ltp, current_r,
+                                    )
+                                    continue
+
+                                # TRAILING SL (after 1R)
+                                if current_r >= 1.0:
+                                    try:
+                                        trail_data = live_fyers._fyers_model.history(data={
+                                            "symbol": lpos.symbol, "resolution": "5",
+                                            "date_format": "1",
+                                            "range_from": str(date.today()),
+                                            "range_to": str(date.today()),
+                                            "cont_flag": "1",
+                                        })
+                                        trail_candles = trail_data.get("candles", []) or []
+                                        if trail_candles and len(trail_candles) >= 2:
+                                            prev = trail_candles[-2]
+                                            if lpos.direction == "LONG":
+                                                new_sl = float(round_stop(lpos.symbol, prev[3], "LONG"))  # prev candle low
+                                                if new_sl > float(lpos.sl_price):
+                                                    # Update DB
+                                                    lpos.sl_price = new_sl
+                                                    # Update broker SL order
+                                                    if lpos.sl_order_id:
+                                                        mod_resp = await live_fyers.modify_order({
+                                                            "id": lpos.sl_order_id,
+                                                            "type": 3,  # SL-MKT
+                                                            "stopPrice": float(new_sl),
+                                                        })
+                                                        if mod_resp.success:
+                                                            logger.info(
+                                                                "LIVE TRAIL SL updated: %s sl=%.2f→%.2f",
+                                                                lpos.symbol, sl, new_sl,
+                                                            )
+                                                        else:
+                                                            logger.warning(
+                                                                "LIVE TRAIL SL modify failed: %s %s",
+                                                                lpos.symbol, mod_resp.message,
+                                                            )
+                                            else:
+                                                new_sl = float(round_stop(lpos.symbol, prev[2], "SHORT"))  # prev candle high
+                                                if new_sl < float(lpos.sl_price):
+                                                    lpos.sl_price = new_sl
+                                                    if lpos.sl_order_id:
+                                                        mod_resp = await live_fyers.modify_order({
+                                                            "id": lpos.sl_order_id,
+                                                            "type": 3,
+                                                            "stopPrice": float(new_sl),
+                                                        })
+                                                        if mod_resp.success:
+                                                            logger.info(
+                                                                "LIVE TRAIL SL updated: %s sl=%.2f→%.2f",
+                                                                lpos.symbol, sl, new_sl,
+                                                            )
+                                                        else:
+                                                            logger.warning(
+                                                                "LIVE TRAIL SL modify failed: %s %s",
+                                                                lpos.symbol, mod_resp.message,
+                                                            )
+                                    except Exception as trail_exc:
+                                        logger.debug("Trail SL update failed for %s: %s", lpos.symbol, trail_exc)
+
+                                scan_result["positions_updated"] += 1
+
+                            except Exception as exc:
+                                logger.debug("Live position update failed for %s: %s", lpos.symbol, exc)
+
+                        await live_session.commit()
+                except Exception as exc:
+                    scan_result["errors"].append(f"Live position update: {str(exc)[:100]}")
+
+        # --- PHASE 2: Which accounts may open trades, and what they hold ---
+        books = await _load_books(mode, all_live_clients, scan_result)
+        # No point scanning a symbol every account already holds, or a score
+        # below every account's threshold.
+        open_symbols = (
+            set.intersection(*({p["symbol"] for p in b.open} for b in books.values()))
+            if books else set()
+        )
+        min_confidence = min(
+            (b.settings.confidence_threshold for b in books.values()), default=100)
+        smallest_capital = min(
+            (float(b.settings.total_capital) for b in books.values()), default=0.0)
         now_ist = _now_ist()
 
         # --- Task 6: Load high-impact event times for 30-min blackout filter ---
@@ -1855,8 +1987,8 @@ async def _execute_paper_scan():
             event_times_today = []
 
         # Skip new-entry phase if global gates already failed
-        if PAPER_CAPITAL is None:
-            logger.critical("Paper scan: skipping new entries (paper_capital unavailable)")
+        if not books:
+            logger.critical("Scan: no account has usable %s trading settings — no new entries", mode)
             symbols = []
         elif new_entries_blocked_eod:
             logger.info("Paper scan: skipping new entries (past 15:00 IST cutoff)")
@@ -1864,8 +1996,8 @@ async def _execute_paper_scan():
         elif not new_entries_allowed_by_time:
             logger.info("Paper scan: skipping new entries (time filter)")
             symbols = []
-        elif not new_entries_allowed_by_drawdown:
-            logger.info("Paper scan: skipping new entries (drawdown circuit breaker)")
+        elif not new_entries_allowed_by_event:
+            logger.info("Paper scan: skipping new entries (event gate)")
             symbols = []
 
         # Get current regime — used by regime-pattern adjustment IF enabled.
@@ -1889,21 +2021,6 @@ async def _execute_paper_scan():
         # and turned into the 6th scoring dimension per trade direction.
         fii_bias, fii_adjuster = await _load_fii_dii_bias()
 
-        # Snapshot of currently open positions for sector-limit checks
-        open_positions_snapshot: list[dict] = []
-        try:
-            db_snap = get_async_session()
-            async with db_snap as snap_session:
-                snap_result = await snap_session.execute(
-                    select(PaperPosition.symbol, PaperPosition.direction)
-                    .where(PaperPosition.status == "OPEN")
-                )
-                open_positions_snapshot = [
-                    {"symbol": r[0], "direction": r[1]} for r in snap_result.fetchall()
-                ]
-        except Exception as exc:
-            logger.warning("Open positions snapshot fetch failed: %s", exc)
-
         scan_result["symbols_total"] = len(symbols)
         funnel["universe"] = len(symbols)
         for symbol in symbols:
@@ -1916,14 +2033,14 @@ async def _execute_paper_scan():
                     db_co = get_async_session()
                     async with db_co as co_session:
                         loss_pnl, loss_r, loss_at = await fetch_last_big_loss(
-                            co_session, symbol, tq_cfg.symbol_cooldown, PAPER_CAPITAL,
+                            co_session, symbol, tq_cfg.symbol_cooldown, smallest_capital,
                         )
                     co_decision = evaluate_cooldown(
                         symbol=symbol,
                         last_big_loss_pnl=loss_pnl,
                         last_big_loss_r=loss_r,
                         last_loss_at=loss_at,
-                        capital=PAPER_CAPITAL,
+                        capital=smallest_capital,
                         config=tq_cfg.symbol_cooldown,
                     )
                     if co_decision.blocked:
@@ -2274,197 +2391,23 @@ async def _execute_paper_scan():
 
                     funnel["after_mtf"] += 1
 
-                    # Sector concentration limit
-                    if tq_cfg.sector.enabled:
-                        sec_check = check_sector_limits(
-                            candidate_symbol=symbol,
-                            candidate_direction=pattern.direction.value,
-                            open_positions=open_positions_snapshot,
-                            config=tq_cfg.sector,
-                        )
-                        if not sec_check.allowed:
-                            scan_result["trades_skipped"] += 1
-                            scan_result["skipped_reasons"].append(
-                                f"{symbol} {pattern.name}({tf_label}): {sec_check.reason}"
-                            )
-                            continue
-
-                    # Stop if total ₹5L is already deployed
-                    if remaining_capital <= 0:
-                        break
-
-                    # Entry at current market price (not pattern theoretical price)
-                    # — the last completed candle can be up to an hour old.
-                    current_price = ltp
-                    stop_price = float(round_stop(symbol, pattern.stop_loss, pattern.direction.value))
-                    sl_dist = abs(current_price - stop_price)
-                    if sl_dist <= 0:
-                        continue
-
-                    # Minimum SL distance: 0.5% of price.
-                    # Backtest showed that without this floor, tight-SL setups produce
-                    # large positions that hit the 30% per-trade cap and consume the
-                    # ₹5L total capital faster, blocking later trades. Keep production
-                    # sizing rules to preserve the trade-cycling behaviour.
-                    min_sl_dist = current_price * 0.005
-                    if sl_dist < min_sl_dist:
-                        sl_dist = min_sl_dist
-
-                    # Position sizing — production parameters preserved.
-                    # 1% risk per trade = ₹5,000. 30% per-trade ceiling = ₹1.5L.
-                    # The 30% cap is essential at ₹5L scale: it diversifies across
-                    # multiple trades per day instead of one giant trade eating most
-                    # of the capital.
-                    risk_amount = PAPER_CAPITAL * 0.01           # ₹5,000
-                    max_position_value = PAPER_CAPITAL * 0.30    # ₹1,50,000 per trade
-                    quantity = max(1, int(risk_amount / sl_dist))
-                    # Apply event-aware size multiplier (1.0 = no event, 0.5 = MEDIUM event)
-                    if event_size_multiplier < 1.0:
-                        quantity = max(1, int(quantity * event_size_multiplier))
-                    position_value = quantity * current_price
-
-                    # Cap at min(per-trade ceiling, remaining capital)
-                    effective_max = min(max_position_value, remaining_capital)
-                    if position_value > effective_max:
-                        quantity = max(1, int(effective_max / current_price))
-                        position_value = quantity * current_price
-                        if position_value > effective_max or quantity < 1:
-                            continue
-
-                    # Minimum position value gate — below ₹30K the fixed broker
-                    # cost (₹54/round-trip) exceeds typical intraday profit.
-                    if position_value < MIN_POSITION_VALUE:
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol}: pos ₹{position_value:.0f} < min ₹{MIN_POSITION_VALUE:.0f}"
-                        )
-                        continue
-
-                    # ----------------------------------------------------------------
-                    # ORDER PLACEMENT — branches on paper-vs-live
-                    # ----------------------------------------------------------------
-                    funnel["after_risk"] += 1
-                    if live_mode_active and all_live_clients:
-                        # ====== LIVE PATH — execute on every authenticated account ======
-                        any_success = False
-                        for live_acct_id, live_fyers in all_live_clients.items():
-                            try:
-                                from backend.core.kill_switch import get_kill_switch_manager
-                                acct_ks = get_kill_switch_manager().is_account_stopped(live_acct_id)
-                            except Exception:
-                                acct_ks = False
-
-                            try:
-                                db_pf = get_async_session()
-                                async with db_pf as pf_session:
-                                    pf_result = await evaluate_preflight(
-                                        pf_session,
-                                        account_id=live_acct_id,
-                                        candidate_confidence=final_score,
-                                        candidate_position_value=position_value,
-                                        is_account_authenticated=True,
-                                        is_kill_switch_active=acct_ks,
-                                        config=live_cfg,
-                                    )
-                            except Exception as exc:
-                                logger.error("Preflight error acct=%s sym=%s: %s", live_acct_id, symbol, exc)
-                                continue
-
-                            if not pf_result.allowed:
-                                logger.info("LIVE preflight blocked %s acct=%s: %s", symbol, live_acct_id, pf_result.reason)
-                                continue
-
-                            if not await _claim_signal(
-                                f"LIVE:{live_acct_id}", symbol, tf_label, pattern.name,
-                                pattern.direction.value, candle_time,
-                            ):
-                                logger.info("LIVE duplicate signal skipped: %s acct=%s", symbol, live_acct_id)
-                                continue
-
-                            live_request = LiveTradeRequest(
-                                account_id=live_acct_id,
-                                symbol=symbol,
-                                timeframe=tf_label,
-                                direction=pattern.direction.value,
-                                quantity=quantity,
-                                entry_price=current_price,
-                                stop_loss_price=stop_price,
-                                pattern_name=f"{pattern.name} ({tf_label})",
-                                confidence_score=final_score,
-                            )
-                            db_live = get_async_session()
-                            async with db_live as session:
-                                exec_result = await execute_live_trade(live_fyers, live_request, session)
-
-                            if exec_result.success:
-                                any_success = True
-                                logger.warning(
-                                    "LIVE TRADE: acct=%s %s %s entry=%.2f sl=%.2f qty=%d oid=%s",
-                                    live_acct_id, symbol, pattern.direction.value,
-                                    current_price, float(pattern.stop_loss), quantity,
-                                    exec_result.entry_order_id,
-                                )
-                            else:
-                                logger.error("LIVE TRADE FAILED: acct=%s %s reason=%s", live_acct_id, symbol, exec_result.error_code)
-
-                        if any_success:
-                            scan_result["trades_opened"] += 1
-                            remaining_capital -= position_value
-                            open_positions_snapshot.append({
-                                "symbol": symbol, "direction": pattern.direction.value,
-                            })
-                        else:
-                            scan_result["trades_skipped"] += 1
-                    else:
-                        # ====== PAPER PATH (default) ======
-                        if not await _claim_signal(
-                            "PAPER", symbol, tf_label, pattern.name,
-                            pattern.direction.value, candle_time,
-                        ):
-                            scan_result["trades_skipped"] += 1
-                            scan_result["skipped_reasons"].append(
-                                f"{symbol} {pattern.name}({tf_label}): duplicate signal"
-                            )
-                            continue
-                        db_trade = get_async_session()
-                        async with db_trade as session:
-                            paper_pos = PaperPosition(
-                                owner_account_id=owner_account_id,
-                                symbol=symbol,
-                                timeframe=tf_label,
-                                direction=pattern.direction.value,
-                                quantity=quantity,
-                                entry_price=current_price,
-                                current_price=current_price,
-                                stop_loss=stop_price,
-                                confidence_score=final_score,
-                                pattern_name=f"{pattern.name} ({tf_label})",
-                                status="OPEN",
-                                pnl=0.0,
-                                pnl_percent=0.0,
-                                slippage_applied=0.05,
-                            )
-                            session.add(paper_pos)
-                            await session.commit()
-                            scan_result["trades_opened"] += 1
-                            remaining_capital -= position_value
-                            open_positions_snapshot.append({
-                                "symbol": symbol,
-                                "direction": pattern.direction.value,
-                            })
-                            logger.info(
-                                "Paper trade: %s %s %s(%s) entry=%.2f sl=%.2f conf=%d qty=%d invested=%.0f remaining=%.0f",
-                                symbol, pattern.direction.value, pattern.name, tf_label,
-                                current_price, float(pattern.stop_loss), final_score, quantity,
-                                position_value, remaining_capital,
-                            )
-                    open_symbols.add(symbol)  # keeps the ORB check below off it
-                    break  # One trade per symbol
+                    # Each account sizes it, checks it's worth taking after
+                    # charges, and places it.
+                    if await _place_trade(
+                        mode, books, scan_result,
+                        symbol=symbol, timeframe=tf_label,
+                        direction=pattern.direction.value, pattern=pattern.name,
+                        candle_time=candle_time, stop=pattern.stop_loss, price=ltp,
+                        confidence=final_score, size_multiplier=event_size_multiplier,
+                        sector_config=tq_cfg.sector, live_config=live_cfg,
+                    ):
+                        open_symbols.add(symbol)  # keeps the ORB check below off it
+                        break  # One trade per symbol
 
                 # ── Task 7: ORB breakout signal ──────────────────────────────────
                 # Fires only when symbol is within ORB window (09:45–11:30 IST)
                 # and no pattern-based trade was already opened for this symbol.
-                if symbol not in open_symbols and remaining_capital > 0:
+                if mode == PAPER and symbol not in open_symbols:
                     try:
                         _orb_window_start = now_ist.replace(hour=9, minute=45, second=0, microsecond=0)
                         _orb_window_end = now_ist.replace(hour=11, minute=30, second=0, microsecond=0)
@@ -2503,11 +2446,7 @@ async def _execute_paper_scan():
                                         if orb_avg_vol > 0 and orb_vols[-1] < 1.5 * orb_avg_vol:
                                             orb_vol_ok = False
 
-                                    orb_conf = 70  # ORB setups carry a fixed score
-                                    if (
-                                        orb_vol_ok and remaining_capital > 0
-                                        and orb_conf >= min_confidence
-                                    ):
+                                    if orb_vol_ok:
                                         # ATR for stop loss
                                         from backend.core.indicators.atr_engine import ATRCalculator as _ATRCalcOrb
                                         _orb_highs = [float(c.high) for c in candles_1h]
@@ -2520,60 +2459,21 @@ async def _execute_paper_scan():
                                             orb_sl = orb_cur_price - orb_atr
                                         else:
                                             orb_sl = orb_cur_price + orb_atr
-                                        orb_sl = float(round_stop(symbol, orb_sl, orb_direction))
-                                        orb_sl_dist = abs(orb_cur_price - orb_sl)
-                                        if orb_sl_dist <= 0:
-                                            orb_sl_dist = orb_cur_price * 0.005
-
                                         # Regime gate applies to ORB too
                                         if current_regime_dir == "BULLISH" and orb_direction == "SHORT":
                                             pass
                                         elif current_regime_dir == "BEARISH" and orb_direction == "LONG":
                                             pass
                                         else:
-                                            orb_risk = PAPER_CAPITAL * 0.01
-                                            orb_max_pos = PAPER_CAPITAL * 0.30
-                                            orb_qty = max(1, int(orb_risk / orb_sl_dist))
-                                            orb_pos_val = orb_qty * orb_cur_price
-                                            effective_orb_max = min(orb_max_pos, remaining_capital)
-                                            if orb_pos_val > effective_orb_max:
-                                                orb_qty = max(1, int(effective_orb_max / orb_cur_price))
-                                                orb_pos_val = orb_qty * orb_cur_price
-
-                                            if orb_pos_val >= MIN_POSITION_VALUE and await _claim_signal(
-                                                "PAPER", symbol, "1H", "ORB Breakout",
-                                                orb_direction, now_ist.date(),
-                                            ):
-                                                db_orb_trade = get_async_session()
-                                                async with db_orb_trade as orb_trade_session:
-                                                    orb_pos = PaperPosition(
-                                                        owner_account_id=owner_account_id,
-                                                        symbol=symbol,
-                                                        timeframe="1H",
-                                                        direction=orb_direction,
-                                                        quantity=orb_qty,
-                                                        entry_price=orb_cur_price,
-                                                        current_price=orb_cur_price,
-                                                        stop_loss=orb_sl,
-                                                        confidence_score=float(orb_conf),
-                                                        pattern_name="ORB Breakout (1H)",
-                                                        status="OPEN",
-                                                        pnl=0.0,
-                                                        pnl_percent=0.0,
-                                                        slippage_applied=0.05,
-                                                    )
-                                                    orb_trade_session.add(orb_pos)
-                                                    await orb_trade_session.commit()
-                                                scan_result["trades_opened"] += 1
-                                                remaining_capital -= orb_pos_val
-                                                open_positions_snapshot.append({
-                                                    "symbol": symbol, "direction": orb_direction,
-                                                })
-                                                logger.info(
-                                                    "ORB trade: %s %s entry=%.2f sl=%.2f qty=%d invested=%.0f",
-                                                    symbol, orb_direction, orb_cur_price,
-                                                    orb_sl, orb_qty, orb_pos_val,
-                                                )
+                                            await _place_trade(
+                                                PAPER, books, scan_result,
+                                                symbol=symbol, timeframe="1H",
+                                                direction=orb_direction, pattern="ORB Breakout",
+                                                candle_time=now_ist.date(), stop=orb_sl,
+                                                price=ltp, confidence=70,  # fixed for ORB
+                                                size_multiplier=event_size_multiplier,
+                                                sector_config=tq_cfg.sector, live_config=None,
+                                            )
                     except Exception as _orb_exc:
                         logger.debug("ORB check failed for %s: %s", symbol, _orb_exc)
 
@@ -2611,9 +2511,9 @@ async def _execute_paper_scan():
                 # e.g. "RELIANCE HAMMER(5M): 45 < 50" → "confidence below threshold"
                 # e.g. "RELIANCE: SHORT blocked in BULLISH regime" → "regime blocked"
                 r_lower = reason.lower()
-                if "duplicate signal" in r_lower:
-                    reason_categories["duplicate_signal"] += 1
-                elif "banned pattern" in r_lower:
+                if "SKIPPED: " in reason or "duplicate signal" in r_lower:
+                    continue  # counted, by rule, in trade_skips
+                if "banned pattern" in r_lower:
                     reason_categories["banned_pattern"] += 1
                 elif "banned timeframe" in r_lower:
                     reason_categories["banned_timeframe"] += 1
@@ -2643,6 +2543,7 @@ async def _execute_paper_scan():
                     reason_categories["time_filter"] += 1
                 else:
                     reason_categories["other"] += 1
+            reason_categories.update(scan_result["trade_skips"])
             logger.warning(
                 "Paper scan SKIP BREAKDOWN: %s",
                 " | ".join(f"{k}={v}" for k, v in sorted(reason_categories.items(), key=lambda x: -x[1])),
@@ -2657,48 +2558,9 @@ async def _execute_paper_scan():
 
 async def _execute_auto_squareoff():
     """Close all open paper AND live positions at current market prices."""
-    fyers_client = _get_fyers_client()
-
-    # --- Paper positions ---
-    db_session = get_async_session()
-    async with db_session as session:
-        result = await session.execute(
-            select(PaperPosition).where(PaperPosition.status == "OPEN")
-        )
-        open_positions = result.scalars().all()
-
-        closed = 0
-        for pos in open_positions:
-            try:
-                # Get current price
-                exit_price = pos.current_price or pos.entry_price
-                if fyers_client:
-                    try:
-                        quote = fyers_client.quotes(data={"symbols": pos.symbol})
-                        if quote.get("s") == "ok" and quote.get("d"):
-                            exit_price = quote["d"][0]["v"]["lp"]
-                    except Exception:
-                        pass
-
-                # Calculate P&L
-                if pos.direction == "LONG":
-                    pnl = round((exit_price - pos.entry_price) * pos.quantity, 2)
-                else:
-                    pnl = round((pos.entry_price - exit_price) * pos.quantity, 2)
-
-                pos.status = "CLOSED"
-                pos.exit_price = exit_price
-                pos.exit_time = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-                pos.exit_reason = "AUTO_SQUAREOFF"
-                pos.pnl = pnl
-                pos.current_price = exit_price
-                closed += 1
-            except Exception as e:
-                logger.warning("Squareoff failed for %s: %s", pos.symbol, e)
-
-        await session.commit()
-        if closed or open_positions:
-            logger.info("Auto square-off (paper): %d/%d positions closed", closed, len(open_positions))
+    closed, total = await close_paper_positions("AUTO_SQUAREOFF")
+    if total:
+        logger.info("Auto square-off (paper): %d/%d positions closed", closed, total)
 
     # --- Live positions: each closed through its own account's client ---
     live_closed, live_total = await close_live_positions("AUTO_SQUAREOFF")

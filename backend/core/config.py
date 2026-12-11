@@ -59,10 +59,6 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     admin_password_hash: str = ""
 
-    # Trading: minimum confidence score (0-100) to open a trade, paper or live.
-    # This is the only place the floor is defined.
-    min_confidence: int = Field(default=70, ge=0, le=100)
-
     # Trading costs: FYERS equity intraday. Fractions, not percentages
     # (0.0003 = 0.03%). Used for net P&L.
     charge_brokerage_flat: Decimal = Field(default=Decimal("20"), ge=0)   # Rs/order, or

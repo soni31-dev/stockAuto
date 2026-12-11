@@ -16,7 +16,7 @@ URL="${TEST_DATABASE_URL:?set TEST_DATABASE_URL}"
 # would switch to the real database. Some old migrations fail on a fresh
 # schema (see auto-deploy.sh), so errors are reported, not fatal.
 for f in database/schemas/{accounts,account_config,credentials,system_config,daily_watchlist,event_calendar,fii_dii_bias_log,fii_dii_data,market_regime_log,orb_ranges,positions,stock_selection_log}.sql \
-         database/schemas/migrations/*.sql; do
+         database/migrations/*.sql database/schemas/migrations/*.sql; do
     if grep -qE '^\s*\\(c|connect)\b' "$f"; then echo "skipped $f (switches database)"; continue; fi
     psql "$URL" -q -f "$f" 2>&1 | grep -E 'ERROR' | sed "s|^|$(basename "$f"): |" || true
 done

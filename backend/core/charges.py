@@ -53,3 +53,18 @@ def intraday_costs(
         charges=charges.quantize(paise, ROUND_HALF_UP),
         slippage=(turnover * r.paper_slippage_pct).quantize(paise, ROUND_HALF_UP),
     )
+
+
+def record_closed_trade_costs(position) -> None:
+    """Fill in a closed trade's ``charges`` and ``net_pnl``.
+
+    Hooked to every save of a paper or live position, so no closing path can
+    forget it.
+    """
+    if position.status != "CLOSED" or position.exit_price is None or position.pnl is None:
+        return
+    charges = intraday_costs(
+        position.entry_price, position.exit_price, position.quantity, position.direction
+    ).charges
+    position.charges = float(charges)
+    position.net_pnl = float(D(str(position.pnl)) - charges)

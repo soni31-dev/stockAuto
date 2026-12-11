@@ -41,7 +41,7 @@ def test_url_parsing():
 
 def test_pytest_aborts_on_production_database_url():
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "tests/test_min_confidence.py", "-q",
+        [sys.executable, "-m", "pytest", "tests/test_ticks_and_charges.py", "-q",
          "-p", "no:cacheprovider"],
         cwd=ROOT, capture_output=True, text=True,
         env={**os.environ, "TEST_DATABASE_URL": "postgresql://u@db.example.com/stock_automation"},

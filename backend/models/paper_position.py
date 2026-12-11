@@ -3,10 +3,11 @@
 Story 17.1: Paper Trading Mode with Realistic Fills and Slippage
 """
 
-from sqlalchemy import BigInteger, DateTime, Double, Integer, String, func
+from sqlalchemy import BigInteger, DateTime, Double, Integer, String, event, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from backend.core.charges import record_closed_trade_costs
 from backend.models.base import Base
 
 
@@ -37,8 +38,17 @@ class PaperPosition(Base):
     exit_reason: Mapped[str | None] = mapped_column(String(50), nullable=True)
     pnl: Mapped[float | None] = mapped_column(Double, nullable=True)
     pnl_percent: Mapped[float | None] = mapped_column(Double, nullable=True)
+    # Set when the trade closes (see record_closed_trade_costs). pnl is gross.
+    charges: Mapped[float | None] = mapped_column(Double, nullable=True)
+    net_pnl: Mapped[float | None] = mapped_column(Double, nullable=True)
     slippage_applied: Mapped[float] = mapped_column(Double, default=0)
     fill_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
     metadata_ = mapped_column("metadata", JSONB, nullable=True)
     created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+@event.listens_for(PaperPosition, "before_insert")
+@event.listens_for(PaperPosition, "before_update")
+def _record_costs(_mapper, _connection, position):
+    record_closed_trade_costs(position)

@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from backend.api.auth import verify_token
 from backend.api.middleware.rate_limit import RateLimitMiddleware
-from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, paper_trading, positions, system, trades, watchlist
+from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, paper_trading, positions, system, trades, trading_settings, watchlist
 from backend.api.routes.positions import ws_router as positions_ws_router
 from backend.api.routes.system import trading_router
 from backend.database import close_engine, get_async_session
@@ -145,6 +145,9 @@ async def lifespan(app: FastAPI):
             orchestrator.set_run_regime_check(_execute_regime_check)
             orchestrator.set_run_fii_dii(_execute_fii_dii_scrape)
 
+            from backend.services.loss_limit import check_loss_limits
+            orchestrator.set_run_loss_monitor(check_loss_limits)
+
             # Tick sizes: now (in the background) and every morning
             from backend.services.symbol_master import load_symbol_master
             orchestrator.set_run_symbol_master(load_symbol_master)
@@ -274,6 +277,7 @@ app.include_router(orb_ranges.router, prefix="/api/v1")
 app.include_router(backtest.router, prefix="/api/v1")
 app.include_router(audit.router, prefix="/api/v1")
 app.include_router(paper_trading.router, prefix="/api/v1")
+app.include_router(trading_settings.router, prefix="/api/v1")
 app.include_router(deployment.router, prefix="/api/v1")
 app.include_router(watchlist.router, prefix="/api/v1")
 app.include_router(trading_router, prefix="/api/v1")

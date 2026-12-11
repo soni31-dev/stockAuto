@@ -46,6 +46,28 @@ async def _download() -> str:
             return await resp.text()
 
 
+async def warn_missing_symbols(ticks: dict[str, Decimal]) -> list[str]:
+    """Warn about every configured symbol FYERS doesn't list (renamed, delisted)."""
+    from backend.services.stock_universe import EXPANDED_UNIVERSE
+
+    configured = set(EXPANDED_UNIVERSE)
+    try:
+        from sqlalchemy import text
+        from backend.database import get_async_session
+        async with get_async_session() as session:
+            rows = await session.execute(text(
+                "SELECT symbol FROM daily_watchlist WHERE selection_date = CURRENT_DATE"))
+            configured |= {r[0] for r in rows}
+    except Exception as exc:
+        logger.warning("Watchlist not checked against the symbol master: %s", exc)
+
+    missing = sorted(configured - ticks.keys())
+    for symbol in missing:
+        logger.warning("Configured symbol %s is not in the FYERS symbol master "
+                       "(renamed or delisted?) — it can't be traded", symbol)
+    return missing
+
+
 async def load_symbol_master() -> bool:
     """Download and install tick sizes. On failure keeps whatever was loaded."""
     for attempt in range(1, _ATTEMPTS + 1):
@@ -55,6 +77,7 @@ async def load_symbol_master() -> bool:
                 raise ValueError(f"only {len(ticks)} symbols — file looks truncated")
             set_ticks(ticks)
             logger.info("Symbol master loaded: tick sizes for %d symbols", len(ticks))
+            await warn_missing_symbols(ticks)
             return True
         except Exception as exc:
             logger.warning("Symbol master load failed (attempt %d/%d): %s",

@@ -44,7 +44,7 @@ SECTOR_MAP: dict[str, str] = {
     "WIPRO":      "IT",
     "HCLTECH":    "IT",
     "TECHM":      "IT",
-    "LTIM":       "IT",
+    "LTM":        "IT",
 
     # Energy & Utilities
     "RELIANCE":   "ENERGY",
@@ -64,7 +64,8 @@ SECTOR_MAP: dict[str, str] = {
 
     # Auto
     "MARUTI":     "AUTO",
-    "TATAMOTORS": "AUTO",
+    "TMPV":       "AUTO",
+    "TMCV":       "AUTO",
     "M&M":        "AUTO",
     "BAJAJ-AUTO": "AUTO",
     "EICHERMOT":  "AUTO",

@@ -21,7 +21,6 @@ from typing import Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from backend.core.config import get_settings
 from backend.core.dimension_integration_engine import (
     ConfidenceLevel,
     DimensionIntegrationEngine,
@@ -33,6 +32,7 @@ from backend.core.market_regime import MarketRegimeClassifier, MarketRegime
 from backend.core.pattern_detector import PatternDetector
 from backend.core.pattern_filter import RegimePatternFilter
 from backend.core.risk_manager import RiskManager
+from backend.core.trading_settings import DEFAULT_CONFIDENCE_THRESHOLD
 from backend.core.timeframe_scanner import TimeframeScanner, ScannerConfig
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,7 @@ class TradingOrchestrator:
         self._run_regime_check_fn = None
         self._run_fii_dii_fn = None
         self._run_symbol_master_fn = None
+        self._run_loss_monitor_fn = None
 
     def set_execute_order(self, fn):
         """Set the async callback for placing orders."""
@@ -156,6 +157,10 @@ class TradingOrchestrator:
         """Set the async callback that loads tick sizes."""
         self._run_symbol_master_fn = fn
 
+    def set_run_loss_monitor(self, fn):
+        """Set the async callback that enforces the daily loss limit."""
+        self._run_loss_monitor_fn = fn
+
     def set_active_accounts(self, accounts: list):
         """Set the list of active trading accounts."""
         self._active_accounts = accounts
@@ -181,6 +186,15 @@ class TradingOrchestrator:
         # Deliberately NOT gated on trading days: daily auth (the dashboard needs
         # a token every day) and the square-off (a wrong entry in the holiday
         # list must never strand open positions).
+
+        # Every 20 s in market hours: daily loss limit
+        self._scheduler.add_job(
+            self.run_loss_monitor, "cron",
+            second="*/20", hour="9-15", id="loss_limit",
+            max_instances=1, coalesce=True, misfire_grace_time=15,
+        )
+        # ...without an "Executing job" line each time.
+        logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
 
         # 8:45 AM IST: tick sizes from the FYERS symbol master
         self._scheduler.add_job(
@@ -317,7 +331,7 @@ class TradingOrchestrator:
                 symbol=symbol, timeframe=timeframe,
             )
 
-            if score_result.final_score < get_settings().min_confidence:
+            if score_result.final_score < DEFAULT_CONFIDENCE_THRESHOLD:
                 await self._log_skip(
                     symbol, timeframe, pattern.name,
                     score_result.final_score,
@@ -496,6 +510,16 @@ class TradingOrchestrator:
                 logger.info("Daily FYERS re-authentication completed")
             except Exception as e:
                 logger.error("Daily FYERS re-authentication failed: %s", e)
+
+    async def run_loss_monitor(self) -> None:
+        """Enforce daily loss limits. Runs even when the kill switch is on."""
+        if not (self.is_market_open() and is_trading_day(datetime.now(IST))):
+            return
+        if self._run_loss_monitor_fn:
+            try:
+                await self._run_loss_monitor_fn()
+            except Exception as e:
+                logger.error("Loss limit check failed: %s", e)
 
     async def run_symbol_master(self) -> None:
         """Load the day's tick sizes before the market opens."""

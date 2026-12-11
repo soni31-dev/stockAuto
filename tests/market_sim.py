@@ -20,6 +20,14 @@ IST = timezone(timedelta(hours=5, minutes=30))
 ACCOUNT_ID = "11111111-1111-4111-8111-111111111111"
 SIM_DAY = date(2026, 12, 10)
 
+# The PAPER profile the simulation trades with.
+SETTINGS = {
+    "total_capital": 30_000, "max_capital_per_trade": 10_000, "min_trade_value": 2_000,
+    "daily_loss_limit": 1_000, "max_risk_per_trade": 300, "max_open_positions": 3,
+    "max_trades_per_day": 10, "min_net_profit": 50, "min_net_rr": 1.5,
+    "confidence_threshold": 70,
+}
+
 
 def trading_days(end: date, n: int) -> list[date]:
     from backend.core.market_calendar import is_trading_day
@@ -100,6 +108,7 @@ class SimulatedDay:
         self.funnel: Counter = Counter()
         self.scores: Counter = Counter()
         self.skips: Counter = Counter()
+        self.trade_skips: Counter = Counter()
         self.errors: list[str] = []
         self.scans = 0
 
@@ -122,14 +131,22 @@ class SimulatedDay:
         self.funnel.update(result["funnel"])
         self.scores.update(result["score_histogram"])
         self.errors += result["errors"]
+        self.trade_skips.update(result["trade_skips"])
         self.skips.update(_category(r) for r in result["skipped_reasons"])
         return result
 
     async def run(self) -> None:
-        """Every 5 minutes 09:15-15:15, then the 15:20 square-off."""
+        """Every 5 minutes 09:15-15:15, then the 15:20 square-off.
+
+        The loss-limit monitor runs every minute (every 20 s in production).
+        """
+        from backend.services.loss_limit import check_loss_limits
         from backend.api.routes import paper_trading as pt
         for m in range(9 * 60 + 15, 15 * 60 + 16, 5):
             await self.scan_at(m // 60, m % 60)
+            for extra in range(5):
+                self.now = self.now.replace(hour=(m + extra) // 60, minute=(m + extra) % 60, second=50)
+                await check_loss_limits()
         self.now = self.now.replace(hour=15, minute=20, second=0)
         await pt._execute_auto_squareoff()
 
@@ -137,7 +154,7 @@ class SimulatedDay:
 def _category(reason: str) -> str:
     tail = reason.split(": ", 1)[-1]
     for key in ("banned pattern", "banned timeframe", "NEUTRAL direction", "low volume",
-                "duplicate signal", "4H price", "pos ₹", "MTF", "SECTOR", "regime",
+                "duplicate signal", "SKIPPED", "4H price", "pos ₹", "MTF", "SECTOR", "regime",
                 "COOLDOWN", "drawdown", "time_filter", "invalid entry"):
         if key.lower() in reason.lower():
             return key
@@ -146,26 +163,30 @@ def _category(reason: str) -> str:
     return tail[:40]
 
 
-async def reset_db() -> None:
+async def reset_db(settings: dict | None = SETTINGS) -> None:
+    """Empty the test database and save ``settings`` as the PAPER profile."""
     from sqlalchemy import text
     from backend.core.config import get_settings
     from backend.database import close_engine, get_async_session
     assert get_settings().db_name.endswith("_test"), "refusing to wipe a non-test database"
     await close_engine()  # bind a fresh engine to the running loop
     async with get_async_session() as s:
-        for table in ("paper_positions", "signal_claims", "positions"):
+        for table in ("paper_positions", "signal_claims", "positions", "trading_halts",
+                      "settings_audit", "trading_settings"):
             await s.execute(text(f"DELETE FROM {table}"))
         await s.execute(text(
             "UPDATE system_config SET parameter_value='false' "
             "WHERE parameter_name='live_trading_enabled'"))
         await s.execute(text(
-            "UPDATE system_config SET parameter_value='500000' "
-            "WHERE parameter_name='paper_capital'"))
-        await s.execute(text(
             "INSERT INTO accounts (id, account_name, broker, fyers_app_id, "
             "api_secret_encrypted, capital_amount) VALUES (:i, 'sim', 'fyers', 'SIM-100', 'x', 100000) "
             "ON CONFLICT DO NOTHING"), {"i": ACCOUNT_ID})
         await s.commit()
+        if settings is not None:
+            from backend.services.trading_account import save_settings
+            await save_settings(s, ACCOUNT_ID, "PAPER", settings, "sim")
+    from backend.services import loss_limit
+    loss_limit._marks.clear()
 
 
 async def paper_rows() -> list:
@@ -179,14 +200,11 @@ async def paper_rows() -> list:
 async def _main(seeds: int) -> None:
     import logging
     from _pytest.monkeypatch import MonkeyPatch
-    from backend.core.config import get_settings
-    from backend.services.stock_universe import EXPANDED_UNIVERSE
     from backend.api.routes.paper_trading import BANNED_SYMBOLS, FUNNEL_STAGES
     from backend.services.stock_universe import EXPANDED_UNIVERSE as universe
     logging.disable(logging.CRITICAL)
     universe = list(universe)
-    floor = get_settings().min_confidence
-    print(f"floor={floor} universe={len(universe)} ({len(universe) - len(set(universe) & BANNED_SYMBOLS)} tradable)")
+    print(f"settings={SETTINGS}\nuniverse={len(universe)} ({len(universe) - len(set(universe) & BANNED_SYMBOLS)} tradable)")
     for seed in range(1, seeds + 1):
         await reset_db()
         sim = SimulatedDay({s: synthetic_candles(s, seed) for s in universe})
@@ -202,9 +220,12 @@ async def _main(seeds: int) -> None:
         for stage in FUNNEL_STAGES:
             print(f"  {stage:20s} {sim.funnel[stage]}")
         print("  scores:", dict(sorted(sim.scores.items())))
+        print("  not traded, by rule:", dict(sim.trade_skips.most_common()))
         print("  skips:", dict(sim.skips.most_common()))
         print(f"  trades: {len(entries)}, still open: {sum(r.status == 'OPEN' for r in rows)},",
               f"exits: {dict(Counter(r.exit_reason for r in rows))}")
+        gross, charges = sum(r.pnl for r in rows), sum(r.charges for r in rows)
+        print(f"  gross {gross:.2f} - charges {charges:.2f} = net {gross - charges:.2f}")
 
 
 if __name__ == "__main__":

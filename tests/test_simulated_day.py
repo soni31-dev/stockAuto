@@ -7,11 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from backend.api.routes import paper_trading as pt
-from backend.core.config import get_settings
 from backend.core.tick_size import set_ticks
 from backend.services.stock_universe import EXPANDED_UNIVERSE
 from tests.market_sim import (
-    ACCOUNT_ID, FakeFyers, SimulatedDay, paper_rows, reset_db, synthetic_candles,
+    ACCOUNT_ID, SETTINGS, FakeFyers, SimulatedDay, paper_rows, reset_db, synthetic_candles,
 )
 
 pytestmark = [pytest.mark.database, pytest.mark.slow]
@@ -48,7 +47,7 @@ async def test_full_day(sim):
     assert sim.errors == []
     assert rows, "no paper trade was placed all day"
     assert all(r.status == "CLOSED" for r in rows), "position left open after square-off"
-    assert all(r.confidence_score >= get_settings().min_confidence for r in rows)
+    assert all(r.confidence_score >= SETTINGS["confidence_threshold"] for r in rows)
     assert {r.owner_account_id for r in rows} == {ACCOUNT_ID}
 
     # Exactly one claim per entry.
@@ -70,9 +69,9 @@ async def test_scan_confidence_boundary(sim, monkeypatch, score, trades):
     assert bool(result["trades_opened"]) is trades
 
 
-async def test_floor_comes_from_config(sim, monkeypatch):
+async def test_floor_comes_from_the_accounts_settings(sim, monkeypatch):
     _force_score(monkeypatch, 80)
-    monkeypatch.setattr(pt, "get_settings", lambda: SimpleNamespace(min_confidence=81))
+    await reset_db({**SETTINGS, "confidence_threshold": 81})
     assert (await sim.scan_at(11, 0))["trades_opened"] == 0
 
 
