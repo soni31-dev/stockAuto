@@ -539,6 +539,15 @@ class TestNewTrades:
             await s.commit()
         assert (await sim.scan_at(11, 0))["trades_opened"] > 0
 
+    async def test_no_price_counts_while_the_feed_is_down(self, world):
+        await open_live(world)
+        world.broker.price = None
+        await monitor(world)
+        world.broker.price = 100.0              # back, but not yet confirmed by the monitor
+        async with get_async_session() as s:
+            assert await loss_limit.live_prices(
+                s, ACCOUNT_ID, LIVE, world.client, ["NSE:OTHER-EQ"]) == {}
+
     async def test_open_again_after_recovery(self, sim, world):
         symbol = sim.symbols[0]
         price = sim.fyers.quotes({"symbols": symbol})["d"][0]["v"]["lp"]

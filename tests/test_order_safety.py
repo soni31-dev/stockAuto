@@ -184,6 +184,17 @@ class TestSend:
         assert order_store.rows[tag].status == orders.PLACED
         assert not orders.never_sent(order_store.rows[tag])
 
+    async def test_sent_while_nothing_could_be_noted_is_not_taken_for_unsent(
+            self, alerts, order_store):
+        tag = await orders.prepare(ACCOUNT_ID, MARKET, orders.STOP_LOSS)
+        attempted, mark = order_store.attempted, order_store.mark
+        order_store.attempted = order_store.mark = AsyncMock(side_effect=RuntimeError("db down"))
+        await orders.send(client_for(FakeBroker()), ACCOUNT_ID, MARKET, orders.STOP_LOSS,
+                          tag=tag, prepared=True)
+        order_store.attempted, order_store.mark = attempted, mark    # back up again
+        await orders.release(tag)
+        assert order_store.rows[tag].status == orders.PENDING
+
     async def test_blocked_if_state_cannot_be_read(self, order_store):
         order_store.unresolved = AsyncMock(side_effect=RuntimeError("db down"))
         assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
@@ -387,6 +398,20 @@ class TestEntry:
         protected_once(broker)
         assert len(await positions()) == 1
 
+    @pytest.mark.parametrize("held,sold", [(10, 10), (4, 4), (0, 0), (-10, 0)])
+    async def test_emergency_exit_never_sells_more_than_is_held(self, world, held, sold):
+        broker = FakeBroker("ok", "reject")
+        real = broker.place_order
+
+        def then_held(data):
+            result = real(data)
+            if len(broker.sent) == 2:       # after the stop-loss was refused
+                broker.net = {SYMBOL: held} if held else {}
+            return result
+        broker.place_order = then_held
+        await enter(client_for(broker))
+        assert [o["qty"] for o in broker.sent[2:]] == ([sold] if sold else [])
+
     async def test_successful_emergency_exit_leaves_nothing(self, world):
         broker = FakeBroker("ok", "reject")
         client = client_for(broker)
@@ -530,6 +555,14 @@ class TestRestartMidOrder:
                         "stopPrice": 98, "orderTag": "SAold"})
         await self._restart(client_for(broker))
         assert broker.net == {"NSE:ORPHAN-EQ": 0} and broker.working_stops == []
+
+    async def test_orphan_with_an_unresolved_order_is_left_alone(self, world):
+        broker = FakeBroker()
+        broker.net = {"NSE:ORPHAN-EQ": 5}
+        await orders.store.record("T1", ACCOUNT_ID, "NSE:ORPHAN-EQ", orders.CLOSE, {}, None, None)
+        await orders.store.attempted("T1")
+        await self._restart(client_for(broker))
+        assert broker.sent == [] and any("NOT closing" in a for a in world)
 
     async def test_orphan_with_someone_elses_order_is_left_alone(self, world):
         broker = FakeBroker()
