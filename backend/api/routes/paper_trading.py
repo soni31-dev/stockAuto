@@ -52,6 +52,7 @@ from backend.core.volume_profile import (
 from backend.database import get_async_session
 from backend.models.paper_position import PaperPosition
 from backend.models.position import Position
+from backend.services.critical_alert import send_critical_alert
 from backend.services.paper_trading import (
     get_open_paper_positions,
     get_paper_trading_summary,
@@ -486,6 +487,79 @@ def _get_all_fyers_clients() -> dict:
     return clients
 
 
+async def _own_account_client(position: Position, clients: dict, context: str):
+    """The FYERS client of the account that opened ``position``, or None.
+
+    An order for this position may only ever go through its own account, so
+    when that account has no authenticated client this alerts and returns None
+    — it never substitutes another account's client. Doing so would open a
+    fresh position in the wrong account and leave the real one open.
+    """
+    client = clients.get(str(position.account_id))
+    if client is not None:
+        return client
+    await send_critical_alert(
+        f"no-client:{position.account_id}:{position.symbol}",
+        f"{context}: live position {position.symbol} {position.direction} "
+        f"qty={position.quantity} NOT managed — account {position.account_id} has no "
+        f"authenticated FYERS client. Reconnect that account or close it manually.",
+    )
+    return None
+
+
+async def _alert_unmanaged_live_positions(context: str) -> None:
+    """Alert for every open live position whose account is not connected."""
+    try:
+        clients = _get_all_fyers_clients()
+        async with get_async_session() as session:
+            rows = (await session.execute(
+                select(Position).where(Position.status == "OPEN")
+            )).scalars().all()
+        for position in rows:
+            await _own_account_client(position, clients, context)
+    except Exception as exc:
+        logger.error("%s: could not check for unmanaged live positions: %s", context, exc)
+
+
+async def close_live_positions(reason: str, account_id: str | None = None) -> tuple[int, int]:
+    """Close open live positions, each through its own account's client.
+
+    Covers every account, or just ``account_id``. Positions that can't be
+    closed are alerted on and left OPEN. Returns (closed, total).
+    """
+    clients = _get_all_fyers_clients()
+    query = select(Position).where(Position.status == "OPEN")
+    if account_id is not None:
+        query = query.where(Position.account_id == account_id)
+
+    closed = 0
+    async with get_async_session() as session:
+        positions = (await session.execute(query)).scalars().all()
+        for position in positions:
+            try:
+                client = await _own_account_client(position, clients, reason)
+                if client is None:
+                    continue
+                # Reference price; the actual fill replaces it when readable.
+                exit_price = float(position.entry_price)
+                try:
+                    quote = client._fyers_model.quotes(data={"symbols": position.symbol})
+                    if quote.get("s") == "ok" and quote.get("d"):
+                        exit_price = float(quote["d"][0]["v"]["lp"])
+                except Exception as exc:
+                    logger.warning("Quote failed for %s: %s", position.symbol, exc)
+
+                if await _close_live_position(client, position, reason, exit_price, session):
+                    closed += 1
+            except Exception as exc:
+                await send_critical_alert(
+                    f"close-failed:{position.account_id}:{position.symbol}",
+                    f"{reason}: closing {position.symbol} (account {position.account_id}) "
+                    f"raised: {exc}. Position may still be OPEN.",
+                )
+    return closed, len(positions)
+
+
 def _fetch_candles(fyers_client, symbol: str, resolution: str, days: int) -> list:
     """Fetch candles from FYERS API."""
     IST = timezone(timedelta(hours=5, minutes=30))
@@ -863,6 +937,13 @@ async def _close_live_position(fyers_client, position: Position, reason: str, ex
             if sl_cancelled:
                 await _replace_protective_sl(fyers_client, position)
             await db_session.commit()
+            # Covers an expired token too: the broker rejects the order.
+            await send_critical_alert(
+                f"close-failed:{position.account_id}:{position.symbol}",
+                f"{reason}: FYERS rejected the close of {position.symbol} "
+                f"qty={position.quantity} (account {position.account_id}): {close_error}. "
+                f"Position is still OPEN.",
+            )
             return False
     else:
         exit_price = _order_fill_price(fyers_client, close_order_id) or exit_price
@@ -967,6 +1048,7 @@ async def _execute_paper_scan():
         fyers_client = _get_fyers_client()
         if not fyers_client:
             scan_result["errors"].append("No authenticated FYERS account")
+            await _alert_unmanaged_live_positions("Scan")
             return
 
         # Market calendar gate — skip the entire scan on weekends/NSE holidays.
@@ -1346,7 +1428,7 @@ async def _execute_paper_scan():
             scan_result["errors"].append(f"Position update: {str(e)[:100]}")
 
         # --- PHASE 1B: Update live Position records — check SL, 2R target, trailing ---
-        if live_mode_active and all_live_clients:
+        if live_mode_active:
             try:
                 db_live_upd = get_async_session()
                 async with db_live_upd as live_session:
@@ -1357,12 +1439,10 @@ async def _execute_paper_scan():
 
                     for lpos in live_open_pos:
                         try:
-                            # Pick the FYERS client for this account
-                            live_fyers = all_live_clients.get(str(lpos.account_id))
-                            if not live_fyers:
-                                # Try any available client
-                                live_fyers = next(iter(all_live_clients.values()), None)
-                            if not live_fyers:
+                            live_fyers = await _own_account_client(
+                                lpos, all_live_clients, "Live monitoring"
+                            )
+                            if live_fyers is None:
                                 continue
 
                             quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
@@ -2324,58 +2404,12 @@ async def _execute_auto_squareoff():
         if closed or open_positions:
             logger.info("Auto square-off (paper): %d/%d positions closed", closed, len(open_positions))
 
-    # --- Live positions: place market close orders at broker ---
-    all_live_clients = _get_all_fyers_clients()
-    if not all_live_clients:
-        if not closed:
-            logger.info("Auto square-off: no open positions")
-        return
-
-    db_live = get_async_session()
-    async with db_live as live_session:
-        live_result = await live_session.execute(
-            select(Position).where(Position.status == "OPEN")
-        )
-        live_open = live_result.scalars().all()
-
-        if not live_open:
-            if not closed:
-                logger.info("Auto square-off: no open positions")
-            return
-
-        live_closed = 0
-        for lpos in live_open:
-            try:
-                live_fyers = all_live_clients.get(str(lpos.account_id))
-                if not live_fyers:
-                    live_fyers = next(iter(all_live_clients.values()), None)
-                if not live_fyers:
-                    logger.error("Auto square-off: no FYERS client for acct %s", lpos.account_id)
-                    continue
-
-                # Get current price for P&L
-                exit_price = float(lpos.entry_price)
-                try:
-                    quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
-                    if quote.get("s") == "ok" and quote.get("d"):
-                        exit_price = float(quote["d"][0]["v"]["lp"])
-                except Exception:
-                    pass
-
-                ok = await _close_live_position(
-                    live_fyers, lpos, "AUTO_SQUAREOFF", exit_price, live_session,
-                )
-                if ok:
-                    live_closed += 1
-                    logger.warning(
-                        "LIVE AUTO SQUAREOFF: %s %s qty=%d exit=%.2f",
-                        lpos.symbol, lpos.direction, lpos.quantity, exit_price,
-                    )
-            except Exception as exc:
-                logger.error("Live squareoff failed for %s: %s", lpos.symbol, exc)
-
-        await live_session.commit()
-        logger.info("Auto square-off (live): %d/%d positions closed", live_closed, len(live_open))
+    # --- Live positions: each closed through its own account's client ---
+    live_closed, live_total = await close_live_positions("AUTO_SQUAREOFF")
+    if live_total:
+        logger.warning("Auto square-off (live): %d/%d positions closed", live_closed, live_total)
+    elif not closed:
+        logger.info("Auto square-off: no open positions")
 
 
 async def _execute_stock_selection():

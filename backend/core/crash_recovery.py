@@ -46,6 +46,22 @@ class CrashRecoveryManager:
                 db_positions = await self._get_db_open_positions(
                     db_session, account_id
                 )
+                if broker_positions is None:
+                    # Unknown is not "flat": reconciling against an empty list
+                    # would mark real open positions CLOSED.
+                    if db_positions:
+                        from backend.services.critical_alert import send_critical_alert
+                        await send_critical_alert(
+                            f"recovery:{account_id}",
+                            f"Crash recovery: broker positions unavailable for account "
+                            f"{account_id}; {len(db_positions)} open position(s) NOT verified.",
+                        )
+                    summary[account_id] = {
+                        "skipped": "broker positions unavailable",
+                        "orphans": 0, "stale": 0, "matched": 0,
+                        "broker_total": 0, "db_total": len(db_positions),
+                    }
+                    continue
                 # 3. Reconcile
                 result = await self._reconcile(
                     account_id, broker_positions, db_positions, client, db_session
@@ -68,8 +84,8 @@ class CrashRecoveryManager:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    async def _get_broker_positions(self, client) -> list[dict]:
-        """Fetch positions from FYERS API.
+    async def _get_broker_positions(self, client) -> list[dict] | None:
+        """Fetch positions from FYERS API; None if they can't be read.
 
         Uses the low-level ``_fyers_model.positions()`` call which returns
         ``{"s": "ok", "netPositions": [...]}``.
@@ -78,13 +94,15 @@ class CrashRecoveryManager:
             model = getattr(client, "_fyers_model", None)
             if model is None:
                 logger.warning("Client has no _fyers_model — skipping broker fetch")
-                return []
+                return None
             result = model.positions()
             if isinstance(result, dict) and result.get("s") == "ok":
                 return result.get("netPositions", result.get("data", []))
         except Exception as e:
             logger.error("Failed to fetch broker positions: %s", e)
-        return []
+        else:
+            logger.error("Broker positions request rejected: %s", result)
+        return None
 
     async def _get_db_open_positions(
         self, session: AsyncSession, account_id: str

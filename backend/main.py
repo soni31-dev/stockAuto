@@ -88,6 +88,10 @@ async def lifespan(app: FastAPI):
                         fyers_clients=fyers_clients,
                     )
                 logger.info("Crash recovery completed for %d accounts", len(fyers_clients))
+            # Open positions on accounts that failed to connect are not
+            # reconciled above — say so instead of skipping them silently.
+            from backend.api.routes.paper_trading import _alert_unmanaged_live_positions
+            await _alert_unmanaged_live_positions("Startup recovery")
         except Exception as e:
             logger.warning("Crash recovery failed (non-fatal): %s", e)
 
@@ -187,26 +191,17 @@ async def lifespan(app: FastAPI):
 
             async def _ks_exit_positions():
                 """Emergency-close all live positions via FYERS."""
-                from backend.api.routes.paper_trading import (
-                    _get_all_fyers_clients, _close_live_position,
-                )
-                clients = _get_all_fyers_clients()
-                if not clients:
-                    return
-                _db = get_async_session()
-                async with _db as _s:
-                    from sqlalchemy import select as _sel
-                    from backend.models.position import Position
-                    result = await _s.execute(
-                        _sel(Position).where(Position.status == "OPEN")
+                from backend.api.routes.paper_trading import close_live_positions
+                try:
+                    closed, total = await close_live_positions("KILL_SWITCH")
+                    if total:
+                        logger.warning("Kill switch: %d/%d live positions closed", closed, total)
+                except Exception as exc:
+                    from backend.services.critical_alert import send_critical_alert
+                    await send_critical_alert(
+                        "kill-switch-exit",
+                        f"KILL SWITCH could not close live positions: {exc}",
                     )
-                    for pos in result.scalars().all():
-                        client = clients.get(str(pos.account_id)) or next(iter(clients.values()), None)
-                        if client:
-                            try:
-                                await _close_live_position(client, pos, "KILL_SWITCH", float(pos.entry_price), _s)
-                            except Exception as exc:
-                                logger.error("Kill switch exit failed for %s: %s", pos.symbol, exc)
 
             kill_switch.set_db_persist(_ks_persist)
             kill_switch.set_exit_positions(lambda: _asyncio.get_event_loop().create_task(_ks_exit_positions()))
