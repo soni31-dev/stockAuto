@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom'
 import PositionsTable from '@/components/positions/PositionsTable'
 import PaperPositionsPanel from '@/components/positions/PaperPositionsPanel'
 import TodayPanel from '@/components/shared/TodayPanel'
+import UnresolvedOrders from '@/components/shared/UnresolvedOrders'
 import UpcomingEventsPanel from '@/components/events/UpcomingEventsPanel'
 import { useEvents } from '@/hooks/useEvents'
 
@@ -19,6 +20,7 @@ export default function Dashboard() {
           Manage Accounts
         </Link>
       </div>
+      <UnresolvedOrders />
       <TodayPanel />
       {/* Live broker positions (from /api/v1/positions via WebSocket) */}
       <PositionsTable />

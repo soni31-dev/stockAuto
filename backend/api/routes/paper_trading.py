@@ -57,7 +57,8 @@ from backend.models.position import Position
 from backend.services import orders
 from backend.services.critical_alert import send_critical_alert
 from backend.services.trading_account import (
-    SettingsUnavailable, accounts_without_quotes, load_settings, load_state, open_positions,
+    FEED, SettingsUnavailable, halted_symbols, load_settings, load_state, open_positions,
+    outages,
 )
 from backend.services.paper_trading import (
     get_open_paper_positions,
@@ -159,10 +160,11 @@ async def list_paper_positions(
     )
     positions = result.scalars().all()
     # While an account's quotes are down its stored prices are out of date.
-    down = await accounts_without_quotes(db, PAPER)
+    down = await outages(db, PAPER)
 
     def is_stale(p) -> bool:
-        return p.status == "OPEN" and p.owner_account_id in down
+        missing = down.get(p.owner_account_id, ())
+        return p.status == "OPEN" and (p.symbol in missing or FEED in missing)
 
     return {
         "quotes_down": any(is_stale(p) for p in positions),
@@ -575,9 +577,9 @@ _position_lock = asyncio.Lock()
 
 
 async def close_paper_positions(
-    reason: str, account_id: str | None = None,
+    reason: str, account_id: str | None = None, symbol: str | None = None,
 ) -> tuple[int, int]:
-    """Close open paper positions (all, or one account's) at the live price.
+    """Close open paper positions (all, one account's, or one symbol's) at the live price.
 
     With no quote there is no live price: the last known one is used and the
     exit reason says so.
@@ -585,6 +587,8 @@ async def close_paper_positions(
     query = select(PaperPosition).where(PaperPosition.status == "OPEN")
     if account_id is not None:
         query = query.where(PaperPosition.owner_account_id == account_id)
+    if symbol is not None:
+        query = query.where(PaperPosition.symbol == symbol)
 
     closed = 0
     async with _position_lock, get_async_session() as session:
@@ -610,16 +614,20 @@ async def close_paper_positions(
     return closed, len(rows)
 
 
-async def close_live_positions(reason: str, account_id: str | None = None) -> tuple[int, int]:
+async def close_live_positions(
+    reason: str, account_id: str | None = None, symbol: str | None = None,
+) -> tuple[int, int]:
     """Close open live positions, each through its own account's client.
 
-    Covers every account, or just ``account_id``. Positions that can't be
+    Covers everything, or just ``account_id`` and/or ``symbol``. Positions that can't be
     closed are alerted on and left OPEN. Returns (closed, total).
     """
     clients = _get_all_fyers_clients()
     query = select(Position).where(Position.status == "OPEN")
     if account_id is not None:
         query = query.where(Position.account_id == account_id)
+    if symbol is not None:
+        query = query.where(Position.symbol == symbol)
 
     closed = 0
     async with _position_lock, get_async_session() as session:
@@ -954,10 +962,10 @@ def _compute_indicators(candles, direction: str) -> dict:
     }
 
 
-async def settle_position_exits(fyers_client, position) -> bool:
+async def settle_position_exits(fyers_client, position, session) -> bool:
     from backend.services.order_recovery import settle_position_exits as settle
     try:
-        return await settle(fyers_client, position)
+        return await settle(fyers_client, position, session)
     except Exception as exc:
         logger.error("Can't check earlier exit orders of %s: %s", position.symbol, exc)
         return False
@@ -979,16 +987,35 @@ async def _close_live_position(
     When any of this can't be established, no order is sent, an alert goes
     out, and the row stays OPEN for the next scan to retry.
 
+    The close, and a stop-loss to put back if it fails, are saved before the
+    SL is touched; if the database can't save them, the SL is left alone.
+
     ``exit_price`` is a reference price, None if unknown; the actual fill
     replaces it when the order book shows it. Returns True if closed, False if still open.
     """
+    tags: list[str] = []
+    try:
+        return await _close_live(
+            fyers_client, position, reason, exit_price, db_session, part, tags)
+    finally:
+        await orders.release(*tags)     # whichever wasn't needed
+
+
+async def _close_live(
+    fyers_client, position: Position, reason: str, exit_price: float | None, db_session,
+    part: int | None, tags: list[str],
+) -> bool:
     sign = 1 if position.direction == "LONG" else -1
+    account_id, symbol = position.account_id, position.symbol
 
     async def refuse(why: str) -> bool:
-        await db_session.commit()
+        try:
+            await db_session.commit()
+        except Exception as exc:
+            why += f"; the database is not working either ({exc})"
         await send_critical_alert(
-            f"close-unsafe:{position.account_id}:{position.symbol}",
-            f"{reason}: {position.symbol} (account {position.account_id}) is still OPEN "
+            f"close-unsafe:{account_id}:{symbol}",
+            f"{reason}: {symbol} (account {account_id}) is still OPEN "
             f"— {why}. Will retry; check it at the broker.",
         )
         return False
@@ -998,6 +1025,8 @@ async def _close_live_position(
         # P&L — and the loss limit computed from them — cover the whole trade.
         done = getattr(position, "partial_exit_qty", None) or 0
         if done:
+            if price is not None:
+                _add_exit_fill(position, position.quantity, price)
             total = position.quantity + done
             if price is not None:
                 price = round((position.quantity * price
@@ -1022,10 +1051,7 @@ async def _close_live_position(
     flat = f"{reason}|BROKER_ALREADY_FLAT"
 
     # 0. An earlier close or stop-loss may have been sent without an answer.
-    if not await settle_position_exits(fyers_client, position):
-        return await refuse(
-            "an earlier exit order is in an unknown state, so another could open the "
-            "opposite side")
+    settled = await settle_position_exits(fyers_client, position, db_session)
 
     # 1. Look before touching anything: with the state unknown, the SL stays.
     net = _broker_net_qty(fyers_client, position.symbol)
@@ -1033,8 +1059,38 @@ async def _close_live_position(
         return await refuse("the broker's positions can't be read")
     if net * sign < 0:
         return await refuse(f"the broker shows the opposite side (net quantity {net})")
+    if net and not settled:
+        return await refuse(
+            "an earlier exit order is in an unknown state, so another could open the "
+            "opposite side. Check FYERS, then press Resolve on the dashboard")
 
-    # 2. Get the standing exit order out of the way.
+    # 2. Save what may be sent, before touching the stop-loss.
+    payload = {
+        "symbol": symbol,
+        "qty": min(part or position.quantity, position.quantity, abs(net)),
+        "type": 2,           # MARKET order
+        "side": -sign,
+        "productType": "INTRADAY",
+        "limitPrice": 0,
+        "stopPrice": 0,
+        "validity": "DAY",
+        "disclosedQty": 0,
+        "offlineOrder": False,
+    }
+    close_tag = sl_tag = None
+    if net:
+        try:
+            close_tag = await orders.prepare(account_id, payload, orders.CLOSE)
+            tags.append(close_tag)
+            sl_tag = await orders.prepare(
+                account_id, _restored_sl(position), orders.STOP_LOSS)
+            tags.append(sl_tag)
+        except Exception as exc:
+            return await refuse(
+                f"the database could not save its close order ({exc}), so nothing was sent "
+                f"and its stop-loss at the broker stays in place")
+
+    # 3. Get the standing exit order out of the way.
     if position.sl_order_id:
         cancelled = False
         try:
@@ -1049,11 +1105,13 @@ async def _close_live_position(
         filled, fill_price, status = state or (0, 0.0, None)
 
         if filled >= position.quantity:
+            await orders.store.finish_order(account_id, position.sl_order_id, db_session)
             logger.warning("%s: SL of %s already executed — no close order sent",
                            reason, position.symbol)
             return await finish(fill_price or exit_price, flat)
 
         if net == 0:
+            await orders.store.finish_order(account_id, position.sl_order_id, db_session)
             return await finish(exit_price, flat)
 
         if not cancelled and status not in _DEAD_ORDER_STATUSES | {_ORDER_FILLED}:
@@ -1065,19 +1123,21 @@ async def _close_live_position(
         # so a retry can't count that same fill again.
         if filled:
             _book_partial_exit(position, filled, fill_price)
+        await orders.store.finish_order(account_id, position.sl_order_id, db_session)
         position.sl_order_id = None
-        await db_session.commit()
+        # Not committed yet: if this dies here, the next try sees the same SL
+        # again and accounts for it the same way.
 
         net = _broker_net_qty(fyers_client, position.symbol)
         if net is None:
-            await _replace_protective_sl(fyers_client, position)
+            await _replace_protective_sl(fyers_client, position, sl_tag)
             return await refuse("the broker's positions became unreadable")
         if net * sign < 0:
             return await refuse(f"the broker shows the opposite side (net quantity {net})")
 
     if part and net and position.partial_exit_qty:
         # Some of it has been sold already (by the SL or an earlier try).
-        await _replace_protective_sl(fyers_client, position)
+        await _replace_protective_sl(fyers_client, position, sl_tag)
         await db_session.commit()
         return False
 
@@ -1086,23 +1146,18 @@ async def _close_live_position(
                        reason, position.symbol)
         return await finish(exit_price, flat)
 
-    # 3. Close what is ours, and never more than the broker holds.
+    # 4. Close what is ours, and never more than the broker holds.
     quantity = min(part or position.quantity, position.quantity, abs(net))
-    resp = await orders.send(fyers_client, position.account_id, {
-        "symbol": position.symbol,
-        "qty": quantity,
-        "type": 2,           # MARKET order
-        "side": -sign,
-        "productType": "INTRADAY",
-        "limitPrice": 0,
-        "stopPrice": 0,
-        "validity": "DAY",
-        "disclosedQty": 0,
-        "offlineOrder": False,
-    }, orders.CLOSE)
+    payload["qty"] = quantity
+    resp = await orders.send(
+        fyers_client, account_id, payload, orders.CLOSE, tag=close_tag, prepared=True)
     if orders.is_unknown(resp):
-        # No stop-loss either: with the close it would sell twice. Recovery
-        # (every 20 s) settles it, and puts the stop back if needed.
+        # Not sent again. If the books can be read, don't list it, and the
+        # whole position is still there, its stop-loss goes back; should the
+        # close turn up after all, recovery cancels the stop.
+        if (orders.find(fyers_client, close_tag) == orders.ABSENT
+                and _broker_net_qty(fyers_client, symbol) == net):
+            await _replace_protective_sl(fyers_client, position, sl_tag)
         return await refuse("no answer from FYERS about its close order")
     order_id = (resp.order_id or "?") if resp.success else None
 
@@ -1114,13 +1169,13 @@ async def _close_live_position(
             return await finish(exit_price, flat)
         # Covers an expired token too: the broker rejects the order.
         if position.sl_order_id is None:
-            await _replace_protective_sl(fyers_client, position)
+            await _replace_protective_sl(fyers_client, position, sl_tag)
         return await refuse(f"FYERS rejected the close of {quantity}: {error}")
 
     logger.warning("LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
                    position.symbol, position.direction, quantity, reason, order_id)
 
-    # 4. Accepted isn't filled: FYERS turns market orders into price-protected
+    # 5. Accepted isn't filled: FYERS turns market orders into price-protected
     # limit orders, which can stay pending or be rejected later.
     state = _order_state(fyers_client, order_id)
     for _ in range(_CLOSE_FILL_POLLS):
@@ -1132,16 +1187,18 @@ async def _close_live_position(
     filled, fill_price, status = state or (0, 0.0, None)
     if part:
         return await _finish_partial_exit(
-            fyers_client, position, order_id, quantity, state, db_session, refuse)
+            fyers_client, position, order_id, quantity, state, db_session, refuse,
+            close_tag, sl_tag)
     if status in _LIVE_ORDER_STATUSES:
         # Keep it as the standing exit order: the next attempt cancels it and
         # accounts for its fills before sending anything else.
         position.sl_order_id = order_id
         return await refuse(f"close order {order_id} is pending ({filled}/{quantity} filled)")
+    await orders.store.mark(close_tag, orders.DONE, session=db_session)
     if status in _DEAD_ORDER_STATUSES and filled < quantity:
         if filled:
             _book_partial_exit(position, filled, fill_price)
-        await _replace_protective_sl(fyers_client, position)
+        await _replace_protective_sl(fyers_client, position, sl_tag)
         return await refuse(f"close order {order_id} ended with {filled}/{quantity} filled")
 
     return await finish(fill_price or exit_price, reason)
@@ -1149,6 +1206,7 @@ async def _close_live_position(
 
 async def _finish_partial_exit(
     fyers_client, position: Position, order_id: str, quantity: int, state, db_session, refuse,
+    close_tag: str, sl_tag: str,
 ) -> bool:
     """Book a partial exit's fills and protect what's left."""
     if state is not None and state[2] in _LIVE_ORDER_STATUSES:
@@ -1164,13 +1222,14 @@ async def _finish_partial_exit(
         position.sl_order_id = order_id
         return await refuse(f"partial exit order {order_id} can't be confirmed")
 
+    await orders.store.mark(close_tag, orders.DONE, session=db_session)
     filled, price, _ = state
     if filled:
         _book_partial_exit(position, filled, price)
         if position.quantity > 0:
             position.sl_price = float(
                 round_stop(position.symbol, position.entry_price, position.direction))
-    await _replace_protective_sl(fyers_client, position)
+    await _replace_protective_sl(fyers_client, position, sl_tag)
     await db_session.commit()
     return False
 
@@ -1191,9 +1250,17 @@ def _book_partial_exit(position: Position, quantity: int, price: float) -> None:
     position.partial_exit_price = round((prev_qty * prev_price + quantity * price) / total, 4)
     position.partial_exit_qty = total
     position.partial_exit_time = datetime.now(IST)
+    _add_exit_fill(position, quantity, price)
     position.quantity -= quantity
     logger.warning("%s: %d exited @ %.2f, %d still open",
                    position.symbol, quantity, price, position.quantity)
+
+
+def _add_exit_fill(position, quantity: int, price: float) -> None:
+    """Remember one exit order, for exact charges."""
+    # A new list: changing the old one in place would not be saved.
+    position.exit_fills = [*(getattr(position, "exit_fills", None) or []),
+                           [float(price), int(quantity)]]
 
 
 def _broker_net_qty(fyers_client, symbol: str) -> int | None:
@@ -1231,18 +1298,29 @@ def _order_state(fyers_client, order_id: str) -> tuple[int, float, int | None] |
     return None
 
 
-async def _replace_protective_sl(fyers_client, position: Position) -> None:
-    """Place a new SL after the old one was cancelled (a failed or partial close)."""
+def _restored_sl(position: Position) -> dict:
+    """A stop-loss order for what is open."""
     from backend.core.live_executor import _build_sl_order
     req = LiveTradeRequest(
         account_id=str(position.account_id), symbol=position.symbol,
-        timeframe=position.timeframe or "", direction=position.direction,
+        timeframe=getattr(position, "timeframe", None) or "", direction=position.direction,
         quantity=int(position.quantity), entry_price=float(position.entry_price),
         stop_loss_price=float(position.sl_price), pattern_name="SL_RESTORE",
         confidence_score=0,
     )
+    return _build_sl_order(req)
+
+
+async def _replace_protective_sl(
+    fyers_client, position: Position, tag: str | None = None,
+) -> None:
+    """Place a new SL after the old one was cancelled (a failed or partial close).
+
+    ``tag``: it was saved beforehand (see orders.prepare).
+    """
     resp = await orders.send(
-        fyers_client, position.account_id, _build_sl_order(req), orders.STOP_LOSS)
+        fyers_client, position.account_id, _restored_sl(position), orders.STOP_LOSS,
+        tag=tag, prepared=tag is not None)
     if orders.is_unknown(resp):
         return      # already alerted; recovery attaches it or places another
     if resp.success and resp.order_id:
@@ -1392,6 +1470,10 @@ async def _place_trade(
                 session, book.account_id, mode, book.manager,
                 [symbol, *(p["symbol"] for p in book.open)])
             state = await load_state(session, book.account_id, mode, marks)
+            stopped = await halted_symbols(session, book.account_id, mode)
+        if symbol in stopped:
+            skip("symbol_halted", "stopped for today: it had no live price")
+            continue
         if symbol not in marks:
             skip("quotes_down", "no live prices, so no new trades")
             continue
@@ -1789,6 +1871,8 @@ async def _execute_paper_scan():
                                         partial_pnl = round(pnl_per_share * half_qty, 2)
                                         pos.quantity = pos.quantity - half_qty
                                         pos.slippage_applied = 1.0  # Mark partial taken
+                                        pos.earlier_exits = [
+                                            *(pos.earlier_exits or []), [float(ltp), half_qty]]
 
                                         # Move SL to breakeven on remaining
                                         pos.stop_loss = pos.entry_price
@@ -2659,15 +2743,28 @@ async def _execute_paper_scan():
 
 async def _execute_auto_squareoff():
     """Close all open paper AND live positions at current market prices."""
-    closed, total = await close_paper_positions("AUTO_SQUAREOFF")
-    if total:
-        logger.info("Auto square-off (paper): %d/%d positions closed", closed, total)
+    closed = live_closed = live_total = total = 0
+    try:
+        closed, total = await close_paper_positions("AUTO_SQUAREOFF")
+        if total:
+            logger.info("Auto square-off (paper): %d/%d positions closed", closed, total)
+    except Exception as exc:
+        logger.error("Auto square-off (paper) failed: %s", exc)
 
     # --- Live positions: each closed through its own account's client ---
-    live_closed, live_total = await close_live_positions("AUTO_SQUAREOFF")
-    if live_total:
-        logger.warning("Auto square-off (live): %d/%d positions closed", live_closed, live_total)
-    elif not closed:
+    try:
+        live_closed, live_total = await close_live_positions("AUTO_SQUAREOFF")
+        if live_total:
+            logger.warning("Auto square-off (live): %d/%d positions closed",
+                           live_closed, live_total)
+    except Exception as exc:
+        await send_critical_alert(
+            "auto-squareoff",
+            f"SQUARE-OFF FAILED: {exc}. If the database is down nothing can be sent safely; "
+            f"live positions rely on their stop-losses at the broker and on FYERS' own "
+            f"intraday square-off. Check FYERS now.")
+        return
+    if not total and not live_total:
         logger.info("Auto square-off: no open positions")
 
 

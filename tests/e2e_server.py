@@ -53,6 +53,9 @@ class MockFyers:
     def orderbook(self):
         return {"s": "ok", "orderBook": []}
 
+    def tradebook(self):
+        return {"s": "ok", "tradeBook": []}
+
     def history(self, data):
         return {"s": "ok", "candles": []}
 
@@ -109,6 +112,16 @@ async def scenario(name: str):
     elif name == "loss-limit":
         await _seed(SETTINGS, loss=1400.0)
         await loss_limit.check_loss_limits()   # the real enforcement
+    elif name == "unknown-order":
+        await _seed(SETTINGS)
+        async with get_async_session() as s:
+            for tag, symbol, age in (("SAold", "NSE:SBIN-EQ", 90), ("SAnew", "NSE:TCS-EQ", 5)):
+                await s.execute(text(
+                    "INSERT INTO order_intents (tag, account_id, symbol, purpose, status, "
+                    "payload, attempts, created_at) VALUES (:t, :a, :s, 'ENTRY', 'UNKNOWN', "
+                    "'{\"qty\": 10, \"side\": 1}', 1, NOW() - :age * INTERVAL '1 second')"),
+                    {"t": tag, "a": ACCOUNT_ID, "s": symbol, "age": age})
+            await s.commit()
     elif name == "quotes-down":
         await _seed(SETTINGS)
         await loss_limit.check_loss_limits()

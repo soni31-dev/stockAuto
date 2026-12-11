@@ -30,7 +30,7 @@ const test = base.extend<{ problems: { allowStatus: (...codes: number[]) => void
   ],
 })
 
-async function scenario(name: 'normal' | 'no-settings' | 'loss-limit' | 'quotes-down') {
+async function scenario(name: 'normal' | 'no-settings' | 'loss-limit' | 'quotes-down' | 'unknown-order') {
   const res = await fetch(`${API}/__e2e/scenario/${name}`, { method: 'POST' })
   expect(res.ok, `scenario ${name}`).toBe(true)
 }
@@ -408,7 +408,7 @@ test.describe('Quotes down', () => {
     const panel = page.getByText('Today · sim').locator('..')
     await expect(panel).toContainText('P&L after charges: unknown')
     await expect(panel).toContainText('Loss limit used: unknown')
-    await expect(page.getByText(/Live prices are unavailable/)).toBeVisible()
+    await expect(page.getByText('No live price for SBIN: P&L is unknown.')).toBeVisible()
     const row = page.getByRole('row').filter({ hasText: 'SBIN' })
     await expect(row.getByRole('cell', { name: 'unknown' })).toBeVisible()
     await page.screenshot({ path: `${SHOTS}/quotes-down.png`, fullPage: true })
@@ -475,4 +475,57 @@ test.describe('API rate limit', () => {
     expect(during).toBeGreaterThan(0) // caught up
     await expect(page.getByRole('alert')).toHaveCount(0)
   })
+})
+
+test.describe('Unconfirmed orders', () => {
+  test.beforeEach(async ({ page }) => {
+    await scenario('unknown-order')
+    await signIn(page)
+    await page.goto('/')
+  })
+  test.afterAll(() => scenario('normal'))
+
+  test('are shown, and can be resolved once FYERS has been checked', async ({ page }) => {
+    const panel = page.getByRole('region', { name: 'Unconfirmed orders' })
+    await expect(panel).toContainText('SBIN · Entry: BUY 10')
+    // The newer one is still being looked for.
+    await expect(panel).toContainText('Checking with FYERS…')
+    await expect(panel.getByRole('button', { name: 'Resolve' })).toHaveCount(1)
+
+    await panel.getByRole('button', { name: 'Resolve' }).click()
+    const dialog = page.getByRole('dialog')
+    const confirm = dialog.getByRole('button', { name: /I checked FYERS/ })
+    await expect(confirm).toBeDisabled() // until a choice is made
+    await page.screenshot({ path: `${SHOTS}/resolve-order.png` })
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(panel).toContainText('SBIN')
+
+    await panel.getByRole('button', { name: 'Resolve' }).click()
+    await dialog.getByLabel('FYERS never got it').check()
+    await confirm.click()
+    await expect(page.getByText('SBIN order resolved')).toBeVisible()
+    await expect(panel).not.toContainText('SBIN')
+    await page.reload()
+    await expect(panel).toContainText('TCS')
+    await expect(panel).not.toContainText('SBIN')
+  })
+
+  test('a non-admin cannot resolve one', async ({ page, problems }) => {
+    problems.allowStatus(403)
+    await signIn(page, 'viewer')
+    await page.reload()
+    await page.getByRole('button', { name: 'Resolve' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('FYERS never got it').check()
+    await dialog.getByRole('button', { name: /I checked FYERS/ }).click()
+    await expect(dialog.getByRole('alert')).toContainText('Admin permission required')
+  })
+})
+
+test('no unconfirmed orders, no panel', async ({ page }) => {
+  await scenario('normal')
+  await signIn(page)
+  await page.goto('/')
+  await expect(page.getByText('Today · sim')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Unconfirmed orders' })).toHaveCount(0)
 })

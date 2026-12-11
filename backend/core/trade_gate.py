@@ -34,6 +34,8 @@ class AccountState:
     halted: bool = False             # stopped for the day
     halt_reason: str | None = None
     pnl_known: bool = True           # False: some open position has no price
+    # ...but each of those is stopped for the day and counted at its stop-loss.
+    pnl_assumed: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,7 +112,7 @@ def plan_trade(
     if state.halted:
         return Skip(LIMITS, "halted", "trading stopped for today: "
                     + HALT_REASONS.get(state.halt_reason, "loss limit hit"))
-    if not state.pnl_known:
+    if not (state.pnl_known or state.pnl_assumed):
         return Skip(LIMITS, "pnl_unknown", "today's P&L can't be worked out (no live prices)")
     if confidence < settings.confidence_threshold:
         return Skip(LIMITS, "confidence",

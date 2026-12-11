@@ -73,6 +73,11 @@ class Settings(BaseSettings):
 
     # No live prices for this long with positions open: close them all.
     quote_outage_squareoff_seconds: int = Field(default=120, ge=20)
+    # ...if at least this share of the watchlist has no price. Otherwise only
+    # the stocks without a price are closed.
+    quote_outage_feed_fraction: float = Field(default=0.5, gt=0, le=1)
+    # An order FYERS never confirmed: how long to look for it before asking.
+    order_reconcile_seconds: int = Field(default=60, ge=15)
 
     # System
     max_workers: int = 6

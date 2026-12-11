@@ -35,6 +35,8 @@ def _mock_fyers_client(positions_response=None, place_order_response=None):
         model.positions.return_value = positions_response
     else:
         model.positions.return_value = {"s": "ok", "netPositions": []}
+    model.orderbook.return_value = {"s": "ok", "orderBook": []}
+    model.tradebook.return_value = {"s": "ok", "tradeBook": []}
     client._fyers_model = model
 
     if place_order_response is not None:
@@ -98,7 +100,7 @@ async def test_reconcile_detects_orphans():
 
     broker_pos = _make_broker_position("NSE:ORPHAN-EQ", net_qty=50, side=1)
     session = _mock_db_session(db_positions=[])
-    client = _mock_fyers_client()
+    client = _mock_fyers_client({"s": "ok", "netPositions": [broker_pos]})
 
     result = await manager._reconcile(
         "acct-1", [broker_pos], [], client, session
@@ -186,13 +188,11 @@ async def test_matched_positions_counted():
 
 
 @pytest.mark.asyncio
-async def test_emergency_protect_skips_zero_qty():
-    """Zero-quantity broker position should not trigger SL placement."""
-    manager = CrashRecoveryManager()
-
+async def test_flat_broker_position_is_not_an_orphan():
+    """FYERS lists positions closed today with quantity 0."""
     client = _mock_fyers_client()
     broker_pos = _make_broker_position("NSE:EMPTY-EQ", net_qty=0, side=1)
-
-    await manager._emergency_protect(client, broker_pos, "acct-1")
-
+    result = await CrashRecoveryManager()._reconcile(
+        "acct-1", [broker_pos], [], client, _mock_db_session())
+    assert result["orphans"] == 0
     client.place_order.assert_not_awaited()

@@ -45,6 +45,8 @@ class PaperPosition(Base):
     partial_exit_1r: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false"
     )
+    # The half sold at 1R (a row of its own) as [[price, quantity]].
+    earlier_exits: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     slippage_applied: Mapped[float] = mapped_column(Double, default=0)
     fill_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
     metadata_ = mapped_column("metadata", JSONB, nullable=True)

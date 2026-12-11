@@ -98,6 +98,14 @@ def order_store(request, monkeypatch):
     """Order tracking without a database, and without waiting."""
     from backend.services import orders
     monkeypatch.setattr(orders, "_LOOK_UP_DELAYS", (0, 0, 0))
+    monkeypatch.setattr(orders, "_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(orders, "_LOOK_UP_SECONDS", 0.02)
+
+    class Everyone(set):        # every account has been reconciled
+        def __contains__(self, account_id):
+            return True
+
+    monkeypatch.setattr(orders, "_ready", Everyone())
     if request.node.get_closest_marker("database"):
         return orders.store
     from tests.memory_orders import MemoryIntentStore

@@ -7,7 +7,8 @@ from decimal import Decimal
 
 from sqlalchemy import or_, select, text
 
-from backend.core.trade_gate import AccountState, net_pnl
+from backend.core.charges import trade_charges
+from backend.core.trade_gate import AccountState
 from backend.core.trading_settings import ALL_NAMES, PAPER, TradingSettings, parse_settings
 from backend.models.paper_position import PaperPosition
 from backend.models.position import Position
@@ -126,13 +127,16 @@ async def load_state(
 
     gross = charges = used = D(0)
     open_count = trades = 0
-    known = True
+    known = assumed = True
+    dark = await halted_symbols(session, account_id, mode, day)
 
-    def add(direction, entry, price, quantity):
+    def add(r, price):
         nonlocal gross, charges
-        g, c, _ = net_pnl(direction, entry, price, quantity)
-        gross += g
-        charges += c
+        sign = 1 if r.direction.upper() == "LONG" else -1
+        fills = (getattr(r, "exit_fills", None) or []) if r.status == "OPEN" else []
+        for at, quantity in [*fills, (price, r.quantity)]:
+            gross += sign * (D(str(at)) - D(str(r.entry_price))) * quantity
+        charges += trade_charges(r, price)
 
     for r in rows:
         opened_at = r.entry_time if mode == PAPER else r.opened_at
@@ -147,18 +151,19 @@ async def load_state(
             price = marks.get(r.symbol)
             if price is None:
                 known = False
-            else:
-                add(r.direction, r.entry_price, price, r.quantity)
-            # Part of a live position already exited.
-            done = getattr(r, "partial_exit_qty", None)
-            if done:
-                add(r.direction, r.entry_price, r.partial_exit_price, done)
+                # A stock that is stopped for lack of a price but can't be
+                # closed counts as its worst planned case: its stop-loss.
+                price = r.stop_loss if mode == PAPER else r.sl_price
+                if r.symbol not in dark or price is None:
+                    assumed = False
+                    continue
+            add(r, price)
         elif closed_at and start <= closed_at < end:
             # A live row reconciled at startup has no exit price: assume the stop.
             price = r.exit_price
             if price is None:
                 price = r.stop_loss if mode == PAPER else r.sl_price
-            add(r.direction, r.entry_price, price or r.entry_price, r.quantity)
+            add(r, price or r.entry_price)
 
     halt = (await session.execute(
         text("SELECT reason FROM trading_halts WHERE account_id = :a AND mode = :m AND halt_date = :d"),
@@ -169,6 +174,7 @@ async def load_state(
         net_pnl=gross - charges, gross_pnl=gross, charges=charges,
         open_positions=open_count, trades_today=trades, capital_used=used,
         halted=halt is not None, halt_reason=halt, pnl_known=known,
+        pnl_assumed=not known and assumed,
     )
 
 
@@ -213,36 +219,69 @@ async def record_halt(
 
 # --- Quote outages ----------------------------------------------------------
 
+FEED = "*"   # in place of a symbol: the price feed as a whole
 
-async def start_outage(session, account_id: str, mode: str, now: datetime) -> datetime:
-    """Note that live prices are missing; returns since when (today)."""
+
+async def start_outage(
+    session, account_id: str, mode: str, symbol: str, now: datetime,
+) -> datetime:
+    """Note that a live price (or FEED) is missing; returns since when (today)."""
     since = (await session.execute(
-        text("INSERT INTO quote_outages (account_id, mode, since) VALUES (:a, :m, :now) "
-             "ON CONFLICT (account_id, mode) DO UPDATE SET since = CASE "
+        text("INSERT INTO quote_outages (account_id, mode, symbol, since) "
+             "VALUES (:a, :m, :s, :now) "
+             "ON CONFLICT (account_id, mode, symbol) DO UPDATE SET since = CASE "
              "  WHEN quote_outages.since < :midnight THEN EXCLUDED.since "  # an old day's
              "  ELSE quote_outages.since END RETURNING since"),
-        {"a": account_id, "m": mode, "now": now,
+        {"a": account_id, "m": mode, "s": symbol, "now": now,
          "midnight": datetime.combine(now.astimezone(IST).date(), time.min, IST)},
     )).scalar()
     await session.commit()
     return since
 
 
-async def end_outage(session, account_id: str, mode: str) -> bool:
-    """Prices are back, or no longer needed. True if there was an outage."""
-    row = (await session.execute(
-        text("DELETE FROM quote_outages WHERE account_id = :a AND mode = :m RETURNING 1"),
-        {"a": account_id, "m": mode},
-    )).scalar()
-    await session.commit()
-    return row is not None
-
-
-async def accounts_without_quotes(session, mode: str) -> set[str]:
+async def end_outages(session, account_id: str, mode: str, except_for: set[str]) -> set[str]:
+    """Prices are back, or no longer needed. Returns what has ended."""
     rows = await session.execute(
-        text("SELECT account_id FROM quote_outages WHERE mode = :m"), {"m": mode})
-    return {str(r[0]) for r in rows}
+        text("DELETE FROM quote_outages WHERE account_id = :a AND mode = :m "
+             "AND NOT symbol = ANY(:keep) RETURNING symbol"),
+        {"a": account_id, "m": mode, "keep": list(except_for)})
+    ended = {r[0] for r in rows}
+    await session.commit()
+    return ended
+
+
+async def outages(session, mode: str) -> dict[str, set[str]]:
+    """What has no live price, by account: symbols, or FEED."""
+    found: dict[str, set[str]] = {}
+    for account_id, symbol in await session.execute(
+            text("SELECT account_id, symbol FROM quote_outages WHERE mode = :m"), {"m": mode}):
+        found.setdefault(str(account_id), set()).add(symbol)
+    return found
 
 
 async def accounts_to_monitor(session, mode: str) -> set[str]:
-    return await accounts_trading_today(session, mode) | await accounts_without_quotes(session, mode)
+    return await accounts_trading_today(session, mode) | set(await outages(session, mode))
+
+
+# --- Single stocks stopped for the day --------------------------------------
+
+
+async def halted_symbols(session, account_id: str, mode: str, day: date | None = None) -> set[str]:
+    rows = await session.execute(
+        text("SELECT symbol FROM symbol_halts "
+             "WHERE account_id = :a AND mode = :m AND halt_date = :d"),
+        {"a": account_id, "m": mode, "d": day or today_ist()})
+    return {r[0] for r in rows}
+
+
+async def halt_symbol(session, account_id: str, mode: str, symbol: str, reason: str) -> int:
+    """Stop trading one stock for the day; counts the calls (attempts to close it)."""
+    attempts = (await session.execute(
+        text("INSERT INTO symbol_halts (account_id, mode, symbol, halt_date, reason, "
+             "close_attempts) VALUES (:a, :m, :s, :d, :r, 1) "
+             "ON CONFLICT (account_id, mode, symbol, halt_date) DO UPDATE "
+             "SET close_attempts = symbol_halts.close_attempts + 1 RETURNING close_attempts"),
+        {"a": account_id, "m": mode, "s": symbol, "d": today_ist(), "r": reason},
+    )).scalar()
+    await session.commit()
+    return attempts

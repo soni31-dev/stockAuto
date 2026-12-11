@@ -63,6 +63,29 @@ def costs_with_exits(
     )
 
 
+def trade_charges(row, exit_price) -> Decimal:
+    """A paper or live trade's charges, if what is open goes at ``exit_price``.
+
+    Priced per executed order, like the trade filter. Orders that closed part
+    of the trade earlier are in ``exit_fills`` (live) or ``earlier_exits``
+    (paper, where they have their own row and their share isn't counted twice).
+    """
+    entry, direction = row.entry_price, row.direction
+    fills = _orders(getattr(row, "exit_fills", None))
+    if fills:
+        remaining = [] if row.status == "CLOSED" else [(exit_price, row.quantity)]
+        return costs_with_exits(entry, fills + remaining, direction).charges
+    earlier = _orders(getattr(row, "earlier_exits", None))
+    charges = costs_with_exits(
+        entry, earlier + [(exit_price, row.quantity)], direction).charges
+    return charges - sum(
+        (intraday_costs(entry, p, q, direction).charges for p, q in earlier), D(0))
+
+
+def _orders(value) -> list[tuple]:
+    return [(price, int(q)) for price, q in value] if isinstance(value, list) else []
+
+
 def record_closed_trade_costs(position) -> None:
     """Fill in a closed trade's ``charges`` and ``net_pnl``.
 
@@ -71,8 +94,6 @@ def record_closed_trade_costs(position) -> None:
     """
     if position.status != "CLOSED" or position.exit_price is None or position.pnl is None:
         return
-    charges = intraday_costs(
-        position.entry_price, position.exit_price, position.quantity, position.direction
-    ).charges
+    charges = trade_charges(position, position.exit_price)
     position.charges = float(charges)
     position.net_pnl = float(D(str(position.pnl)) - charges)

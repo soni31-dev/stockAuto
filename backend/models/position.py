@@ -1,7 +1,7 @@
 """Position ORM model for tracking open positions with SL orders."""
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, event, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.core.charges import record_closed_trade_costs
@@ -58,6 +58,8 @@ class Position(Base):
     partial_exit_1r: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false"
     )
+    # Every exit order as [[price, quantity], ...], for exact charges.
+    exit_fills: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     partial_exit_qty: Mapped[int | None] = mapped_column(
         Integer, nullable=True
     )

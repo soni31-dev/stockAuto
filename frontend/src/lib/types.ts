@@ -399,4 +399,17 @@ export interface AccountToday {
   max_open_positions: number | null
   halted: boolean
   halt_reason: string | null
+  without_price: string[]
+  stopped_symbols: string[]
+}
+
+export interface UnresolvedOrder {
+  tag: string
+  account_id: string
+  symbol: string
+  purpose: 'ENTRY' | 'STOP_LOSS' | 'CLOSE'
+  sent_at: string
+  quantity: number
+  side: 'BUY' | 'SELL'
+  needs_you: boolean // false while the app is still looking for it
 }

@@ -40,7 +40,12 @@ export default function TodayPanel() {
           )}
           {!a.pnl_known && (
             <div role="alert" className="mb-3 text-sm text-yellow-400">
-              Live prices are unavailable: P&L is unknown and no new trades will open.
+              No live price for {a.without_price.map(shortSymbol).join(', ')}: P&L is unknown.
+            </div>
+          )}
+          {a.stopped_symbols.length > 0 && (
+            <div className="mb-3 text-sm text-yellow-400">
+              Not traded again today (no live price): {a.stopped_symbols.map(shortSymbol).join(', ')}
             </div>
           )}
           {a.settings_missing && (
@@ -72,6 +77,10 @@ export default function TodayPanel() {
       ))}
     </div>
   )
+}
+
+function shortSymbol(symbol: string) {
+  return symbol.replace('NSE:', '').replace('-EQ', '')
 }
 
 function Figure({ label, children }: { label: string; children: React.ReactNode }) {

@@ -383,16 +383,8 @@ async def kill_account_trading(
             # Sweep anything left at the broker that isn't in our table, once
             # the closes above have had a moment to fill.
             await asyncio.sleep(1)
-            from backend.services.orders import store as order_store
-            if await order_store.unresolved(account.id):
-                # One of those closes may be on its way; a second could open
-                # the opposite side. Recovery finishes it.
-                await send_critical_alert(
-                    f"kill-switch-unresolved:{account_id}",
-                    f"KILL SWITCH: account {account_id} has an order in an unknown state, so "
-                    f"its positions were not swept. Check FYERS now.")
-            else:
-                await ks_manager.trigger_emergency_exit(str(account.id), manager)
+            from backend.services.order_recovery import sweep_account
+            await sweep_account(manager, str(account.id))
         else:
             logger.warning("Kill switch: account %s is not connected", account_id)
     except Exception as exc:

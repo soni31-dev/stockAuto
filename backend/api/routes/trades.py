@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.dependencies import get_current_user, get_db
-from backend.core.charges import intraday_costs
+from backend.core.charges import trade_charges
 from backend.models.audit_log import AuditLog
 from backend.models.position import Position
 
@@ -87,8 +87,7 @@ def _position_to_trade(p: Position, audit: AuditLog | None = None) -> dict:
         if p.charges is not None:
             charges = float(p.charges)
         else:
-            charges = float(
-                intraday_costs(entry, exit_val, p.quantity, p.direction).charges)
+            charges = float(trade_charges(p, exit_val))
         net = round(pnl - charges, 2)
 
     duration_seconds = None

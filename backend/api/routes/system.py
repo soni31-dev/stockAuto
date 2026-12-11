@@ -62,7 +62,8 @@ async def get_system_status(
             )
         )
         daily_pnl = round(float(sum(
-            net_pnl(p.direction, p.entry_price, p.exit_price, p.quantity)[2]
+            float(p.net_pnl) if p.net_pnl is not None
+            else float(net_pnl(p.direction, p.entry_price, p.exit_price, p.quantity)[2])
             for p in pnl_result.scalars().all()
         )), 2)
     except Exception as exc:

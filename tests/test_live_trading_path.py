@@ -89,6 +89,9 @@ class _FakeFyers:
     def __init__(self, entry_resp, sl_resp=None):
         self._responses = [entry_resp, sl_resp]
         self._calls = []
+        self._fyers_model = MagicMock()
+        self._fyers_model.positions.return_value = {
+            "s": "ok", "netPositions": [{"symbol": _req("LONG").symbol, "netQty": 10**6}]}
 
     async def place_order(self, payload):
         self._calls.append(payload)

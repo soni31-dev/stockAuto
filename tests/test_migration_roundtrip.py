@@ -120,12 +120,15 @@ INSERT INTO trading_halts (account_id, mode, halt_date, net_pnl, loss_limit, rea
 VALUES ('{ACCOUNTS[0]}', 'PAPER', '2026-12-10', -1001, 1000, 'DAILY_LOSS_LIMIT'),
        ('{ACCOUNTS[0]}', 'PAPER', '2026-12-11', NULL, NULL, 'QUOTE_OUTAGE');
 INSERT INTO signal_claims (signal_key) VALUES ('PAPER|x'), ('LIVE|y');
-INSERT INTO quote_outages VALUES ('{ACCOUNTS[0]}', 'LIVE', '2026-12-11 11:00+05:30');
+INSERT INTO quote_outages VALUES ('{ACCOUNTS[0]}', 'LIVE', '*', '2026-12-11 11:00+05:30');
+INSERT INTO symbol_halts VALUES ('{ACCOUNTS[0]}', 'LIVE', 'NSE:X-EQ', '2026-12-11', 'NO_PRICE', 2);
 INSERT INTO order_intents (tag, account_id, symbol, purpose, payload)
 VALUES ('SA1', '{ACCOUNTS[0]}', 'NSE:X-EQ', 'ENTRY', '{{"qty": 4}}');
 UPDATE paper_positions SET owner_account_id = '{ACCOUNTS[0]}', partial_exit_1r = (id % 2 = 0)
 WHERE id % 3 = 0;
 UPDATE positions SET partial_exit_1r = TRUE WHERE id % 4 = 0;
+UPDATE positions SET exit_fills = '[[102, 5], [103, 5]]' WHERE id % 5 = 0;
+UPDATE paper_positions SET earlier_exits = '[[102, 5]]' WHERE id % 7 = 0;
 UPDATE paper_positions SET charges = 1.23, net_pnl = 4.56 WHERE id = 1;  -- not the default rates
 """
 
@@ -181,7 +184,7 @@ def test_up_down_up(database):
             float(intraday_costs(entry, exit_, int(qty), direction).charges), abs=0.011)
     owners = psql("SELECT DISTINCT tableowner FROM pg_tables WHERE tablename IN "
                   "('signal_claims', 'trading_settings', 'settings_audit', 'trading_halts', "
-                  "'order_intents', 'quote_outages')")
+                  "'order_intents', 'quote_outages', 'symbol_halts')")
     assert owners == "trading_user"
 
     psql(USED)

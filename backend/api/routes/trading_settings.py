@@ -16,7 +16,7 @@ from backend.core.trading_settings import (
 )
 from backend.models.account import Account
 from backend.services.trading_account import (
-    SettingsUnavailable, _settings_row, is_live_mode, load_settings, load_state,
+    SettingsUnavailable, _settings_row, halted_symbols, is_live_mode, load_settings, load_state,
     open_positions, save_settings,
 )
 
@@ -132,6 +132,7 @@ async def get_today(
         marks = await live_prices(
             db, account_id, mode, get_account_auth_manager()._managers.get(account_id), held)
         state = await load_state(db, account_id, mode, marks)
+        stopped = await halted_symbols(db, account_id, mode)
         try:
             s = await load_settings(db, account_id, mode)
         except SettingsUnavailable:
@@ -144,6 +145,8 @@ async def get_today(
             "settings_missing": s is None,
             # Unknown (null) while an open position has no live price.
             "pnl_known": state.pnl_known,
+            "without_price": [s for s in held if s not in marks],
+            "stopped_symbols": sorted(stopped),
             "net_pnl": float(state.net_pnl) if state.pnl_known else None,
             "gross_pnl": float(state.gross_pnl) if state.pnl_known else None,
             "charges": float(state.charges) if state.pnl_known else None,

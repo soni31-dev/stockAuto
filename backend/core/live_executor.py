@@ -108,43 +108,44 @@ def _build_sl_order(req: LiveTradeRequest) -> dict:
     }
 
 
+def _build_exit_order(req: LiveTradeRequest) -> dict:
+    """Market order that undoes the entry."""
+    side = FYERS_SIDE_SELL if req.direction.upper() == "LONG" else FYERS_SIDE_BUY
+    return {**_build_entry_order(req), "side": side}
+
+
 async def _emergency_exit(
     fyers_client: Any,
     req: LiveTradeRequest,
     reason: str,
-    entry_tag: str | None = None,
-) -> OrderResponse:
-    """Close an open entry when its SL placement failed.
+    tag: str,
+) -> None:
+    """Close an entry whose stop-loss was refused, under an already saved tag.
 
-    Called only when entry succeeded but SL failed — leaves the position
-    naked otherwise. Best-effort: if this also fails, the position is
-    flagged for manual intervention.
+    Never more than the broker holds. If it doesn't go through, the entry's
+    intent stays unfinished and order_recovery tries again.
     """
-    side = FYERS_SIDE_SELL if req.direction.upper() == "LONG" else FYERS_SIDE_BUY
-    payload = {
-        "symbol": req.symbol,
-        "qty": int(req.quantity),
-        "type": FYERS_TYPE_MARKET,
-        "side": side,
-        "productType": FYERS_PRODUCT_INTRADAY,
-        "limitPrice": 0,
-        "stopPrice": 0,
-        "validity": FYERS_VALIDITY_DAY,
-        "disclosedQty": 0,
-        "offlineOrder": False,
-    }
+    from backend.services.order_recovery import broker_positions
     logger.critical(
         "EMERGENCY EXIT for %s (%s) qty=%d — SL placement failed: %s",
         req.symbol, req.direction, req.quantity, reason,
     )
-    resp = await orders.send(
-        fyers_client, req.account_id, payload, orders.CLOSE, parent=entry_tag)
-    if not resp.success:
-        await send_critical_alert(
-            f"emergency-exit:{req.account_id}:{req.symbol}",
-            f"{req.symbol} (account {req.account_id}) has NO STOP-LOSS and its emergency exit "
-            f"did not go through ({resp.message}). Will keep trying; check FYERS now.")
-    return resp
+    sign = 1 if req.direction.upper() == "LONG" else -1
+    held = (broker_positions(fyers_client) or {}).get(req.symbol, 0) * sign
+    if held > 0:
+        payload = {**_build_exit_order(req), "qty": min(int(req.quantity), held)}
+        resp = await orders.send(
+            fyers_client, req.account_id, payload, orders.CLOSE, tag=tag, prepared=True)
+        if resp.success:
+            return
+        why = resp.message
+    else:
+        await orders.release(tag)
+        why = "FYERS doesn't show the position yet"
+    await send_critical_alert(
+        f"emergency-exit:{req.account_id}:{req.symbol}",
+        f"{req.symbol} (account {req.account_id}) has NO STOP-LOSS and its emergency exit "
+        f"did not go through ({why}). Will keep trying; check FYERS now.")
 
 
 async def execute_live_trade(
@@ -163,35 +164,52 @@ async def execute_live_trade(
         LiveExecutionResult with outcome and order_ids.
     """
     tag = orders.new_tag()
+    sl_tag = exit_tag = None
     with orders.in_progress(tag):
-        # 1. Place entry order
-        entry_resp = await orders.send(
-            fyers_client, request.account_id, _build_entry_order(request), orders.ENTRY,
-            tag=tag, request=asdict(request))
+        try:
+            # Saved now, so they can be sent even if the database fails later.
+            sl_tag = await orders.prepare(
+                request.account_id, _build_sl_order(request), orders.STOP_LOSS, parent=tag)
+            exit_tag = await orders.prepare(
+                request.account_id, _build_exit_order(request), orders.CLOSE, parent=tag)
+        except Exception as exc:
+            await orders.release(sl_tag)
+            await send_critical_alert(
+                f"order-not-sent:{request.account_id}:{request.symbol}:ENTRY",
+                f"No new trade in {request.symbol}: the database could not save its orders "
+                f"first ({exc}).")
+            return _failed("NOT_SAVED", str(exc))
 
-        if orders.is_unknown(entry_resp):
-            return LiveExecutionResult(
-                success=False, position_id=None,
-                entry_order_id=None, sl_order_id=None,
-                error_code="ENTRY_UNKNOWN", error_message=entry_resp.message,
-            )
-        if not entry_resp.success or not entry_resp.order_id:
-            logger.warning(
-                "Live entry order REJECTED for %s: %s",
-                request.symbol, entry_resp.message,
-            )
-            return LiveExecutionResult(
-                success=False, position_id=None,
-                entry_order_id=None, sl_order_id=None,
-                error_code="ENTRY_REJECTED", error_message=entry_resp.message,
-            )
+        try:
+            # 1. Place entry order
+            entry_resp = await orders.send(
+                fyers_client, request.account_id, _build_entry_order(request), orders.ENTRY,
+                tag=tag, request=asdict(request))
 
-        logger.info(
-            "LIVE entry placed: %s %s qty=%d order_id=%s",
-            request.symbol, request.direction, request.quantity, entry_resp.order_id,
-        )
-        return await protect_entry(
-            fyers_client, request, db, tag, entry_resp.order_id)
+            if orders.is_unknown(entry_resp):
+                return _failed("ENTRY_UNKNOWN", entry_resp.message)
+            if not entry_resp.success or not entry_resp.order_id:
+                logger.warning(
+                    "Live entry order REJECTED for %s: %s",
+                    request.symbol, entry_resp.message,
+                )
+                return _failed("ENTRY_REJECTED", entry_resp.message)
+
+            logger.info(
+                "LIVE entry placed: %s %s qty=%d order_id=%s",
+                request.symbol, request.direction, request.quantity, entry_resp.order_id,
+            )
+            return await protect_entry(
+                fyers_client, request, db, tag, entry_resp.order_id,
+                sl_tag=sl_tag, exit_tag=exit_tag)
+        finally:
+            await orders.release(sl_tag, exit_tag)      # whichever wasn't sent
+
+
+def _failed(code: str, message: str | None, entry_order_id=None) -> LiveExecutionResult:
+    return LiveExecutionResult(
+        success=False, position_id=None, entry_order_id=entry_order_id,
+        sl_order_id=None, error_code=code, error_message=message)
 
 
 async def protect_entry(
@@ -201,38 +219,55 @@ async def protect_entry(
     entry_tag: str,
     entry_order_id: str,
     sl_order_id: str | None = None,
+    *,
+    place_stop: bool = True,
+    sl_tag: str | None = None,
+    exit_tag: str | None = None,
 ) -> LiveExecutionResult:
-    """Give a filled entry its stop-loss (unless it has one) and its Position row."""
-    # 2. Place protective SL order
-    if sl_order_id is None:
-        sl_resp = await orders.send(
-            fyers_client, request.account_id, _build_sl_order(request), orders.STOP_LOSS,
-            parent=entry_tag)
+    """Give a filled entry its stop-loss and its Position row.
 
-        if orders.is_unknown(sl_resp):
-            # It may be there. Exiting now could leave it behind to open the
-            # opposite side, so record the position; order_recovery attaches
-            # the stop-loss or places a new one.
-            logger.critical("SL for %s in an unknown state", request.symbol)
-        elif not sl_resp.success or not sl_resp.order_id:
-            logger.critical(
-                "Live SL order REJECTED for %s after entry placed: %s — emergency-exiting",
-                request.symbol, sl_resp.message,
-            )
-            # The entry stays PLACED: recovery checks that the exit worked.
-            await _emergency_exit(
-                fyers_client, request, f"SL rejected: {sl_resp.message}", entry_tag)
-            return LiveExecutionResult(
-                success=False, position_id=None,
-                entry_order_id=entry_order_id, sl_order_id=None,
-                error_code="SL_REJECTED", error_message=sl_resp.message,
-            )
-        else:
-            sl_order_id = sl_resp.order_id
-            logger.info(
-                "LIVE SL placed: %s sl=%.2f order_id=%s",
-                request.symbol, request.stop_loss_price, sl_order_id,
-            )
+    ``sl_order_id``: it has one already. ``place_stop=False``: it may have
+    one, so don't place another.
+    """
+    # 2. Place protective SL order
+    if sl_order_id is None and place_stop:
+        sl_payload = _build_sl_order(request)
+        if sl_tag is None:
+            try:
+                sl_tag = await orders.prepare(
+                    request.account_id, sl_payload, orders.STOP_LOSS, parent=entry_tag)
+                exit_tag = await orders.prepare(
+                    request.account_id, _build_exit_order(request), orders.CLOSE,
+                    parent=entry_tag)
+            except Exception as exc:
+                return _failed("NOT_SAVED", str(exc), entry_order_id)
+        try:
+            sl_resp = await orders.send(
+                fyers_client, request.account_id, sl_payload, orders.STOP_LOSS,
+                tag=sl_tag, prepared=True)
+
+            if orders.is_unknown(sl_resp):
+                # It may be there. Exiting now could leave it behind to open the
+                # opposite side, so record the position; recovery attaches the
+                # stop-loss when it shows up.
+                logger.critical("SL for %s in an unknown state", request.symbol)
+            elif not sl_resp.success or not sl_resp.order_id:
+                logger.critical(
+                    "Live SL order REJECTED for %s after entry placed: %s — emergency-exiting",
+                    request.symbol, sl_resp.message,
+                )
+                # The entry stays PLACED: recovery checks that the exit worked.
+                await _emergency_exit(
+                    fyers_client, request, f"SL rejected: {sl_resp.message}", exit_tag)
+                return _failed("SL_REJECTED", sl_resp.message, entry_order_id)
+            else:
+                sl_order_id = sl_resp.order_id
+                logger.info(
+                    "LIVE SL placed: %s sl=%.2f order_id=%s",
+                    request.symbol, request.stop_loss_price, sl_order_id,
+                )
+        finally:
+            await orders.release(exit_tag)
 
     # 3. Persist Position row
     try:
@@ -259,11 +294,7 @@ async def protect_entry(
             position.id, request.symbol, request.direction,
             request.entry_price, request.stop_loss_price, request.quantity,
         )
-        try:
-            await orders.store.mark(entry_tag, orders.DONE)
-        except Exception as exc:
-            # Harmless: recovery sees the Position row and marks it later.
-            logger.warning("Could not mark entry %s as done: %s", entry_tag, exc)
+        await orders.mark(entry_tag, orders.DONE)
         return LiveExecutionResult(
             success=True, position_id=position.id,
             entry_order_id=entry_order_id, sl_order_id=sl_order_id,
