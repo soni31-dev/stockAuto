@@ -20,6 +20,7 @@ from typing import Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+from backend.core.config import get_settings
 from backend.core.dimension_integration_engine import (
     ConfidenceLevel,
     DimensionIntegrationEngine,
@@ -287,7 +288,7 @@ class TradingOrchestrator:
                 symbol=symbol, timeframe=timeframe,
             )
 
-            if not score_result.trade_allowed:
+            if score_result.final_score < get_settings().min_confidence:
                 await self._log_skip(
                     symbol, timeframe, pattern.name,
                     score_result.final_score,

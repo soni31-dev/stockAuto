@@ -23,6 +23,7 @@ from backend.core.live_executor import LiveTradeRequest, execute_live_trade
 from backend.core.live_preflight import evaluate_preflight, load_preflight_config
 from backend.core.market_calendar import is_trading_day
 from backend.core.obi_service import get_obi_service
+from backend.core.config import get_settings
 from backend.core.daily_drawdown import (
     evaluate_drawdown,
     fetch_today_pnl,
@@ -1626,7 +1627,7 @@ async def _execute_paper_scan():
                 current_invested, PAPER_CAPITAL,
             )
 
-        paper_threshold = 50  # confidence floor — filters out low-quality trades
+        min_confidence = get_settings().min_confidence
         now_ist = _now_ist()
 
         # --- Task 6: Load high-impact event times for 30-min blackout filter ---
@@ -1967,10 +1968,10 @@ async def _execute_paper_scan():
                     except Exception as exc:
                         logger.debug("Volume-profile check failed for %s: %s", symbol, exc)
 
-                    if final_score < paper_threshold:
+                    if final_score < min_confidence:
                         scan_result["trades_skipped"] += 1
                         scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}({tf_label}): {final_score} < {paper_threshold}"
+                            f"{symbol} {pattern.name}({tf_label}): {final_score} < {min_confidence}"
                         )
                         continue
 
@@ -2255,7 +2256,11 @@ async def _execute_paper_scan():
                                         if orb_avg_vol > 0 and orb_vols[-1] < 1.5 * orb_avg_vol:
                                             orb_vol_ok = False
 
-                                    if orb_vol_ok and remaining_capital > 0:
+                                    orb_conf = 70  # ORB setups carry a fixed score
+                                    if (
+                                        orb_vol_ok and remaining_capital > 0
+                                        and orb_conf >= min_confidence
+                                    ):
                                         # ATR for stop loss
                                         from backend.core.indicators.atr_engine import ATRCalculator as _ATRCalcOrb
                                         _orb_highs = [float(c.high) for c in candles_1h]
@@ -2272,7 +2277,6 @@ async def _execute_paper_scan():
                                         if orb_sl_dist <= 0:
                                             orb_sl_dist = orb_cur_price * 0.005
 
-                                        orb_conf = 70  # Baseline ORB confidence
                                         # Regime gate applies to ORB too
                                         if current_regime_dir == "BULLISH" and orb_direction == "SHORT":
                                             pass

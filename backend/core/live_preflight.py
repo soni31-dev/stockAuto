@@ -17,8 +17,10 @@ Checks (short-circuit on first failure):
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time as dt_time, timedelta, timezone
+
+from backend.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +37,8 @@ class PreflightConfig:
     """Tunable live-trading guardrails. Loaded from system_config."""
 
     enabled: bool = False                          # MUST be true for any live trade
-    min_confidence: int = 60                       # higher than paper (50)
+    # Never below the global MIN_CONFIDENCE; live may be set stricter.
+    min_confidence: int = field(default_factory=lambda: get_settings().min_confidence)
     max_position_value: float = 50_000.0           # ₹50K per trade — start tiny
     daily_loss_cap: float = 5_000.0                # halt after ₹5K real loss in a day
     capital: float = 500_000.0                     # for sizing reference
@@ -100,7 +103,10 @@ async def load_preflight_config(session) -> PreflightConfig:
 
     return PreflightConfig(
         enabled=_b("live_trading_enabled", False),
-        min_confidence=_i("live_min_confidence", 60),
+        min_confidence=max(
+            get_settings().min_confidence,
+            _i("live_min_confidence", get_settings().min_confidence),
+        ),
         max_position_value=_f("live_max_position_value", 50_000.0),
         daily_loss_cap=_f("live_daily_loss_cap", 5_000.0),
         capital=_f("live_capital", 500_000.0),
@@ -168,7 +174,7 @@ async def evaluate_preflight(
             failed_check="LIVE_TRADING_DISABLED",
         )
 
-    # Gate 2: confidence floor (live is stricter than paper)
+    # Gate 2: confidence floor
     if candidate_confidence < cfg.min_confidence:
         return PreflightResult(
             allowed=False,

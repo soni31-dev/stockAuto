@@ -9,7 +9,7 @@ from functools import lru_cache
 from typing import Optional
 from urllib.parse import quote_plus
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     # Admin Credentials (Story 1.10)
     admin_username: str = "admin"
     admin_password_hash: str = ""
+
+    # Trading: minimum confidence score (0-100) to open a trade, paper or live.
+    # This is the only place the floor is defined.
+    min_confidence: int = Field(default=70, ge=0, le=100)
 
     # System
     max_workers: int = 6

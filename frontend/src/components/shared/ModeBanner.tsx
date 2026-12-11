@@ -34,7 +34,7 @@ export default function ModeBanner() {
         live_trading_enabled: getLive('live_trading_enabled') === 'true',
         live_max_position_value: parseFloat(getLive('live_max_position_value') ?? '0'),
         live_daily_loss_cap: parseFloat(getLive('live_daily_loss_cap') ?? '0'),
-        live_min_confidence: parseInt(getLive('live_min_confidence') ?? '65'),
+        live_min_confidence: parseInt(getLive('live_min_confidence') ?? '70'),
         live_entry_start: getLive('live_entry_start') ?? '09:30',
         live_entry_end: getLive('live_entry_end') ?? '14:45',
         scan_universe_mode: getPaper('scan_universe_mode') ?? '80',
