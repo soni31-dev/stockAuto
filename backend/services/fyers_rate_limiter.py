@@ -52,8 +52,9 @@ ORDER_METHODS = frozenset({
     "place_order", "place_basket_orders", "modify_order", "update_order",
     "modify_basket_orders", "cancel_order", "cancel_basket_orders",
     "exit_positions", "convert_position", "get_profile", "generate_token",
-    # Read, but safety-critical: used to verify a protective SL is working.
-    "orderbook", "tradebook",
+    # Reads, but safety-critical: a close order is only sent once these confirm
+    # what is really open, so they must not be refused by the data budget.
+    "orderbook", "tradebook", "positions",
 })
 
 RATE_LIMITED_RESPONSE_CODE = -429

@@ -78,7 +78,8 @@ async def test_retry_does_not_count_same_cumulative_sl_fill_twice(
     direction, world, monkeypatch
 ):
     """If SL restoration failed, the old orderbook fill is cumulative."""
-    client = _client(fills=1, net_qty=3, close_ok=False)
+    # FYERS net quantity is signed: negative for a short.
+    client = _client(fills=1, net_qty=3 if direction == "LONG" else -3, close_ok=False)
     position = _position(direction)
     monkeypatch.setattr(pt, "_replace_protective_sl", AsyncMock())
     first = await pt._close_live_position(

@@ -172,12 +172,62 @@ class TestNoReversePosition:
         assert await pt._close_live_position(c, pos, "STOP_LOSS", 99.0, AsyncMock()) is True
         c.place_order.assert_not_called()
 
-    async def test_still_open_at_broker_is_closed_normally(self, world):
+    async def test_dead_sl_does_not_block_the_close(self, world):
+        """Rejected/cancelled SLs can't be cancelled again; closing is safe."""
+        for status in (1, 5, 7):
+            c = _client()
+            c.cancel_order.return_value = OrderResponse(success=False)
+            c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": [
+                {"id": f"SL-{ACCT_A}", "filledQty": 0, "status": status}]}
+            pos = _position(ACCT_A)
+            assert await pt._close_live_position(c, pos, "TARGET_2R", 101.0, AsyncMock()) is True
+            c.place_order.assert_awaited_once()
+
+    async def test_opposite_side_at_broker_sends_nothing(self, world):
         c = _client()
-        c.cancel_order.return_value = OrderResponse(success=False)
-        pos = _position(ACCT_A)
-        assert await pt._close_live_position(c, pos, "TARGET_2R", 101.0, AsyncMock()) is True
-        c.place_order.assert_awaited_once()
+        c._fyers_model.positions.return_value = {"s": "ok", "netPositions": [
+            {"symbol": "NSE:IDEA-EQ", "netQty": -4}]}
+        assert await pt._close_live_position(c, _position(ACCT_A), "X", 101.0, AsyncMock()) is False
+        c.place_order.assert_not_called()
+        c.cancel_order.assert_not_called()
+        assert len(world.alerts) == 1
+
+
+class TestCloseOrderFill:
+    """An accepted close order isn't a filled one."""
+
+    def _setup(self, monkeypatch, status, filled):
+        monkeypatch.setattr(pt, "_CLOSE_FILL_POLL_SECONDS", 0)
+        c = _client()
+        c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": [
+            {"id": "X1", "filledQty": filled, "tradedPrice": 101.0, "status": status}]}
+        return c, _position(ACCT_A, sl_order_id=None)
+
+    async def test_filled(self, world, monkeypatch):
+        c, pos = self._setup(monkeypatch, 2, 4)
+        assert await pt._close_live_position(c, pos, "X", 100.0, AsyncMock()) is True
+        assert (pos.status, pos.exit_price) == ("CLOSED", 101.0)
+
+    async def test_pending_is_not_closed_and_is_cancelled_before_a_retry(self, world, monkeypatch):
+        c, pos = self._setup(monkeypatch, 6, 1)
+        assert await pt._close_live_position(c, pos, "X", 100.0, AsyncMock()) is False
+        assert (pos.status, pos.sl_order_id) == ("OPEN", "X1")
+        assert len(world.alerts) == 1
+
+        # Retry: X1 cancels with 1 filled, so 3 are left.
+        c._fyers_model.positions.return_value["netPositions"][0]["netQty"] = 3
+        c.place_order.return_value = OrderResponse(order_id="X2", success=True)
+        assert await pt._close_live_position(c, pos, "X", 101.0, AsyncMock()) is True
+        c.cancel_order.assert_awaited_with("X1")
+        assert c.place_order.call_args.args[0]["qty"] == 3
+        assert (pos.quantity, pos.pnl) == (4, 4.0)
+
+    async def test_rejected_after_acceptance_stays_open_and_protected(self, world, monkeypatch):
+        c, pos = self._setup(monkeypatch, 5, 1)
+        assert await pt._close_live_position(c, pos, "X", 100.0, AsyncMock()) is False
+        sl = c.place_order.call_args.args[0]
+        assert (sl["type"], sl["qty"]) == (3, 3)      # SL for what's left
+        assert (pos.status, pos.quantity) == ("OPEN", 3)
 
 
 class TestPartialStopFill:

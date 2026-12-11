@@ -953,167 +953,179 @@ def _compute_indicators(candles, direction: str) -> dict:
 
 
 async def _close_live_position(fyers_client, position: Position, reason: str, exit_price: float, db_session) -> bool:
-    """Cancel the broker's standing SL order, place a market close, and update DB.
+    """Close a live position at the broker and record it.
 
-    Cancelling the SL first prevents double execution (both SL-MKT and our
-    market close order firing).
+    The broker, not our row, decides how much is closed: its signed net
+    quantity must be readable and on our side, and no more than that is sent.
+    Anything else could open a new position the other way. The standing exit
+    order (the SL) must be confirmed gone first, or it could fill as well.
+    When any of this can't be established, no order is sent, an alert goes
+    out, and the row stays OPEN for the next scan to retry.
 
-    The DB row is only marked CLOSED when the position is actually flat:
-    either our close order was accepted, or (close rejected) the broker shows
-    no open quantity because the SL already executed. If the close is rejected
-    while the position is still open, the cancelled SL is re-placed and the
-    row stays OPEN so the next scan retries — previously the row was marked
-    CLOSED regardless, which left a live position with no stop and no
-    monitoring.
-
-    ``exit_price`` is the caller's reference price; when the close order's
-    fill can be read back from the order book, the actual fill is recorded.
-
-    Returns True if the position is closed, False if it is still open.
+    ``exit_price`` is a reference price; the actual fill replaces it when the
+    order book shows it. Returns True if closed, False if still open.
     """
-    direction = position.direction  # "LONG" or "SHORT"
+    sign = 1 if position.direction == "LONG" else -1
 
-    # Cancel the standing SL order at broker to prevent double execution
-    sl_cancelled = False
-    if position.sl_order_id:
-        try:
-            cancel_resp = await fyers_client.cancel_order(position.sl_order_id)
-            if cancel_resp.success:
-                sl_cancelled = True
-                logger.info("Cancelled SL order %s before closing %s", position.sl_order_id, position.symbol)
-            else:
-                logger.warning(
-                    "SL cancel returned %s for %s (may already be triggered)",
-                    cancel_resp.message, position.symbol,
-                )
-        except Exception as exc:
-            logger.warning("SL cancel exception for %s: %s (proceeding with close)", position.symbol, exc)
-
-    # How much is really left to close? The SL may have filled (fully or in
-    # part) before or despite the cancel. Closing more than what is left
-    # opens a NEW position the other way.
-    sl_fill = _order_fill(fyers_client, position.sl_order_id) if position.sl_order_id else None
-    sl_qty, sl_price = sl_fill or (0, 0.0)
-    net_qty = _broker_net_qty(fyers_client, position.symbol)
-    already_flat = sl_qty >= position.quantity or net_qty == 0
-
-    if not already_flat and not sl_cancelled and position.sl_order_id:
-        # The SL may still be working, so any close order can double up with
-        # it. Only proceed when we know it hasn't begun to fill.
-        unsafe = None
-        if sl_qty > 0:
-            unsafe = f"its SL is partly filled ({sl_qty}/{position.quantity}) and can't be cancelled"
-        elif sl_fill is None and net_qty is None:
-            unsafe = "its SL can't be cancelled and the broker's state can't be read"
-        if unsafe:
-            await send_critical_alert(
-                f"close-unsafe:{position.account_id}:{position.symbol}",
-                f"{reason}: NOT closing {position.symbol} (account {position.account_id}) — "
-                f"{unsafe}. Will retry; check it at the broker.",
-            )
-            await db_session.commit()
-            return False
-
-    if sl_qty and not already_flat:
-        # Cancelled after a partial fill: book that part, close only the rest.
-        # Saved now so a failed close below can't later close it twice.
-        prev_qty = getattr(position, "partial_exit_qty", None) or 0
-        prev_price = float(getattr(position, "partial_exit_price", None) or 0)
-        total = prev_qty + sl_qty
-        position.partial_exit_price = round((prev_qty * prev_price + sl_qty * sl_price) / total, 4)
-        position.partial_exit_qty = total
-        position.partial_exit_time = datetime.now(IST)
-        position.quantity -= sl_qty
-        logger.warning("%s: SL of %s partly filled (%d @ %.2f); closing the remaining %d",
-                       reason, position.symbol, sl_qty, sl_price, position.quantity)
-
-    # For LONG position: sell to close (side=-1). For SHORT: buy to close (side=1).
-    close_side = -1 if direction == "LONG" else 1
-
-    close_payload = {
-        "symbol": position.symbol,
-        "qty": position.quantity,
-        "type": 2,           # MARKET order
-        "side": close_side,
-        "productType": "INTRADAY",
-        "limitPrice": 0,
-        "stopPrice": 0,
-        "validity": "DAY",
-        "disclosedQty": 0,
-        "offlineOrder": False,
-    }
-
-    if already_flat:
-        logger.warning(
-            "%s: %s is already flat at the broker — no close order sent",
-            reason, position.symbol,
+    async def refuse(why: str) -> bool:
+        await db_session.commit()
+        await send_critical_alert(
+            f"close-unsafe:{position.account_id}:{position.symbol}",
+            f"{reason}: {position.symbol} (account {position.account_id}) is still OPEN "
+            f"— {why}. Will retry; check it at the broker.",
         )
-        if sl_qty >= position.quantity and sl_price:
-            exit_price = sl_price
-        reason = f"{reason}|BROKER_ALREADY_FLAT"
-    else:
-        close_order_id = None
-        close_error = None
+        return False
+
+    async def finish(price: float, why: str) -> bool:
+        # Fold in exits already booked (partial fills), so quantity, price and
+        # P&L — and the loss limit computed from them — cover the whole trade.
+        done = getattr(position, "partial_exit_qty", None) or 0
+        if done:
+            total = position.quantity + done
+            price = round(
+                (position.quantity * price + done * float(position.partial_exit_price)) / total, 4)
+            position.quantity = total
+        position.status = "CLOSED"
+        position.exit_price = price
+        position.exit_reason = why
+        position.exit_time = position.closed_at = datetime.now(IST)
+        position.pnl = round(sign * (price - float(position.entry_price)) * position.quantity, 2)
+        await db_session.commit()
+        return True
+
+    flat = f"{reason}|BROKER_ALREADY_FLAT"
+
+    # 1. Look before touching anything: with the state unknown, the SL stays.
+    net = _broker_net_qty(fyers_client, position.symbol)
+    if net is None:
+        return await refuse("the broker's positions can't be read")
+    if net * sign < 0:
+        return await refuse(f"the broker shows the opposite side (net quantity {net})")
+
+    # 2. Get the standing exit order out of the way.
+    if position.sl_order_id:
+        cancelled = False
         try:
-            resp = await fyers_client.place_order(close_payload)
-            if resp.success:
-                close_order_id = resp.order_id or "?"
-                logger.warning(
-                    "LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
-                    position.symbol, direction, position.quantity, reason, close_order_id,
-                )
-            else:
-                close_error = resp.message
+            resp = await fyers_client.cancel_order(position.sl_order_id)
+            cancelled = resp.success
+            if not cancelled:
+                logger.warning("SL cancel for %s refused: %s", position.symbol, resp.message)
         except Exception as exc:
-            close_error = str(exc)
+            logger.warning("SL cancel for %s failed: %s", position.symbol, exc)
 
-        if close_order_id is None:
-            logger.critical(
-                "LIVE CLOSE ORDER failed: %s reason=%s error=%s",
-                position.symbol, reason, close_error,
-            )
-            if _broker_net_qty(fyers_client, position.symbol) == 0:
-                # Already flat at the broker (the SL executed) — record the close.
-                reason = f"{reason}|BROKER_ALREADY_FLAT"
-            else:
-                if sl_cancelled:
-                    await _replace_protective_sl(fyers_client, position)
-                await db_session.commit()
-                # Covers an expired token too: the broker rejects the order.
-                await send_critical_alert(
-                    f"close-failed:{position.account_id}:{position.symbol}",
-                    f"{reason}: FYERS rejected the close of {position.symbol} "
-                    f"qty={position.quantity} (account {position.account_id}): {close_error}. "
-                    f"Position is still OPEN.",
-                )
-                return False
+        state = _order_state(fyers_client, position.sl_order_id)
+        filled, fill_price, status = state or (0, 0.0, None)
+
+        if filled >= position.quantity:
+            logger.warning("%s: SL of %s already executed — no close order sent",
+                           reason, position.symbol)
+            return await finish(fill_price or exit_price, flat)
+
+        if net == 0:
+            return await finish(exit_price, flat)
+
+        if not cancelled and status not in _DEAD_ORDER_STATUSES:
+            return await refuse(
+                f"its stop-loss order can't be cancelled and may still fill "
+                f"({filled}/{position.quantity} filled)")
+
+        # The order is gone for good: book what it filled, and forget its id
+        # so a retry can't count that same fill again.
+        if filled:
+            _book_partial_exit(position, filled, fill_price)
+        position.sl_order_id = None
+        await db_session.commit()
+
+        net = _broker_net_qty(fyers_client, position.symbol)
+        if net is None:
+            await _replace_protective_sl(fyers_client, position)
+            return await refuse("the broker's positions became unreadable")
+        if net * sign < 0:
+            return await refuse(f"the broker shows the opposite side (net quantity {net})")
+
+    if net == 0:
+        logger.warning("%s: %s is already flat at the broker — no close order sent",
+                       reason, position.symbol)
+        return await finish(exit_price, flat)
+
+    # 3. Close what is ours, and never more than the broker holds.
+    quantity = min(position.quantity, abs(net))
+    order_id, error = None, None
+    try:
+        resp = await fyers_client.place_order({
+            "symbol": position.symbol,
+            "qty": quantity,
+            "type": 2,           # MARKET order
+            "side": -sign,
+            "productType": "INTRADAY",
+            "limitPrice": 0,
+            "stopPrice": 0,
+            "validity": "DAY",
+            "disclosedQty": 0,
+            "offlineOrder": False,
+        })
+        if resp.success:
+            order_id = resp.order_id or "?"
         else:
-            exit_price = _order_fill_price(fyers_client, close_order_id) or exit_price
+            error = resp.message
+    except Exception as exc:
+        error = str(exc)
 
-    # Fold an earlier partial SL fill back in, so quantity, exit price and P&L
-    # (and the daily loss cap, which is computed from them) cover the whole trade.
-    partial_qty = getattr(position, "partial_exit_qty", None) or 0
-    if partial_qty:
-        total = position.quantity + partial_qty
-        exit_price = round(
-            (position.quantity * exit_price
-             + partial_qty * float(position.partial_exit_price)) / total, 4)
-        position.quantity = total
+    if order_id is None:
+        logger.critical("LIVE CLOSE ORDER failed: %s reason=%s error=%s",
+                        position.symbol, reason, error)
+        if _broker_net_qty(fyers_client, position.symbol) == 0:
+            return await finish(exit_price, flat)
+        # Covers an expired token too: the broker rejects the order.
+        if position.sl_order_id is None:
+            await _replace_protective_sl(fyers_client, position)
+        return await refuse(f"FYERS rejected the close of {quantity}: {error}")
 
-    if position.direction == "LONG":
-        pnl = round((exit_price - float(position.entry_price)) * position.quantity, 2)
-    else:
-        pnl = round((float(position.entry_price) - exit_price) * position.quantity, 2)
+    logger.warning("LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
+                   position.symbol, position.direction, quantity, reason, order_id)
 
-    position.status = "CLOSED"
-    position.exit_price = exit_price
-    position.exit_reason = reason
-    position.exit_time = datetime.now(IST)
-    position.pnl = pnl
-    position.closed_at = datetime.now(IST)
-    await db_session.commit()
+    # 4. Accepted isn't filled: FYERS turns market orders into price-protected
+    # limit orders, which can stay pending or be rejected later.
+    state = _order_state(fyers_client, order_id)
+    for _ in range(_CLOSE_FILL_POLLS):
+        if state is None or state[2] not in _LIVE_ORDER_STATUSES:
+            break
+        await asyncio.sleep(_CLOSE_FILL_POLL_SECONDS)
+        state = _order_state(fyers_client, order_id)
 
-    return True
+    filled, fill_price, status = state or (0, 0.0, None)
+    if status in _LIVE_ORDER_STATUSES:
+        # Keep it as the standing exit order: the next attempt cancels it and
+        # accounts for its fills before sending anything else.
+        position.sl_order_id = order_id
+        return await refuse(f"close order {order_id} is pending ({filled}/{quantity} filled)")
+    if status in _DEAD_ORDER_STATUSES and filled < quantity:
+        if filled:
+            _book_partial_exit(position, filled, fill_price)
+        await _replace_protective_sl(fyers_client, position)
+        return await refuse(f"close order {order_id} ended with {filled}/{quantity} filled")
+
+    return await finish(fill_price or exit_price, reason)
+
+
+# FYERS order-book statuses.
+_LIVE_ORDER_STATUSES = frozenset({4, 6})      # in transit, pending
+_DEAD_ORDER_STATUSES = frozenset({1, 5, 7})   # cancelled, rejected, expired
+_CLOSE_FILL_POLLS = 6
+_CLOSE_FILL_POLL_SECONDS = 0.5
+
+
+def _book_partial_exit(position: Position, quantity: int, price: float) -> None:
+    """Move ``quantity`` of an open position into its partial-exit fields."""
+    prev_qty = getattr(position, "partial_exit_qty", None) or 0
+    prev_price = float(getattr(position, "partial_exit_price", None) or 0)
+    total = prev_qty + quantity
+    position.partial_exit_price = round((prev_qty * prev_price + quantity * price) / total, 4)
+    position.partial_exit_qty = total
+    position.partial_exit_time = datetime.now(IST)
+    position.quantity -= quantity
+    logger.warning("%s: %d exited @ %.2f, %d still open",
+                   position.symbol, quantity, price, position.quantity)
 
 
 def _broker_net_qty(fyers_client, symbol: str) -> int | None:
@@ -1131,11 +1143,11 @@ def _broker_net_qty(fyers_client, symbol: str) -> int | None:
     return 0
 
 
-def _order_fill(fyers_client, order_id: str) -> tuple[int, float] | None:
-    """(filled quantity, average price) of an order.
+def _order_state(fyers_client, order_id: str) -> tuple[int, float, int | None] | None:
+    """(filled quantity, average price, status) of an order.
 
-    (0, 0.0) when it has no fills; None when the order book can't be read or
-    doesn't list it — i.e. unknown, which is not the same as unfilled.
+    None when the order book can't be read or doesn't list the order — i.e.
+    unknown, which is not the same as unfilled.
     """
     try:
         resp = fyers_client._fyers_model.orderbook()
@@ -1146,14 +1158,9 @@ def _order_fill(fyers_client, order_id: str) -> tuple[int, float] | None:
         return None
     for o in resp.get("orderBook") or []:
         if str(o.get("id")) == str(order_id):
-            return int(o.get("filledQty") or 0), float(o.get("tradedPrice") or 0)
+            return (int(o.get("filledQty") or 0), float(o.get("tradedPrice") or 0),
+                    o.get("status"))
     return None
-
-
-def _order_fill_price(fyers_client, order_id: str) -> float | None:
-    """Average traded price of an order, if the order book shows it filled."""
-    fill = _order_fill(fyers_client, order_id)
-    return fill[1] if fill and fill[0] and fill[1] else None
 
 
 async def _replace_protective_sl(fyers_client, position: Position) -> None:
@@ -1180,9 +1187,10 @@ async def _replace_protective_sl(fyers_client, position: Position) -> None:
             position.symbol, resp.order_id, float(position.sl_price),
         )
     else:
-        logger.critical(
-            "Close failed for %s AND SL re-place failed (%s) — POSITION IS UNPROTECTED, "
-            "manual action required", position.symbol, err,
+        await send_critical_alert(
+            f"unprotected:{position.account_id}:{position.symbol}",
+            f"{position.symbol} (account {position.account_id}) has NO STOP-LOSS at the "
+            f"broker: re-placing it failed ({err}). Manual action required.",
         )
 
 
