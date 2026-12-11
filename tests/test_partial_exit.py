@@ -34,6 +34,11 @@ class TestChargeFilter:
         two = intraday_costs(100, 103, 10000, "LONG").charges
         assert three - two == D("23.60")     # one more Rs 20 + 18% GST
 
+    def test_the_filter_charges_for_all_three(self):
+        _, charges, _ = outcome_at_target("LONG", 100, 98, 10000, True)
+        assert charges == costs_with_exits(100, [(102, 5000), (104, 5000)], "LONG").charges
+        assert charges != intraday_costs(100, 103, 10000, "LONG").charges
+
     def test_passes_with_off_but_fails_with_on(self):
         for field, value, code in (("min_net_profit", D(300), "net_profit"),
                                    ("min_net_rr", D("1.5"), "net_rr")):
