@@ -72,7 +72,7 @@ So when tracing "what happens on a scan," start at `_execute_paper_scan` in the 
 
 Daily schedule (IST): 9:10 stock selection → 9:15 WS subscribe → 9:15–9:45 ORB capture → regime check every 15 min → full scan on each candle close → continuous exit monitoring → 15:00 new-entry cutoff (hardcoded in `_execute_paper_scan`, independent of the configurable time filter) → 15:20 auto square-off → 19:00 FII/DII scrape.
 
-Per-candidate path: pattern detection → regime filter → 6-dimension scoring → risk check → (live only) preflight → order.
+Per-candidate path: pattern detection → regime filter → 6-dimension scoring → `plan_trade` (size + after-charges filter, per account) → (live only) preflight → order.
 
 ### Confidence scoring
 `core/dimension_integration_engine.py` is the **sole trade-gating engine**: a 100-point score from Order Flow (30%), EMA (20%), RSI (15%), MACD (15%), S/R+VWAP (10%), FII/DII (10%). Weights are overridable from `system_config`. Gating: ≥70 HIGH, 60–69 MODERATE, <60 NO_TRADE. `core/confidence_engine.py` is a legacy shim that delegates here — do not add scoring logic to it. Individual dimension scorers live in `core/indicators/`.
@@ -83,6 +83,9 @@ Two parallel worlds share the same scan pipeline:
 - **Live:** `models/position.py` (`Position`), real FYERS orders. Every live trade must clear `core/live_preflight.py` (7 short-circuiting checks: `live_trading_enabled` flag, higher confidence floor, per-trade value cap, daily realised-loss cap, kill switch, broker auth, narrower 09:30–14:45 window) before reaching `core/live_executor.py`, which places a market entry + protective SL-MKT pair and writes the `Position` row. If the SL leg fails, the executor emergency-closes the entry.
 
 Live trading is off unless `live_trading_enabled=true` in `system_config` (toggled via the paper-trading route). `core/kill_switch.py` state is persisted to `system_config` so a halt survives restarts. `core/capital_deployment.py` ramps capital 20%→40%→70%→100% across phases, each requiring profitability plus manual dashboard approval.
+
+### Money and risk limits
+`trading_settings` (one PAPER and one LIVE row per account, edited on the Trading Settings page) is the only source of capital, sizing, loss-limit, reward and confidence limits. Don't add constants or `system_config` rows for these. `core/trade_gate.py:plan_trade` sizes and accepts/rejects every entry on its after-charges outcome; `services/loss_limit.py` (every 20 s) squares off and stops an account for the day. Missing or invalid settings mean no new trades, with an alert, while open positions stay managed. `pnl` is gross; `charges`/`net_pnl` are filled automatically when a position closes — reports use net. Anything that closes positions must hold `_position_lock`.
 
 ### Configuration hierarchy
 Two levels, resolved by `services/config_resolver.py`:

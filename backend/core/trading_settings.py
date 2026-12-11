@@ -94,7 +94,7 @@ def parse_settings(values: dict, available_funds: Decimal | None = None) -> Trad
         elif value != round(value, 2):
             errors[name] = f"{label} can have at most 2 decimal places"
         else:
-            parsed[name] = value
+            parsed[name] = round(value, 2)  # "35000" and "35000.00" read the same
 
     def check(field: str, other: str, ok, words: str) -> None:
         if field in parsed and other in parsed and not ok(parsed[field], parsed[other]):

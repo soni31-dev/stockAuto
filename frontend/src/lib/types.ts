@@ -128,7 +128,9 @@ export interface Trade {
   entry_price: number
   exit_price: number | null
   quantity: number
-  pnl: number | null
+  pnl: number | null // before charges
+  charges: number | null
+  net_pnl: number | null
   pnl_pct: number | null
   duration_seconds: number | null
   exit_reason: string | null
@@ -346,4 +348,53 @@ export interface AccountFunds {
   used_margin: number
   total_balance: number
   raw: Array<{ id: number; title: string; equityAmount: number }>
+}
+
+export interface TradingProfile {
+  total_capital: number
+  max_capital_per_trade: number
+  min_trade_value: number
+  daily_loss_limit: number
+  max_risk_per_trade: number
+  max_open_positions: number
+  max_trades_per_day: number
+  min_net_profit: number
+  min_net_rr: number
+  confidence_threshold: number
+  updated_by: string
+  updated_at: string
+}
+
+export interface TradingSettingsAccount {
+  account_id: string
+  account_name: string
+  paper: TradingProfile | null
+  live: TradingProfile | null
+  available_funds: number | null
+  funds_error: string | null
+}
+
+export interface TradingSettingsResponse {
+  active_mode: 'PAPER' | 'LIVE'
+  is_admin: boolean
+  default_confidence: number
+  labels: Record<string, string>
+  accounts: TradingSettingsAccount[]
+}
+
+export interface AccountToday {
+  account_id: string
+  account_name: string
+  mode: 'PAPER' | 'LIVE'
+  settings_missing: boolean
+  net_pnl: number
+  charges: number
+  pnl_complete: boolean
+  loss_limit: number | null
+  loss_limit_used: number
+  trades_today: number
+  max_trades: number | null
+  open_positions: number
+  max_open_positions: number | null
+  halted: boolean
 }

@@ -18,6 +18,7 @@ import PaperTrading from '@/pages/PaperTrading'
 import CapitalDeployment from '@/pages/CapitalDeployment'
 import NotificationSettings from '@/pages/NotificationSettings'
 import OrbRanges from '@/pages/OrbRanges'
+import TradingSettings from '@/pages/TradingSettings'
 import AccountConfig from '@/pages/AccountConfig'
 
 export default function App() {
@@ -30,6 +31,7 @@ export default function App() {
             <Route element={<Layout />}>
               <Route path="/" element={<Dashboard />} />
               <Route path="/accounts" element={<Accounts />} />
+              <Route path="/trading-settings" element={<TradingSettings />} />
               <Route path="/config" element={<Configuration />} />
               <Route path="/trades" element={<TradeHistory />} />
               <Route path="/status" element={<SystemStatus />} />

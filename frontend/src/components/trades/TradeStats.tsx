@@ -9,11 +9,11 @@ interface TradeStatsProps {
 }
 
 export default function TradeStats({ trades, totalCount, onExport }: TradeStatsProps) {
-  const wins = trades.filter((t) => t.pnl !== null && t.pnl > 0).length
-  const losses = trades.filter((t) => t.pnl !== null && t.pnl <= 0).length
+  const wins = trades.filter((t) => t.net_pnl !== null && t.net_pnl > 0).length
+  const losses = trades.filter((t) => t.net_pnl !== null && t.net_pnl <= 0).length
   const total = wins + losses
   const winRate = total > 0 ? ((wins / total) * 100).toFixed(1) : '0'
-  const pagePnl = trades.reduce((sum, t) => sum + (t.pnl ?? 0), 0)
+  const pagePnl = trades.reduce((sum, t) => sum + (t.net_pnl ?? 0), 0)
 
   return (
     <div className="flex items-center justify-between px-1 py-2">
@@ -26,7 +26,7 @@ export default function TradeStats({ trades, totalCount, onExport }: TradeStatsP
           {' '}({wins}W / {losses}L)
         </span>
         <span className="text-muted-foreground">
-          Page P&L:{' '}
+          Page net P&L:{' '}
           <span className={`font-medium ${pagePnl >= 0 ? 'text-profit' : 'text-loss'}`}>
             {pagePnl >= 0 ? '+' : ''}{pagePnl.toFixed(2)}
           </span>

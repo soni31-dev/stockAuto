@@ -47,6 +47,12 @@ export default function Header({
             Accounts
           </Link>
           <Link
+            to="/trading-settings"
+            className="text-sm text-muted-foreground hover:text-foreground"
+          >
+            Trading Settings
+          </Link>
+          <Link
             to="/config"
             className="text-sm text-muted-foreground hover:text-foreground"
           >

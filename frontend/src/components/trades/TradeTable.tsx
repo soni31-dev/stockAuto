@@ -65,7 +65,9 @@ export default function TradeTable({
               <th className="py-2 px-2">TF</th>
               <th className="py-2 px-2 text-right">Entry</th>
               <th className="py-2 px-2 text-right">Exit</th>
-              <th className="py-2 px-2 text-right">P&L</th>
+              <th className="py-2 px-2 text-right">Gross</th>
+              <th className="py-2 px-2 text-right">Charges</th>
+              <th className="py-2 px-2 text-right">Net P&L</th>
               <th className="py-2 px-2 text-right">P&L%</th>
               <th className="py-2 px-2 text-right">Conf</th>
               <th className="py-2 px-2">Duration</th>
@@ -75,7 +77,7 @@ export default function TradeTable({
           <tbody>
             {trades.map((trade) => {
               const isExpanded = expandedId === trade.id
-              const pnlColor = trade.pnl !== null && trade.pnl > 0 ? 'text-profit' : 'text-loss'
+              const pnlColor = trade.net_pnl !== null && trade.net_pnl > 0 ? 'text-profit' : 'text-loss'
               const dateStr = trade.closed_at
                 ? new Date(trade.closed_at).toLocaleDateString('en-IN', {
                     day: '2-digit',
@@ -86,7 +88,7 @@ export default function TradeTable({
 
               return (
                 <tr key={trade.id} className="border-b border-border/30">
-                  <td colSpan={12} className="p-0">
+                  <td colSpan={14} className="p-0">
                     <div
                       className="flex items-center cursor-pointer hover:bg-muted/30 transition-colors"
                       onClick={() => toggleExpand(trade.id)}
@@ -119,8 +121,14 @@ export default function TradeTable({
                       <div className="py-2 px-2 min-w-[80px] text-right font-mono">
                         {trade.exit_price?.toFixed(2) ?? '-'}
                       </div>
+                      <div className="py-2 px-2 min-w-[80px] text-right font-mono">
+                        {trade.pnl?.toFixed(2) ?? '-'}
+                      </div>
+                      <div className="py-2 px-2 min-w-[70px] text-right font-mono text-muted-foreground">
+                        {trade.charges?.toFixed(2) ?? '-'}
+                      </div>
                       <div className={`py-2 px-2 min-w-[80px] text-right font-mono font-medium ${pnlColor}`}>
-                        {trade.pnl !== null ? `${trade.pnl > 0 ? '+' : ''}${trade.pnl.toFixed(2)}` : '-'}
+                        {trade.net_pnl !== null ? `${trade.net_pnl > 0 ? '+' : ''}${trade.net_pnl.toFixed(2)}` : '-'}
                       </div>
                       <div className={`py-2 px-2 min-w-[60px] text-right font-mono ${pnlColor}`}>
                         {trade.pnl_pct !== null ? `${trade.pnl_pct > 0 ? '+' : ''}${trade.pnl_pct.toFixed(1)}%` : '-'}
