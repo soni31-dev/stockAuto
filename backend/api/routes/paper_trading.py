@@ -9,11 +9,12 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
+from pydantic import BaseModel
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.dependencies import get_current_user, get_db
+from backend.api.dependencies import get_current_user, get_db, require_admin
 from backend.core.adaptive_blocklist import (
     BlocklistEngine,
     fetch_pattern_stats,
@@ -393,22 +394,43 @@ async def get_scan_status(username: str = Depends(get_current_user)):
     return _scan_status
 
 
+LIVE_CONFIRM_PHRASE = "ENABLE LIVE TRADING"
+
+
+class ToggleLiveRequest(BaseModel):
+    """``confirm`` must be LIVE_CONFIRM_PHRASE when the toggle turns live ON."""
+
+    confirm: str | None = None
+
+
 @router.post("/toggle-live")
 async def toggle_live_trading(
-    username: str = Depends(get_current_user),
+    body: ToggleLiveRequest | None = None,
+    username: str = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Toggle live_trading_enabled in system_config."""
-    from sqlalchemy import text
+    """Toggle live_trading_enabled in system_config (admin only, audited)."""
+    from backend.models.audit_log import AuditLog
+
     row = await db.execute(
         text("SELECT parameter_value FROM system_config WHERE parameter_name='live_trading_enabled'")
     )
     current = (row.scalar() or "false").lower() == "true"
+    if not current and (body is None or body.confirm != LIVE_CONFIRM_PHRASE):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Enabling live trading requires confirm='{LIVE_CONFIRM_PHRASE}'",
+        )
     new_val = "false" if current else "true"
     await db.execute(
         text("UPDATE system_config SET parameter_value=:v WHERE parameter_name='live_trading_enabled'"),
         {"v": new_val},
     )
+    db.add(AuditLog(
+        event_type="LIVE_TRADING_TOGGLED",
+        event_description=f"live_trading_enabled: {str(current).lower()} -> {new_val}",
+        decision_reasoning=f"Changed by {username}",
+    ))
     await db.commit()
     logger.warning("Live trading toggled: %s → %s by %s", current, new_val, username)
     return {"live_trading_enabled": new_val == "true", "previous": current}

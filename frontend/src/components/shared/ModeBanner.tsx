@@ -54,7 +54,8 @@ export default function ModeBanner() {
     setToggling(true)
     setShowConfirm(false)
     try {
-      await api.post('/api/v1/paper-trading/toggle-live')
+      await api.post('/api/v1/paper-trading/toggle-live',
+        status?.live_trading_enabled ? {} : { confirm: 'ENABLE LIVE TRADING' })
       await fetchStatus()
     } catch (e) {
       console.error('Toggle failed', e)
