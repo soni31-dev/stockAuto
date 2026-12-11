@@ -1,7 +1,13 @@
 """Regression contracts for trading-safety issues found during the audit.
 
-These tests intentionally fail against the current implementation. They are
-kept as executable acceptance criteria for the corresponding fixes.
+Two original tests matched source text ("len(tf_candles) - 2 - offset" and
+"paper_threshold = 70") and contradicted the agreed fixes. With Codex's review
+(branch codex/review-fixes) they were replaced by behaviour tests:
+
+- completed candles only: test_closed_candles.py, and test_simulated_day.py
+  test_detector_never_sees_an_unfinished_candle
+- 70-point floor: test_min_confidence.py, and test_simulated_day.py
+  test_scan_confidence_boundary (69/70/71 on the real paper scan)
 """
 
 import ast
@@ -19,22 +25,6 @@ def _function_source(path: Path, function_name: str) -> str:
             if node.name == function_name:
                 return ast.get_source_segment(source, node) or ""
     raise AssertionError(f"Function {function_name} not found in {path}")
-
-
-def test_scan_only_evaluates_completed_candles():
-    """The current [-1] candle is still forming and cannot create a signal."""
-    source = _function_source(
-        ROOT / "backend/api/routes/paper_trading.py", "_execute_paper_scan"
-    )
-    assert "idx = len(tf_candles) - 2 - offset" in source
-
-
-def test_paper_scan_uses_the_configured_70_point_trade_floor():
-    """Signals below the advertised 70-point threshold must not be traded."""
-    source = _function_source(
-        ROOT / "backend/api/routes/paper_trading.py", "_execute_paper_scan"
-    )
-    assert "paper_threshold = 70" in source
 
 
 def test_live_position_closure_never_falls_back_to_another_account_client():
