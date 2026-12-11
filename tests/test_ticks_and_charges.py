@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.services import symbol_master
-from backend.core.charges import ChargeRates, intraday_costs
+from backend.core.charges import intraday_costs
 from backend.core.live_executor import LiveTradeRequest, _build_sl_order
 from backend.core.tick_size import round_stop, round_to_tick, set_ticks, tick_for
 
@@ -104,25 +104,43 @@ def test_live_sl_order_uses_the_symbols_tick(direction, expected):
     assert _build_sl_order(req)["stopPrice"] == expected
 
 
-def test_charges_hand_checked():
-    # 100 @ 500 -> 510, long. buy 50,000 sell 51,000 turnover 101,000
-    c = intraday_costs(500, 510, 100, "LONG", ChargeRates(slippage_per_side=D(0)))
-    brokerage = D(15) + D("15.30")                       # 0.03% < Rs 20 on each leg
-    exch, sebi = D(101000) * D("0.0000297"), D(101000) * D("0.000001")
-    expected = (brokerage + exch + sebi) * D("1.18") + D(51000) * D("0.00025") + D(50000) * D("0.00003")
-    assert c.charges == expected.quantize(D("0.01"))
-    assert c.slippage == 0
+class TestCharges:
+    """Expected values worked out by hand, not with the code under test."""
 
+    def test_brokerage_below_the_cap(self):
+        # Long 100 @ 500 -> 510. Buy 50,000; sell 51,000; turnover 101,000.
+        #   brokerage  0.03%: 15.00 + 15.30            = 30.30
+        #   STT        0.025% of 51,000                = 12.75
+        #   exchange   0.00297% of 101,000             =  2.9997
+        #   SEBI       Rs 10/crore of 101,000          =  0.101
+        #   stamp      0.003% of 50,000                =  1.50
+        #   GST        18% of (30.30 + 2.9997)         =  5.993946
+        #                                        total = 53.644646
+        assert intraday_costs(500, 510, 100, "LONG").charges == D("53.64")
 
-def test_brokerage_is_capped_per_order():
-    free = dict(stt_sell=D(0), exchange_txn=D(0), sebi=D(0), stamp_buy=D(0), gst=D(0))
-    assert intraday_costs(1000, 1000, 1000, "LONG", ChargeRates(**free)).charges == D("40.00")
+    def test_brokerage_capped_at_20_per_order(self):
+        # Long 1000 @ 1000 -> 1010. Buy 10,00,000; sell 10,10,000; turnover 20,10,000.
+        #   brokerage  20 + 20 = 40; STT 252.50; exchange 59.697; SEBI 2.01;
+        #   stamp 30; GST 18% of 99.697 = 17.94546           total = 402.15246
+        assert intraday_costs(1000, 1010, 1000, "LONG").charges == D("402.15")
 
+    def test_short_swaps_buy_and_sell_sides(self):
+        # Short 100 @ 510 -> 500 has the same buy and sell values as the first case.
+        assert intraday_costs(510, 500, 100, "SHORT").charges == D("53.64")
+        # Short 100 @ 500 -> 510: sell 50,000 (STT 12.50), buy 51,000 (stamp 1.53)
+        #   30.30 + 12.50 + 2.9997 + 0.101 + 1.53 + 5.993946 = 53.424646
+        assert intraday_costs(500, 510, 100, "SHORT").charges == D("53.42")
 
-def test_short_pays_stt_on_entry_leg():
-    free = dict(brokerage_flat=D(0), exchange_txn=D(0), sebi=D(0), stamp_buy=D(0))
-    assert intraday_costs(200, 100, 100, "SHORT", ChargeRates(**free)).charges == D("5.00")
-    assert intraday_costs(200, 100, 100, "LONG", ChargeRates(**free)).charges == D("2.50")
+    def test_slippage_is_separate(self):
+        assert intraday_costs(500, 510, 100, "LONG").slippage == D("50.50")  # 0.05% of 1,01,000
+
+    def test_rates_come_from_config(self, monkeypatch):
+        from backend.core.config import Settings
+        monkeypatch.setenv("CHARGE_BROKERAGE_FLAT", "0")
+        monkeypatch.setenv("CHARGE_GST_PCT", "0")
+        # 53.644646 - 30.30 brokerage - 5.993946 GST = 17.3507
+        rates = Settings(_env_file=None)
+        assert intraday_costs(500, 510, 100, "LONG", rates).charges == D("17.35")
 
 
 def test_net_pnl_fields():

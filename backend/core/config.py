@@ -6,6 +6,7 @@ Loads from config/.env file with type-safe validation.
 import logging
 import os
 import secrets
+from decimal import Decimal
 from functools import lru_cache
 from typing import Optional
 from urllib.parse import quote_plus
@@ -61,6 +62,18 @@ class Settings(BaseSettings):
     # Trading: minimum confidence score (0-100) to open a trade, paper or live.
     # This is the only place the floor is defined.
     min_confidence: int = Field(default=70, ge=0, le=100)
+
+    # Trading costs: FYERS equity intraday. Fractions, not percentages
+    # (0.0003 = 0.03%). Used for net P&L.
+    charge_brokerage_flat: Decimal = Field(default=Decimal("20"), ge=0)   # Rs/order, or
+    charge_brokerage_pct: Decimal = Field(default=Decimal("0.0003"), ge=0)  # if lower
+    charge_stt_sell_pct: Decimal = Field(default=Decimal("0.00025"), ge=0)
+    charge_exchange_txn_pct: Decimal = Field(default=Decimal("0.0000297"), ge=0)
+    charge_sebi_pct: Decimal = Field(default=Decimal("0.000001"), ge=0)   # Rs 10/crore
+    charge_stamp_buy_pct: Decimal = Field(default=Decimal("0.00003"), ge=0)
+    charge_gst_pct: Decimal = Field(default=Decimal("0.18"), ge=0)  # on brokerage + txn
+    # Assumed paper-fill slippage per side; not a broker charge.
+    paper_slippage_pct: Decimal = Field(default=Decimal("0.0005"), ge=0)
 
     # System
     max_workers: int = 6

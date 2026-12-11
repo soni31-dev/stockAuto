@@ -1,7 +1,7 @@
-"""Indian intraday-equity trading costs, for net P&L.
+"""Equity-intraday trading costs, for net P&L.
 
-Rates are FYERS/NSE equity-intraday rates; adjust ChargeRates when they
-change. All money is Decimal.
+All rates come from settings (CHARGE_* / PAPER_SLIPPAGE_PCT, see
+backend/core/config.py). All money is Decimal.
 """
 
 from __future__ import annotations
@@ -9,19 +9,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 
+from backend.core.config import Settings, get_settings
+
 D = Decimal
-
-
-@dataclass(frozen=True)
-class ChargeRates:
-    brokerage_flat: Decimal = D("20")          # per order, or ...
-    brokerage_pct: Decimal = D("0.0003")       # ... 0.03%, whichever is lower
-    stt_sell: Decimal = D("0.00025")
-    exchange_txn: Decimal = D("0.0000297")
-    sebi: Decimal = D("0.000001")
-    stamp_buy: Decimal = D("0.00003")
-    gst: Decimal = D("0.18")                   # on brokerage + exchange + SEBI
-    slippage_per_side: Decimal = D("0.0005")   # 0.05%: paper fills are at LTP
 
 
 @dataclass(frozen=True)
@@ -36,26 +26,30 @@ class TradeCosts:
 
 def intraday_costs(
     entry_price, exit_price, quantity: int, direction: str,
-    rates: ChargeRates = ChargeRates(),
+    rates: Settings | None = None,
 ) -> TradeCosts:
     """Round-trip cost of a closed intraday trade."""
+    r = rates or get_settings()
     entry = D(str(entry_price)) * quantity
     exit_ = D(str(exit_price)) * quantity
     buy, sell = (entry, exit_) if direction.upper() == "LONG" else (exit_, entry)
     turnover = buy + sell
 
     brokerage = sum(
-        min(rates.brokerage_flat, leg * rates.brokerage_pct) for leg in (buy, sell)
+        min(r.charge_brokerage_flat, order * r.charge_brokerage_pct)
+        for order in (buy, sell)
     )
-    exchange = turnover * rates.exchange_txn
-    sebi = turnover * rates.sebi
+    exchange = turnover * r.charge_exchange_txn_pct
     charges = (
-        brokerage + exchange + sebi
-        + sell * rates.stt_sell + buy * rates.stamp_buy
-        + (brokerage + exchange + sebi) * rates.gst
+        brokerage
+        + exchange
+        + sell * r.charge_stt_sell_pct
+        + turnover * r.charge_sebi_pct
+        + buy * r.charge_stamp_buy_pct
+        + (brokerage + exchange) * r.charge_gst_pct
     )
     paise = D("0.01")
     return TradeCosts(
         charges=charges.quantize(paise, ROUND_HALF_UP),
-        slippage=(turnover * rates.slippage_per_side).quantize(paise, ROUND_HALF_UP),
+        slippage=(turnover * r.paper_slippage_pct).quantize(paise, ROUND_HALF_UP),
     )
