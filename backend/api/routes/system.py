@@ -4,8 +4,9 @@ Story 4.8: Emergency Kill Switch (Dashboard & Telegram)
 Story 14.4: Enhanced system status with daily P&L, open positions, alerts
 """
 
+import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
@@ -18,9 +19,14 @@ from backend.core.kill_switch import (
     get_kill_switch_manager,
     notify_kill_switch_event,
 )
+from backend.core.trade_gate import net_pnl
 from backend.models.audit_log import AuditLog
 from backend.models.position import Position
 from backend.services.order_ws_orchestrator import get_order_ws_orchestrator
+
+logger = logging.getLogger(__name__)
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 router = APIRouter(prefix="/system", tags=["system"])
 trading_router = APIRouter(prefix="/trading", tags=["trading"])
@@ -44,8 +50,8 @@ async def get_system_status(
     order_ws_health = orchestrator.get_all_health()
     ks_manager = get_kill_switch_manager()
 
-    # Daily P&L: sum of realized P&L from today's closed positions
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    # Daily P&L: live trades closed today (IST), after charges
+    today_start = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0)
     daily_pnl = 0.0
     try:
         pnl_result = await db.execute(
@@ -55,14 +61,12 @@ async def get_system_status(
                 Position.exit_price.isnot(None),
             )
         )
-        closed_today = pnl_result.scalars().all()
-        for p in closed_today:
-            if p.exit_price is not None:
-                mult = 1 if p.direction == "LONG" else -1
-                daily_pnl += float(p.exit_price - p.entry_price) * p.quantity * mult
-        daily_pnl = round(daily_pnl, 2)
-    except Exception:
-        pass
+        daily_pnl = round(float(sum(
+            net_pnl(p.direction, p.entry_price, p.exit_price, p.quantity)[2]
+            for p in pnl_result.scalars().all()
+        )), 2)
+    except Exception as exc:
+        logger.warning("Daily P&L unavailable: %s", exc)
 
     # Open positions count
     open_count = 0

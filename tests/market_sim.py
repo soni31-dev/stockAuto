@@ -172,7 +172,7 @@ async def reset_db(settings: dict | None = SETTINGS) -> None:
     await close_engine()  # bind a fresh engine to the running loop
     async with get_async_session() as s:
         for table in ("paper_positions", "signal_claims", "positions", "trading_halts",
-                      "settings_audit", "trading_settings"):
+                      "settings_audit", "trading_settings", "account_config"):
             await s.execute(text(f"DELETE FROM {table}"))
         await s.execute(text(
             "UPDATE system_config SET parameter_value='false' "

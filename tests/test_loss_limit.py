@@ -369,3 +369,29 @@ class TestDashboard:
         await pt.close_paper_positions("TEST")
         [row] = await rows()
         assert row.charges > 0 and row.net_pnl == pytest.approx(row.pnl - row.charges)
+
+    async def test_system_status_pnl_is_net_and_for_the_indian_day(self, world):
+        """It was gross, and counted from midnight UTC (05:30 IST)."""
+        from backend.api.routes.system import get_system_status
+        midnight = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0)
+        async with get_async_session() as s:
+            for closed in (midnight + timedelta(seconds=1), midnight - timedelta(seconds=1)):
+                s.add(Position(
+                    account_id=ACCOUNT_ID, symbol=SYMBOL, timeframe="15M", direction="LONG",
+                    entry_price=100, exit_price=104, quantity=100, sl_price=99, status="CLOSED",
+                    pnl=400, closed_at=closed))
+            await s.commit()
+            status = await get_system_status("admin", s)
+        assert status["daily_pnl"] == 389.14   # 400 less 10.86 charges; today's only
+
+
+async def test_account_config_override_can_be_read_back(world):
+    """Reading any saved override failed against a real database."""
+    from backend.services.config_resolver import ConfigResolver
+    async with get_async_session() as s:
+        await s.execute(text(
+            "INSERT INTO account_config (account_id, parameter_name, parameter_value, data_type) "
+            "VALUES (:i, 'trailing_sl_lock_pct', '55', 'float')"), {"i": ACCOUNT_ID})
+        [param] = [p for p in await ConfigResolver().get_all_effective_config(ACCOUNT_ID, s)
+                   if p["source"] == "account_override"]
+    assert (param["parameter_name"], param["effective_value"]) == ("trailing_sl_lock_pct", "55")

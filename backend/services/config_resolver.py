@@ -76,7 +76,9 @@ class ConfigResolver:
         data_type, default_value, min_value, max_value.
         """
         # Get all account overrides for this account
-        stmt = select(AccountConfig).where(AccountConfig.account_id == account_id)
+        stmt = select(
+            AccountConfig.parameter_name, AccountConfig.parameter_value, AccountConfig.data_type,
+        ).where(AccountConfig.account_id == account_id)
         result = await db.execute(stmt)
         overrides = {row.parameter_name: row for row in result.all()}
 

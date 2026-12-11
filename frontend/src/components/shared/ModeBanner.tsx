@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
+import { toast } from 'sonner'
 import api from '@/lib/api'
+import { getErrorDetail } from '@/lib/utils'
 import type { ConfigParameter, TradingSettingsAccount, TradingSettingsResponse } from '@/lib/types'
 
 interface ModeStatus {
@@ -62,7 +64,7 @@ export default function ModeBanner() {
         status?.live_trading_enabled ? {} : { confirm: 'ENABLE LIVE TRADING' })
       await fetchStatus()
     } catch (e) {
-      console.error('Toggle failed', e)
+      toast.error(`Trading mode not changed: ${getErrorDetail(e) ?? 'request failed'}`)
     } finally {
       setToggling(false)
     }
@@ -74,7 +76,7 @@ export default function ModeBanner() {
       await api.post('/api/v1/paper-trading/toggle-universe')
       await fetchStatus()
     } catch (e) {
-      console.error('Universe toggle failed', e)
+      toast.error(`Scan universe not changed: ${getErrorDetail(e) ?? 'request failed'}`)
     } finally {
       setTogglingUniverse(false)
     }

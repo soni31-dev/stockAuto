@@ -41,6 +41,11 @@ cd frontend && npx playwright test e2e/full-system.spec.ts
 ```
 ⚠️ `frontend/playwright.config.ts` sets `baseURL` to the **production** host (`stockauto.duckdns.org`), not localhost. Override with `--config` or `PLAYWRIGHT_BASE_URL` before running against a dev server.
 
+For local browser checks use the smoke suite instead. It builds the dashboard and runs it against the real API on a test database with FYERS mocked, fails on any console error or failed request, and writes `tests/screenshots/`:
+```bash
+cd frontend && TEST_DATABASE_URL=postgresql://user@127.0.0.1:5432/x_test E2E_PYTHON=../venv/bin/python npm run test:smoke
+```
+
 ### Python Linting
 ```bash
 black backend/ ; flake8 backend/ ; mypy backend/ ; isort backend/

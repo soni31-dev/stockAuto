@@ -170,6 +170,7 @@ async def list_paper_positions(
                 "quantity": p.quantity,
                 "entry_price": p.entry_price,
                 "current_price": p.current_price,
+                "exit_price": p.exit_price,
                 "stop_loss": p.stop_loss,
                 "status": p.status,
                 "pnl": p.pnl,
