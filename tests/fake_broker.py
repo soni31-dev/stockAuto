@@ -64,6 +64,11 @@ class FakeBroker:
                 return {"s": "ok"}
         return {"s": "error", "message": "not cancellable"}
 
+    def modify_order(self, data):
+        """The SDK's call (fyers_apiv3.FyersModel.modify_order). Tests replace
+        update_order to inject faults."""
+        return self.update_order(data)
+
     def update_order(self, data):
         self.modified.append(data)
         for o in self.orders:
@@ -111,3 +116,25 @@ def client_for(broker) -> FyersAuthManager:
     manager = FyersAuthManager(app_id=f"FAKE-{id(broker)}", secret_key="x")
     manager._fyers_model = broker
     return manager
+
+
+def cancels_show_in_book(client):
+    """For a MagicMock client: make its cancel_order do what FYERS does. An
+    accepted cancel shows that order CANCELLED (status 1, keeping any partial
+    fill) in the mocked order book; a filled order stays filled. The close
+    path needs FYERS to show that, not just the cancel's "ok" (Rule 1)."""
+    async def cancel(order_id):
+        resp = client.cancel_order.return_value
+        book = client._fyers_model.orderbook.return_value
+        if getattr(resp, "success", False) and isinstance(book, dict) \
+                and book.get("s") == "ok":
+            rows = [o for o in book.setdefault("orderBook", [])
+                    if str(o.get("id")) == str(order_id)]
+            for o in rows:
+                if o.get("status") != 2:
+                    o["status"] = 1
+            if not rows:
+                book["orderBook"].append({"id": str(order_id), "status": 1, "filledQty": 0})
+        return resp
+    client.cancel_order.side_effect = cancel
+    return client

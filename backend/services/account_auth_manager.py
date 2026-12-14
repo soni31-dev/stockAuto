@@ -113,16 +113,10 @@ class AccountAuthManager:
                 if refresh_token:
                     manager._refresh_token = refresh_token
 
-                from fyers_apiv3 import fyersModel as fm
                 # FYERS SDK v3 expects "{app_id}:{access_token}".
                 # For implicit-flow JWTs (data.auth path), also try prefixed format.
                 fyers_token = f"{account.fyers_app_id}:{access_token}"
-                manager._fyers_model = fm.FyersModel(
-                    client_id=account.fyers_app_id,
-                    is_async=False,
-                    token=fyers_token,
-                    log_path="",
-                )
+                manager._connect(fyers_token)
                 # Validate the token against FYERS before reporting success.
                 # This check is authoritative: a token that FYERS rejects must
                 # never be recorded as "connected". Reporting success for a dead
@@ -138,12 +132,7 @@ class AccountAuthManager:
                             "FYERS token with prefix failed (%s), trying bare JWT",
                             _profile.get("message", "unknown")
                         )
-                        manager._fyers_model = fm.FyersModel(
-                            client_id=account.fyers_app_id,
-                            is_async=False,
-                            token=access_token,
-                            log_path="",
-                        )
+                        manager._connect(access_token)
                         _profile2 = manager._fyers_model.get_profile()
                         if _profile2.get("s") != "ok":
                             validation_error = str(
@@ -255,13 +244,7 @@ class AccountAuthManager:
                         manager._refresh_token = refresh_token
                         account.refresh_token_encrypted = cm.encrypt_credential(refresh_token)
 
-                    from fyers_apiv3 import fyersModel as fm
-                    manager._fyers_model = fm.FyersModel(
-                        client_id=account.fyers_app_id,
-                        is_async=False,
-                        token=access_token,
-                        log_path="",
-                    )
+                        manager._connect(access_token)
 
                     self._managers[account_id] = manager
                     account.auth_status = "connected"
@@ -325,13 +308,7 @@ class AccountAuthManager:
                         manager._refresh_token = refresh_token
                         account.refresh_token_encrypted = cm.encrypt_credential(refresh_token)
 
-                    from fyers_apiv3 import fyersModel as fm
-                    manager._fyers_model = fm.FyersModel(
-                        client_id=account.fyers_app_id,
-                        is_async=False,
-                        token=access_token,
-                        log_path="",
-                    )
+                        manager._connect(access_token)
 
                     self._managers[account_id] = manager
                     account.auth_status = "connected"

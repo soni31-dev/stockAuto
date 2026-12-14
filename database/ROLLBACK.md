@@ -17,13 +17,13 @@ was sent: keep it whatever you roll back. The older code ignores it.
 
 ## (c) Database: pick one
 ### A. Leave it alone (default)
-050-055 only add tables and columns, plus config values. Skip to (b).
+050-056 only add tables and columns, plus config values. Skip to (b).
 
-### B. Downgrade 055-050 (keeps all trades; the scripts are in the repo)
+### B. Downgrade 056-050 (keeps all trades; the scripts are in the repo)
 Before reverting main: the revert removes them from the server.
 Shows what it will undo, then does it:
     ssh root@stockauto.duckdns.org 'cd /opt/stock_automation && scripts/downgrade_db.sh 049 && scripts/downgrade_db.sh 049 --yes'
-What 050-055 stored moves to the migration_archive schema, and comes back if they are applied again.
+What 050-056 stored moves to the migration_archive schema, and comes back if they are applied again.
 
 ### C. Restore the dump (loses everything recorded after the backup)
 Not `pg_restore --clean`: it fails, because 051-054 add foreign keys to accounts.

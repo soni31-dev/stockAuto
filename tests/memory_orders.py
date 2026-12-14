@@ -43,6 +43,15 @@ class MemoryIntentStore(IntentStore):
                  if (r.account_id, r.order_id) == (str(account_id), str(order_id))]
         return found[-1] if found else None
 
+    async def trigger_sending(self, tag, attempted):
+        self.rows[tag] = replace(self.rows[tag], trigger_attempted=attempted,
+                                 trigger_unknown=True)
+
+    async def trigger_known(self, tag, price):
+        row = self.rows[tag]
+        self.rows[tag] = replace(row, trigger_unknown=False,
+                                 trigger_price=row.trigger_price if price is None else price)
+
     async def expired(self):
         return []
 
@@ -56,7 +65,13 @@ class MemoryIntentStore(IntentStore):
 
     async def unresolved(self, account_id=None, symbol=None):
         return self._where(lambda r: r.status in (CREATED, SENDING, UNKNOWN) or (
-            r.status == ACCEPTED and r.purpose in (ENTRY, CLOSE)), account_id, symbol)
+            r.status == ACCEPTED and (r.purpose in (ENTRY, CLOSE) or r.cancel_unconfirmed)),
+            account_id, symbol)
+
+    async def cancel_unconfirmed(self, account_id, order_id, doubt, session=None):
+        row = await self.by_order_id(account_id, order_id)
+        if row and row.status == ACCEPTED:
+            self.rows[row.tag] = replace(row, cancel_unconfirmed=doubt)
 
     async def unfinished(self, account_id=None, symbol=None):
         return self._where(lambda r: r.status in ACTIVE, account_id, symbol)

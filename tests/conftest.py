@@ -77,6 +77,55 @@ def pytest_collection_modifyitems(items):
             reason="test database not available (see scripts/create_test_db.sh)")
         for item in db_items:
             item.add_marker(skip)
+    elif db_items:
+        hold_test_database()
+
+
+# One test run per database at a time. The tests empty and refill its tables
+# (reset_db), so a second run on the same database — another pytest, or the
+# smoke server — makes both fail at random: one run's reset deletes the other's
+# positions mid-test. Held until the process ends.
+_db_holder: tuple | None = None
+
+
+def hold_test_database() -> None:
+    """Take the database for this process, or stop with a clear message."""
+    global _db_holder
+    if _db_holder is not None:
+        return
+    import asyncio
+    loop = asyncio.new_event_loop()
+
+    async def take():
+        conn = await asyncpg.connect(
+            host=os.environ["DB_HOST"], port=int(os.environ["DB_PORT"]),
+            database=os.environ["DB_NAME"], user=os.environ["DB_USER"],
+            password=os.environ.get("DB_PASSWORD") or None, timeout=5)
+        got = await conn.fetchval(
+            "SELECT pg_try_advisory_lock(hashtext('stock-automation-tests:' "
+            "|| current_database()))")
+        if not got:
+            await conn.close()
+            return None
+        return conn
+
+    conn = loop.run_until_complete(take())
+    if conn is None:
+        loop.close()
+        pytest.exit(
+            f"Another test run (pytest or the smoke server) is using the test database "
+            f"{os.environ['DB_NAME']}. Wait for it to finish, or give this run its own "
+            f"database with TEST_DATABASE_URL.", returncode=3)
+    _db_holder = (loop, conn)
+
+
+def pytest_unconfigure(config):
+    global _db_holder
+    if _db_holder is not None:
+        loop, conn = _db_holder
+        _db_holder = None
+        loop.run_until_complete(conn.close())
+        loop.close()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -142,6 +191,9 @@ def order_store(request, monkeypatch, clean_process_state):
     """Order tracking without a database, and without waiting."""
     from backend.services import orders
     monkeypatch.setattr(orders, "_LOOK_UP_DELAYS", (0, 0, 0))
+    monkeypatch.setattr(orders, "_CANCEL_POLL_SECONDS", 0)
+    from backend.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "order_cancel_confirm_seconds", 0)
     monkeypatch.setattr(orders, "_POLL_SECONDS", 0.001)
     monkeypatch.setattr(orders, "_LOOK_UP_SECONDS", 0.02)
 
@@ -187,3 +239,23 @@ async def db_connection():
     )
     yield conn
     await conn.close()
+
+@pytest.fixture
+def as_if_through_orders(monkeypatch):
+    """For unit tests of FyersAuthManager's own order wrappers (place_order,
+    modify_order, cancel_order): run them as orders.send / cancel / modify_stop
+    do, with the order gate open. In the app only those three can open it.
+
+    It hands back the stand-in SDK each test assigns to ``_fyers_model``. A
+    real SDK is built and kept by orders.connect_sdk and never passes here.
+    """
+    import weakref
+    from backend.services import orders
+    held = weakref.WeakKeyDictionary()
+    real_hold = orders.hold_sdk
+
+    def hold(owner, model):
+        held[owner] = model
+        real_hold(owner, model)
+    monkeypatch.setattr(orders, "hold_sdk", hold)
+    monkeypatch.setattr(orders, "order_sdk", lambda owner: held.get(owner))

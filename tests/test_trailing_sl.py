@@ -476,6 +476,7 @@ class TestEvaluateTrailingSLPerAccount:
 # Task 6.5: TestFyersModifyOrder
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("as_if_through_orders")
 class TestFyersModifyOrder:
     def setup_method(self):
         from backend.services.fyers_client import FyersAuthManager
@@ -488,7 +489,7 @@ class TestFyersModifyOrder:
     async def test_modify_order_success(self):
         """Successful modify_order returns OrderResponse(success=True)."""
         mock_model = MagicMock()
-        mock_model.update_order.return_value = {
+        mock_model.modify_order.return_value = {
             "s": "ok",
             "id": "ORD-123",
             "message": "Order modified",
@@ -500,13 +501,13 @@ class TestFyersModifyOrder:
         )
         assert result.success is True
         assert result.order_id == "ORD-123"
-        mock_model.update_order.assert_called_once()
+        mock_model.modify_order.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_modify_order_failure(self):
         """Failed modify_order returns OrderResponse(success=False)."""
         mock_model = MagicMock()
-        mock_model.update_order.return_value = {
+        mock_model.modify_order.return_value = {
             "s": "error",
             "message": "Invalid order",
         }
@@ -533,7 +534,7 @@ class TestFyersModifyOrder:
         """No retries: after a lost answer FYERS may have the change already,
         or the stop may have filled. The caller looks before doing anything else."""
         mock_model = MagicMock()
-        mock_model.update_order.side_effect = [
+        mock_model.modify_order.side_effect = [
             Exception("Network error"),
             {"s": "ok", "id": "ORD-123", "message": "Order modified"},
         ]
@@ -543,7 +544,7 @@ class TestFyersModifyOrder:
             {"id": "ORD-123", "type": 3, "stopPrice": 108.0}
         )
         assert result.success is False and result.unknown
-        assert mock_model.update_order.call_count == 1
+        assert mock_model.modify_order.call_count == 1
 
 
 # ---------------------------------------------------------------------------

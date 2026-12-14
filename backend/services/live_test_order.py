@@ -26,7 +26,8 @@ from backend.database import get_async_session
 from backend.models.position import Position
 from backend.services import orders
 from backend.services.critical_alert import send_critical_alert
-from backend.services.order_recovery import broker_positions, log_decision
+from backend.services.order_recovery import (
+    broker_positions, log_decision, restore_stop_after_rejection)
 
 logger = logging.getLogger(__name__)
 
@@ -150,26 +151,44 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
         return bought, price, None
     sl_id = found["id"]
 
-    cancel = await orders.cancel(client, account_id, sl_id, "test order: cancel its stop-loss")
-    found = await _wait_for(client, sl_tag, lambda f: f["status"] in orders.ORDER_DEAD
-                            or f["filled"])
-    gone = isinstance(found, dict) and found["status"] in orders.ORDER_DEAD \
-        and not found["filled"]
-    if not step("stop-loss cancelled", gone, message=cancel.message,
-                found=found if isinstance(found, dict) else str(found)):
-        return bought, price, sl_id
+    # Its stop-loss goes first, and only on FYERS' word: cancelled, or filled
+    # while the cancel was on its way (then the share is sold already).
+    ended = await orders.cancel_and_confirm(client, account_id, sl_id,
+                                            "test order: cancel its stop-loss", quantity=1)
+    if ended is not None and ended["filled"]:
+        step("stop-loss cancelled", False, message="it filled instead: the share is sold",
+             found=ended)
+        await orders.note(sl_tag, orders.FILLED, sl_id)
+        await orders.note(entry_tag, orders.FILLED)     # bought, and sold by the stop
+        return None, price, None
+    if not step("stop-loss cancelled", ended is not None, found=ended or "not shown ended"):
+        await orders.store.cancel_unconfirmed(account_id, sl_id, True)
+        return bought, price, sl_id     # in doubt: no sell beside it
     await orders.note(sl_tag, orders.CANCELLED, sl_id)
 
     exit_payload = _build_exit_order(stop)
     close_tag = await orders.prepare(account_id, exit_payload, orders.CLOSE, parent=entry_tag)
     resp = await orders.send(client, account_id, exit_payload, orders.CLOSE,
                              tag=close_tag, prepared=True)
+
+    async def stop_back(why: str):
+        """FYERS explicitly rejected the sell: the share gets its stop back."""
+        sl_back = await restore_stop_after_rejection(
+            client, account_id, symbol, "LONG", sl_payload["stopPrice"], cap=1,
+            parent=entry_tag, why=f"LIVE TEST ORDER: {why}")
+        step("stop-loss put back", sl_back is not None, order_id=sl_back)
+        return bought, price, sl_back
+
     if not step("sell 1 at market", resp.success, tag=close_tag, order_id=resp.order_id,
                 message=resp.message):
-        return bought, price, None
+        if not orders.is_unknown(resp):
+            return await stop_back(f"FYERS rejected the sell ({resp.message})")
+        return bought, price, None      # may yet fill: no stop beside it
     found = await _wait_for(client, close_tag, _filled)
     if not step("sell filled", isinstance(found, dict) and found["filled"] >= 1,
                 found=found if isinstance(found, dict) else str(found)):
+        if isinstance(found, dict) and found["status"] in orders.ORDER_DEAD:
+            return await stop_back(f"FYERS shows the sell rejected ({found['message']})")
         return bought, price, None
     await orders.note(close_tag, orders.FILLED, found["id"])
 

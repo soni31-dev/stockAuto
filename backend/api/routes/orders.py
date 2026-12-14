@@ -65,7 +65,7 @@ async def list_unresolved(username: str = Depends(get_current_user)):
         # Until the window is over, it is still being looked for.
         "needs_you": i.age >= window,
     } for i in await orders.store.unfinished()
-        if i.status != orders.ACCEPTED and not orders.being_placed(i.tag)
+        if (i.status != orders.ACCEPTED or i.in_doubt) and not orders.being_placed(i.tag)
         and not orders.being_placed(i.parent_tag)]}
 
 
@@ -195,16 +195,41 @@ async def _manual(position_id: int, body: ManualOrder, username: str, action: st
         shown = fyers_snapshot(client, symbol)
         quarantined = await orders.store.quarantined(account_id, symbol)
         for q in quarantined:
+            # A held close is replaced only once FYERS POSITIVELY shows it
+            # cancelled or rejected: cancelled first if need be, and confirmed.
+            # Not being listed proves nothing; neither does a cancel's "ok".
             found = orders.find(client, q.tag)
             if isinstance(found, dict) and (found["status"] in orders.ORDER_LIVE
                                             or found["filled"]):
                 raise HTTPException(status_code=409, detail=(
                     f"FYERS now shows order {q.tag}, resolved as not filled, as "
                     f"{'working' if found['status'] in orders.ORDER_LIVE else 'filled'}"))
+            order_id = found["id"] if isinstance(found, dict) else q.order_id
+            if orders.has_ended(found):
+                ended = found
+            elif order_id:
+                ended = await orders.cancel_and_confirm(
+                    client, account_id, order_id,
+                    f"manual {word.lower()} by {username}: its held close {q.tag} goes first")
+            else:
+                raise HTTPException(status_code=409, detail=(
+                    f"Order {q.tag}, resolved as not filled, isn't in FYERS' order book and "
+                    f"its FYERS order id isn't known, so it can't be cancelled or confirmed "
+                    f"gone; it may still be working, and nothing is sent in its place. "
+                    f"Check it in FYERS"))
+            if ended is None:
+                raise HTTPException(status_code=409, detail=(
+                    f"FYERS doesn't show order {q.tag} ({order_id}) cancelled or rejected, "
+                    f"even after a cancel; it may still be working, and nothing is sent in "
+                    f"its place. Check it in FYERS"))
+            if ended["filled"]:
+                raise HTTPException(status_code=409, detail=(
+                    f"FYERS shows order {q.tag}, resolved as not filled, filled "
+                    f"{ended['filled']}: check the position in FYERS first"))
         for q in quarantined:
-            # The admin, having seen FYERS again, takes it as gone.
-            await orders.store.release(q.tag, f"released by {username} for a manual "
-                                              f"{word.lower()}", session)
+            # FYERS has shown each of them ended.
+            await orders.store.release(q.tag, f"FYERS shows it ended; released by {username} "
+                                              f"for a manual {word.lower()}", session)
         await log_decision(session, action, f"{word.lower()} {plan['quantity']}", username,
                            shown, account_id=account_id, symbol=symbol,
                            detail={"position_id": position.id, "quantity": plan["quantity"],

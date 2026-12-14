@@ -1028,8 +1028,9 @@ def record_closed(position: Position, price: float | None, why: str) -> None:
 async def _trail_live_stop(fyers_client, position: Position, prev_candle) -> bool:
     """Move a live position's stop-loss up (LONG) or down (SHORT) to the
     previous candle's low (high). Only through orders.modify_stop, which moves
-    only a stop-loss of ours that FYERS accepted; the new price is recorded
-    once FYERS has taken it. Returns True if it moved."""
+    only a stop-loss of ours that FYERS accepted, and never loosens it; the
+    new price is recorded once FYERS has taken it, and what FYERS shows after
+    a lost answer is recorded as it is. Returns True if it moved."""
     if position.direction == "LONG":
         new_sl = float(round_stop(position.symbol, prev_candle[3], "LONG"))
         better = new_sl > float(position.sl_price)
@@ -1041,6 +1042,11 @@ async def _trail_live_stop(fyers_client, position: Position, prev_candle) -> boo
     old = float(position.sl_price)
     resp = await orders.modify_stop(fyers_client, position.account_id,
                                     position.sl_order_id, new_sl)
+    at_fyers = resp.trigger
+    if at_fyers is not None and not resp.success and at_fyers != old:
+        position.sl_price = at_fyers        # our record, synced to what FYERS has
+        logger.warning("LIVE TRAIL SL: %s's stop is %.2f at FYERS (recorded %.2f)",
+                       position.symbol, at_fyers, old)
     if not resp.success:
         logger.warning("LIVE TRAIL SL not moved: %s %s", position.symbol, resp.message)
         return False
@@ -1143,25 +1149,34 @@ async def _close_live(
         """
         nonlocal net
         order_id = position.sl_order_id
-        cancelled = False
+        # Gone only on FYERS' word: it shows that order cancelled, rejected or
+        # filled. An acknowledged cancel, or a book that doesn't list it, proves
+        # nothing; until then it may still fill, and nothing may replace it.
+        ended = None
         try:
-            resp = await orders.cancel(fyers_client, account_id, order_id,
-                                       f"{reason}: its standing exit, before closing")
-            cancelled = resp.success
-            if not cancelled:
-                logger.warning("Exit order cancel for %s refused: %s", symbol, resp.message)
+            ended = await orders.cancel_and_confirm(
+                fyers_client, account_id, order_id,
+                f"{reason}: its standing exit, before closing",
+                quantity=position.quantity)
         except Exception as exc:
             logger.warning("Exit order cancel for %s failed: %s", symbol, exc)
-
-        state = _order_state(fyers_client, order_id)
-        filled, fill_price, status = state or (0, 0.0, None)
-        gone = cancelled or status in _DEAD_ORDER_STATUSES | {_ORDER_FILLED}
+        gone = ended is not None
+        if gone:
+            filled, fill_price = ended["filled"], ended["price"]
+        else:
+            state = _order_state(fyers_client, order_id)    # what is known of it
+            filled, fill_price = (state[0], state[1]) if state else (0, 0.0)
         outcome = orders.FILLED if filled else orders.CANCELLED
 
-        if filled >= position.quantity:
+        if gone and filled >= position.quantity:
+            # It filled (perhaps while the cancel was on its way): flat already.
             await orders.store.finish_order(account_id, order_id, outcome, db_session)
             logger.warning("%s: exit order of %s already executed — no close order sent",
                            reason, symbol)
+            await send_critical_alert(
+                f"exit-filled:{account_id}:{symbol}",
+                f"{reason}: {symbol} (account {account_id}) was closed by its stop-loss "
+                f"{order_id} ({filled} filled) before the close: no close order sent.")
             return await finish(fill_price or exit_price, flat)
 
         if net == 0:
@@ -1170,9 +1185,17 @@ async def _close_live(
             return await finish(exit_price, flat)
 
         if not gone:
+            # In doubt: it may still fill. Nothing is sent; it is not counted as a
+            # live stop-loss (the red banner, Telegram), and Resolve lists it.
+            try:
+                await orders.store.cancel_unconfirmed(account_id, order_id, True)
+            except Exception as exc:
+                logger.error("Could not mark %s's cancel unconfirmed: %s", order_id, exc)
             return await refuse(
-                f"its standing exit order can't be cancelled and may still fill "
-                f"({filled}/{position.quantity} filled)")
+                f"its stop-loss / exit order {order_id} was cancelled, but FYERS doesn't show "
+                f"it cancelled, rejected or filled ({filled}/{position.quantity} filled). It "
+                f"may still fill, so NO close was sent, and it may have NO STOP-LOSS. Check "
+                f"FYERS, then press Resolve on the dashboard")
 
         # The order is gone for good: book what it filled, and forget its id
         # so a retry can't count that same fill again.
@@ -1261,11 +1284,14 @@ async def _close_live(
         error = resp.message
         logger.critical("LIVE CLOSE ORDER failed: %s reason=%s error=%s",
                         position.symbol, reason, error)
-        if _broker_net_qty(fyers_client, position.symbol) == 0:
+        held = _broker_net_qty(fyers_client, position.symbol)
+        if held == 0:
             return await finish(exit_price, flat)
-        # Covers an expired token too: the broker rejects the order.
+        # FYERS said no (an expired token too): its stop-loss, cancelled to make
+        # way, goes back at once, for what FYERS holds (or held just before).
         if position.sl_order_id is None:
-            await _replace_protective_sl(fyers_client, position, sl_tag)
+            held = net if held is None or held * sign <= 0 else held
+            await _replace_protective_sl(fyers_client, position, sl_tag, quantity=abs(held))
         return await refuse(f"FYERS rejected the close of {quantity}: {error}")
 
     logger.warning("LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
@@ -1307,13 +1333,16 @@ async def _finish_partial_exit(
 ) -> bool:
     """Book a partial exit's fills and protect what's left."""
     if state is not None and state[2] in _LIVE_ORDER_STATUSES:
-        # Don't leave the rest without a stop-loss waiting for it.
+        # Don't leave the rest without a stop-loss waiting for it — once FYERS
+        # shows the partial exit ended, and not before.
+        ended = None
         try:
-            await orders.cancel(fyers_client, position.account_id, order_id,
-                                "partial exit not filled: protect the rest")
+            ended = await orders.cancel_and_confirm(
+                fyers_client, position.account_id, order_id,
+                "partial exit not filled: protect the rest")
         except Exception as exc:
             logger.warning("Cancelling partial exit of %s failed: %s", position.symbol, exc)
-        state = _order_state(fyers_client, order_id)
+        state = None if ended is None else (ended["filled"], ended["price"], ended["status"])
 
     if state is None or state[2] in _LIVE_ORDER_STATUSES:
         # Standing exit order: the next attempt accounts for it first.
@@ -1416,14 +1445,21 @@ def _restored_sl(position: Position) -> dict:
 
 
 async def _replace_protective_sl(
-    fyers_client, position: Position, tag: str | None = None,
+    fyers_client, position: Position, tag: str | None = None, *,
+    quantity: int | None = None,
 ) -> None:
     """Place a new SL after the old one was cancelled (a failed or partial close).
 
-    ``tag``: it was saved beforehand (see orders.prepare).
+    ``tag``: it was saved beforehand (see orders.prepare). ``quantity``: what
+    FYERS shows held, if that is not what the row says (never more than it).
     """
+    payload = _restored_sl(position)
+    if quantity is not None and 0 < quantity < payload["qty"]:
+        payload["qty"] = quantity
+        await orders.withdraw(tag)          # saved for the row's quantity
+        tag = None
     resp = await orders.send(
-        fyers_client, position.account_id, _restored_sl(position), orders.STOP_LOSS,
+        fyers_client, position.account_id, payload, orders.STOP_LOSS,
         tag=tag, prepared=tag is not None)
     if orders.is_unknown(resp):
         return      # already alerted; recovery attaches it or places another

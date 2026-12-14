@@ -316,18 +316,21 @@ class TestFyersExitPositions:
 # Task 7.6: TestFyersCancelOrder
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("as_if_through_orders")
 class TestFyersCancelOrder:
     @pytest.fixture
     def fyers(self):
         from backend.services.fyers_client import FyersAuthManager
         mgr = FyersAuthManager(app_id="test_app", secret_key="test_secret")
-        mgr._fyers_model = MagicMock()
+        # The stand-in SDK; the manager shows it only read-only.
+        mgr.stand_in = MagicMock()
+        mgr._fyers_model = mgr.stand_in
         return mgr
 
     @pytest.mark.asyncio
     async def test_cancel_order_success(self, fyers):
         """Successful cancel_order returns OrderResponse with success=True."""
-        fyers._fyers_model.cancel_order.return_value = {
+        fyers.stand_in.cancel_order.return_value = {
             "s": "ok",
             "message": "Order cancelled",
         }
@@ -335,14 +338,14 @@ class TestFyersCancelOrder:
         assert result.success is True
         assert result.status == "ok"
         assert result.order_id == "ORDER123"
-        fyers._fyers_model.cancel_order.assert_called_once_with(
+        fyers.stand_in.cancel_order.assert_called_once_with(
             data={"id": "ORDER123"}
         )
 
     @pytest.mark.asyncio
     async def test_cancel_order_failure(self, fyers):
         """Failed cancel_order returns OrderResponse with success=False."""
-        fyers._fyers_model.cancel_order.return_value = {
+        fyers.stand_in.cancel_order.return_value = {
             "s": "error",
             "message": "Order already filled",
         }
@@ -362,10 +365,10 @@ class TestFyersCancelOrder:
     @pytest.mark.asyncio
     async def test_cancel_order_no_retry_on_exception(self, fyers):
         """cancel_order does NOT retry — single attempt only."""
-        fyers._fyers_model.cancel_order.side_effect = Exception("Network error")
+        fyers.stand_in.cancel_order.side_effect = Exception("Network error")
         result = await fyers.cancel_order("ORDER999")
         assert result.success is False
-        assert fyers._fyers_model.cancel_order.call_count == 1
+        assert fyers.stand_in.cancel_order.call_count == 1
 
 
 # ---------------------------------------------------------------------------

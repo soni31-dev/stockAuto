@@ -258,6 +258,7 @@ async def _still_unfinished(intent) -> bool:
 def _is_linked(intent, position) -> bool:
     """A working stop-loss its position knows about: all is well."""
     return (intent.purpose == orders.STOP_LOSS and intent.status == orders.ACCEPTED
+            and not intent.cancel_unconfirmed
             and position is not None and position.sl_order_id == intent.order_id)
 
 
@@ -326,6 +327,48 @@ async def _restore_stop(client, position, net) -> None:
     await _replace_protective_sl(client, position)
 
 
+async def restore_stop_after_rejection(client, account_id, symbol: str, direction: str,
+                                       trigger: float, *, cap: int | None = None,
+                                       parent: str | None = None, why: str) -> str | None:
+    """FYERS explicitly REJECTED a close, after its stop-loss was cancelled to
+    make way for it: put a stop-loss back at once, through orders.send, for
+    what FYERS shows held (never more than ``cap``). Returns its order id.
+
+    Only for an explicit rejection. A close whose answer is UNKNOWN may yet
+    fill, and a stop beside it could sell twice: that is left to the banner,
+    the alerts and Resolve.
+    """
+    from backend.core.tick_size import round_stop
+    account_id = str(account_id)
+    sign = 1 if direction.upper() == "LONG" else -1
+    held = (broker_positions(client) or {}).get(symbol)
+    if held is None or held * sign <= 0:
+        if held is None:
+            await send_critical_alert(
+                f"unprotected:{account_id}:{symbol}",
+                f"{symbol} (account {account_id}) may have NO STOP-LOSS at the broker: "
+                f"{why}, and FYERS' positions can't be read to put one back. Check FYERS now.")
+        return None
+    quantity = abs(held) if cap is None else min(abs(held), int(cap))
+    payload = {
+        "symbol": symbol, "qty": quantity, "type": 3, "side": -sign,
+        "productType": "INTRADAY", "limitPrice": 0,
+        "stopPrice": float(round_stop(symbol, trigger, direction.upper())),
+        "validity": "DAY", "disclosedQty": 0, "offlineOrder": False,
+    }
+    resp = await orders.send(client, account_id, payload, orders.STOP_LOSS, parent=parent)
+    if resp.success and resp.order_id:
+        logger.critical("%s: stop-loss put back for %s (%d at %.2f), order %s", why, symbol,
+                        quantity, payload["stopPrice"], resp.order_id)
+        return resp.order_id
+    if not orders.is_unknown(resp):
+        await send_critical_alert(
+            f"unprotected:{account_id}:{symbol}",
+            f"{symbol} (account {account_id}) has NO STOP-LOSS at the broker: {why}, and "
+            f"putting one back failed ({resp.message}). Manual action required.")
+    return None
+
+
 async def settle_exit(client, intent, position, session) -> bool:
     """Find out what became of a close or stop-loss order. False if unclear.
 
@@ -364,6 +407,10 @@ async def settle_exit(client, intent, position, session) -> bool:
         if position is not None:
             position.sl_order_id = found["id"]
         await mark(orders.ACCEPTED)
+        if intent.cancel_unconfirmed:
+            # Its cancel didn't take: FYERS shows it working, as a stop-loss.
+            await orders.store.cancel_unconfirmed(intent.account_id, found["id"], False,
+                                                  session)
         return True
 
     # It filled.
@@ -495,8 +542,8 @@ async def resolve_by_user(intent, filled: bool, username: str, fyers_shown: dict
     message = f"resolved by {username}: {choice}"
     async with _position_lock, get_async_session() as session:
         current = await orders.store.get(intent.tag)
-        if current is None or current.status not in (
-                orders.CREATED, orders.SENDING, orders.UNKNOWN):
+        if current is None or not (current.status in (orders.CREATED, orders.SENDING)
+                                   or current.in_doubt):
             raise LookupError("That order is not waiting to be resolved")
         await orders.store.resolve(
             intent.tag, not filled and intent.purpose != orders.ENTRY, message, session)
@@ -617,10 +664,16 @@ async def close_orphan(client, account_id: str, position: dict, context: str) ->
 
 async def _close_orphan(client, account_id, symbol, net, payload, tag, working, context,
                         leave) -> bool:
+    # Its working orders go first, and only on FYERS' word that each has ended:
+    # an acknowledged cancel, or an order gone from the book, proves nothing.
+    stops = []
     for o in working:
-        if not (await orders.cancel(client, account_id, str(o.get("id")),
-                                    f"{context}: closing orphan {symbol}")).success:
-            return await leave("its stop-loss can't be cancelled")
+        ended = await orders.cancel_and_confirm(client, account_id, str(o.get("id")),
+                                                f"{context}: closing orphan {symbol}")
+        if ended is None:
+            return await leave(f"its order {o.get('id')} isn't confirmed cancelled at FYERS")
+        if int(o.get("type") or 0) in (3, 4) and float(o.get("stopPrice") or 0) > 0:
+            stops.append(float(o["stopPrice"]))
 
     # Again after cancelling: one of those may have just filled.
     now = (broker_positions(client) or {}).get(symbol)
@@ -634,6 +687,13 @@ async def _close_orphan(client, account_id, symbol, net, payload, tag, working, 
     if resp.success:
         logger.warning("%s: closing orphan %s, order %s", context, symbol, resp.order_id)
         return True
+    if stops and not orders.is_unknown(resp):
+        # FYERS said no: its stop-loss goes back, the most protective it had.
+        direction = "LONG" if now > 0 else "SHORT"
+        trigger = max(stops) if direction == "LONG" else min(stops)
+        await restore_stop_after_rejection(
+            client, account_id, symbol, direction, trigger,
+            why=f"{context}: the close of orphan {symbol} was rejected ({resp.message})")
     return await leave(f"the close did not go through ({resp.message})")
 
 

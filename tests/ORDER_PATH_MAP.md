@@ -10,9 +10,9 @@ only: nothing here was run against real FYERS.
 
 | Endpoint (FYERS SDK) | Our client method | Called only from |
 |---|---|---|
-| `place_order` | `FyersAuthManager.place_order` `fyers_client.py:375` (one attempt) | `orders.send` `orders.py:837` |
-| `update_order` (modify) | `FyersAuthManager.modify_order` `fyers_client.py:415` (one attempt; was 3) | `orders.modify_stop` `orders.py:919` |
-| `cancel_order` | `FyersAuthManager.cancel_order` `fyers_client.py:450` | `orders.cancel` `orders.py:896` |
+| `place_order` | `FyersAuthManager.place_order` `fyers_client.py:387` (one attempt) | `orders.send` `orders.py:1228` |
+| `modify_order` | `FyersAuthManager.modify_order` `fyers_client.py:428` (one attempt; was 3, and called `update_order`, which the SDK doesn't have) | `orders.modify_stop` `orders.py:1455` |
+| `cancel_order` | `FyersAuthManager.cancel_order` `fyers_client.py:465` | `orders.cancel` `orders.py:1291` |
 | `exit_positions` | **removed** (was `fyers_client.py:492`) | nothing |
 | `convert_position`, basket, multileg, GTT | none | nothing |
 | raw HTTP | none: `fyers_auto_login.py` posts only to the login/token URLs; `symbol_master.py` downloads the public symbol list | |
@@ -127,3 +127,55 @@ which the graph has no edge for. It also had one false edge
 above was built from the graph plus rg plus the recorded call stacks, and the
 permanent guard is an AST check of the source, which doesn't depend on any of
 them.
+
+## 6. REVIEW_7: the SDK sealed, and the three rules
+
+Line numbers in sections 3-5 are from the commit that added this file; those
+in sections 1 and 6 are current.
+
+**Who holds the SDK.** Only `orders.py`. `orders.connect_sdk` `:220` builds
+each account's `FyersModel` (from `FyersAuthManager._connect`
+`fyers_client.py:133`) and keeps it in a private registry. Everything else,
+`FyersAuthManager._fyers_model` included (`fyers_client.py:120`), gets a
+`ReadOnlyFyers` `orders.py:158`: quotes, history, depth, order book, trade
+book, positions, funds, profile, and nothing else. The client's three order
+methods take the SDK from `orders.order_sdk` `:214`, which hands it out only
+while `send`, `cancel` or `modify_stop` (and no other code: `gate_open` `:101`
+checks the caller's code object) is placing that call.
+
+**Sealed at run time** (`_seal` `:337`, checked at startup by `verify_sealed`
+`:350`, called first in `main.py` lifespan): `FyersModel` can't be built
+outside `connect_sdk` or subclassed (`_seal_sdk_class` `:281`), comes sealed
+however it is imported or reloaded (`_SealOnImport` `:309`), and `requests` /
+`aiohttp` refuse any non-GET call to a FYERS order URL outside the gate
+(`_seal_http` `:251`). Tried from outside in `tests/test_sdk_sealed.py`.
+
+**Rule 1: replace only on FYERS' word.** `orders.cancel_and_confirm` `:1370`:
+cancel, then poll the order book and trade book for that order id for up to
+`ORDER_CANCEL_CONFIRM_SECONDS` (default 10 s). Used before anything replaces a
+working order:
+
+| Path | Where | If FYERS doesn't show it ended |
+|---|---|---|
+| Scan exit, square-off, loss limit, quote outage, manual close: the stop before the close | `clear_standing_exit` `paper_trading.py:1157` | no close; the stop is marked `cancel_unconfirmed` (not a live stop: red banner + Telegram; listed for Resolve; symbol blocked) |
+| Partial exit's unfilled rest, before its stop goes in | `_finish_partial_exit` `paper_trading.py:1340` | it stays the standing exit; no stop beside it |
+| Manual close / stop with a held ("did not fill") close | `_manual` `api/routes/orders.py:208-232` | 409 with the reason; nothing sent. Working at FYERS: 409. Not listed and no order id: 409 (can't be cancelled) |
+| Orphan close (startup, kill sweep) | `_close_orphan` `order_recovery.py:671` | left alone, alert |
+| Live test order, its stop before the sell | `_cycle` `live_test_order.py:156` | no sell; the share is handed over with its stop in doubt |
+
+Filled during the cancel: no close, the exit is recorded, alert. Partly filled
+then cancelled: only the rest is closed.
+
+**Rule 2: a rejected close gets its stop back** for what FYERS holds:
+`_close_live` `paper_trading.py:1294` (`_replace_protective_sl(...,
+quantity=)`), `restore_stop_after_rejection` `order_recovery.py:330` (live
+test `live_test_order.py:174`, orphan close `order_recovery.py:694`), all
+through `orders.send`. A lost answer gets no stop.
+
+**Rule 3: stops only tighten,** in `orders.modify_stop` `:1402`: each
+attempt is saved (`trigger_attempted`, `trigger_unknown`, migration 056) and
+journaled with its price (`MODIFY <id> <price>`) before it is sent; a lost
+answer blocks further changes until FYERS shows the trigger, which our record
+is then synced to (`_trail_live_stop` `paper_trading.py:1047`). A new trigger
+must be tighter than the recorded one, every attempted one and FYERS' shown
+one. Tests: `tests/test_review7_rules.py`.

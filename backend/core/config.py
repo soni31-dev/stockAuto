@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     quote_outage_feed_fraction: float = Field(default=0.5, gt=0, le=1)
     # An order FYERS never confirmed: how long to look for it before asking.
     order_reconcile_seconds: int = Field(default=60, ge=15)
+    # After cancelling an order that something is to replace (a stop-loss
+    # before a close): how long to wait for FYERS to show it ended.
+    order_cancel_confirm_seconds: float = Field(default=10.0, ge=0, le=60)
     # Every order is noted here before it is sent (see services/orders.py).
     order_journal_file: str = "var/order_journal.txt"
     # The server's master switch for live trading. Off, no new live position

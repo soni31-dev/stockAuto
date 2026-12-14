@@ -9,6 +9,7 @@ from backend.api.routes import paper_trading as pt
 from backend.core.crash_recovery import CrashRecoveryManager
 from backend.services import critical_alert
 from backend.services.broker_api import OrderResponse
+from tests.fake_broker import cancels_show_in_book
 
 ACCT_A, ACCT_B = "acct-a", "acct-b"
 
@@ -36,7 +37,7 @@ def _client(close_ok=True, message="", ltp=101.0):
         "s": "ok", "netPositions": [{"symbol": "NSE:IDEA-EQ", "netQty": 4}]}
     c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": [
         {"id": "X1", "status": 2, "filledQty": 4, "tradedPrice": ltp}]}
-    return c
+    return cancels_show_in_book(c)
 
 
 class _Session:
@@ -158,7 +159,7 @@ class TestNoReversePosition:
         c = _client()
         c.cancel_order.return_value = OrderResponse(success=False, message="already traded")
         c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": [
-            {"id": f"SL-{ACCT_A}", "filledQty": 4, "tradedPrice": 98.9}]}
+            {"id": f"SL-{ACCT_A}", "status": 2, "filledQty": 4, "tradedPrice": 98.9}]}
         pos, db = _position(ACCT_A), AsyncMock()
         assert await pt._close_live_position(c, pos, "STOP_LOSS", 99.0, db) is True
         c.place_order.assert_not_called()

@@ -190,6 +190,8 @@ async def token(user: str):
 if __name__ == "__main__":
     import uvicorn
     from unittest.mock import MagicMock
+    # Not while a pytest run is using this database (and none starts during it).
+    tests.conftest.hold_test_database()
     # Browsing every page back to back exceeds the API's 100 requests a minute.
     import backend.api.middleware.rate_limit as rate_limit
     rate_limit.get_rate_limiter = lambda: MagicMock(

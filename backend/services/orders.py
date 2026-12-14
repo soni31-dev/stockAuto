@@ -31,13 +31,17 @@ After a start, an account sends nothing until its broker state was readable.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import fcntl
 import hashlib
+import importlib.abc
 import json
 import logging
 import os
+import sys
 import time as clock
 import uuid
+import weakref
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -54,6 +58,317 @@ from backend.services.critical_alert import send_critical_alert
 logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+# --- The FYERS SDK: only this module creates or holds it ----------------------
+#
+# Every account's FyersModel is built here (connect_sdk) and kept in a private
+# registry. Everything else gets a ReadOnlyFyers: quotes, history, depth, the
+# order and trade books, positions, funds and the profile, and nothing else.
+# The SDK can't be built or subclassed anywhere else, and FYERS' order
+# endpoints can't be called over HTTP unless send, cancel or modify_stop is
+# placing that very call. (tests/test_order_path_guard.py checks both, and
+# tests/test_sdk_sealed.py tries to get around them.)
+
+
+class OrderPathViolation(RuntimeError):
+    """Something other than orders.send / cancel / modify_stop tried to reach
+    FYERS' order endpoints, or to build or subclass the FYERS SDK."""
+
+
+READ_METHODS = frozenset({
+    "quotes", "history", "depth", "orderbook", "tradebook", "positions", "funds",
+    "get_profile",
+})
+
+
+def _vault():
+    """The registry and the gate, out of reach of attribute tricks: plain
+    closures, bound to the names below once, at import."""
+    sdks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+    gate = contextvars.ContextVar("fyers_order_gate", default=False)
+    building = contextvars.ContextVar("fyers_sdk_building", default=False)
+    openers: list = []          # the code of send, cancel and modify_stop
+    builders: list = []         # the code of connect_sdk
+
+    def admit(*functions, builder) -> None:
+        if openers:
+            raise OrderPathViolation("the order gate's openers are set once")
+        openers.extend(f.__code__ for f in functions)
+        builders.append(builder.__code__)
+
+    def gate_open():
+        caller = sys._getframe(1).f_code
+        if not any(caller is c for c in openers):
+            raise OrderPathViolation(
+                f"{caller.co_qualname} may not reach FYERS' order endpoints: only "
+                f"orders.send, orders.cancel and orders.modify_stop may")
+        return gate.set(True)
+
+    def gate_close(token) -> None:
+        gate.reset(token)
+
+    def gate_is_open() -> bool:
+        return gate.get() is True
+
+    def hold(owner, model) -> None:
+        if model is None:
+            sdks.pop(owner, None)
+        else:
+            sdks[owner] = model
+
+    def holds(owner) -> bool:
+        return owner in sdks
+
+    def read(owner, name: str, args, kwargs):
+        if name not in READ_METHODS:
+            raise OrderPathViolation(f"{name} is not a read")
+        return getattr(sdks[owner], name)(*args, **kwargs)
+
+    def order_sdk(owner):
+        if not gate.get():
+            raise OrderPathViolation(
+                "FYERS' order endpoints are reached only through orders.send, "
+                "orders.cancel and orders.modify_stop")
+        return sdks.get(owner)
+
+    def build(factory, kwargs):
+        caller = sys._getframe(1).f_code
+        if not any(caller is c for c in builders):
+            raise OrderPathViolation("the FYERS SDK is built only by orders.connect_sdk")
+        token = building.set(True)
+        try:
+            return factory(**kwargs)
+        finally:
+            building.reset(token)
+
+    def is_building() -> bool:
+        return building.get() is True
+
+    return (admit, gate_open, gate_close, gate_is_open, hold, holds, read, order_sdk,
+            build, is_building)
+
+
+(_admit, _gate_open, _gate_close, gate_is_open, _hold, _holds, _read, _order_sdk,
+ _build, _is_building) = _vault()
+del _vault
+
+
+class ReadOnlyFyers:
+    """What everything outside this module gets for an account's FYERS SDK.
+    Reads only: there is no order method on it, nor any way to its SDK."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner):
+        object.__setattr__(self, "_owner", owner)
+
+    def __setattr__(self, name, value):
+        raise OrderPathViolation("the FYERS read-only client can't be changed")
+
+    def __delattr__(self, name):
+        raise OrderPathViolation("the FYERS read-only client can't be changed")
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __repr__(self) -> str:
+        return "<ReadOnlyFyers>"
+
+    def quotes(self, *a, **kw):
+        return _read(self._owner, "quotes", a, kw)
+
+    def history(self, *a, **kw):
+        return _read(self._owner, "history", a, kw)
+
+    def depth(self, *a, **kw):
+        return _read(self._owner, "depth", a, kw)
+
+    def orderbook(self, *a, **kw):
+        return _read(self._owner, "orderbook", a, kw)
+
+    def tradebook(self, *a, **kw):
+        return _read(self._owner, "tradebook", a, kw)
+
+    def positions(self, *a, **kw):
+        return _read(self._owner, "positions", a, kw)
+
+    def funds(self, *a, **kw):
+        return _read(self._owner, "funds", a, kw)
+
+    def get_profile(self, *a, **kw):
+        return _read(self._owner, "get_profile", a, kw)
+
+
+def hold_sdk(owner, model) -> None:
+    """``owner``'s SDK (an account's client), kept here; None drops it."""
+    _hold(owner, model)
+
+
+def read_only(owner) -> ReadOnlyFyers | None:
+    """``owner``'s SDK, as everything outside this module may use it."""
+    return ReadOnlyFyers(owner) if _holds(owner) else None
+
+
+def order_sdk(owner):
+    """``owner``'s SDK, while send, cancel or modify_stop is placing a call;
+    OrderPathViolation at any other time."""
+    return _order_sdk(owner)
+
+
+def connect_sdk(owner, *, limiter_key: str, **kwargs) -> None:
+    """Build an account's FyersModel (the only place one is built), in the
+    account's rate limit (fyers_rate_limiter, keyed by ``limiter_key``), and
+    keep it for ``owner``. Returns nothing: nothing outside this module gets it.
+    ``owner`` sees it through read_only(owner); orders reach it through here."""
+    from fyers_apiv3 import fyersModel
+    from backend.services.fyers_client import _limit_call_time
+    from backend.services.fyers_rate_limiter import get_limiter, wrap_fyers_model
+    model = _build(fyersModel.FyersModel, kwargs)
+    _limit_call_time(model)
+    _hold(owner, wrap_fyers_model(model, get_limiter(limiter_key)))
+
+
+# Non-GET calls to these FYERS paths are orders (place, modify, cancel, exit,
+# convert, GTT, baskets, multi-leg, smart orders...): only through the gate.
+# Login and the data API are not.
+_FYERS_LOGIN_PATHS = ("/api/v3/validate-authcode", "/api/v3/generate-authcode",
+                      "/api/v3/token", "/vagator/")
+
+
+def _is_fyers_order_call(method: str, url) -> bool:
+    from urllib.parse import urlsplit
+    if str(method).upper() in ("GET", "HEAD", "OPTIONS"):
+        return False
+    parts = urlsplit(str(url))
+    host = (parts.hostname or "").lower()
+    if not (host == "fyers.in" or host.endswith(".fyers.in")):
+        return False
+    return not any(parts.path.startswith(p) for p in _FYERS_LOGIN_PATHS)
+
+
+def _seal_http() -> None:
+    """requests and aiohttp refuse FYERS order calls outside the gate."""
+    import requests
+    original = requests.Session.request
+    if getattr(original, "_fyers_sealed", False):
+        return
+
+    def request(self, method, url, *args, **kwargs):
+        if _is_fyers_order_call(method, url) and not gate_is_open():
+            raise OrderPathViolation(f"{method} {url}: FYERS order calls go through orders.py")
+        return original(self, method, url, *args, **kwargs)
+    request._fyers_sealed = True
+    requests.Session.request = request
+    try:
+        import aiohttp
+    except ImportError:
+        return
+    original_async = aiohttp.ClientSession._request
+    if getattr(original_async, "_fyers_sealed", False):
+        return
+
+    async def _request(self, method, str_or_url, *args, **kwargs):
+        if _is_fyers_order_call(method, str_or_url) and not gate_is_open():
+            raise OrderPathViolation(
+                f"{method} {str_or_url}: FYERS order calls go through orders.py")
+        return await original_async(self, method, str_or_url, *args, **kwargs)
+    _request._fyers_sealed = True
+    aiohttp.ClientSession._request = _request
+
+
+def _seal_sdk_class(module) -> None:
+    """The SDK's FyersModel: built only by connect_sdk, never subclassed."""
+    cls = getattr(module, "FyersModel", None)
+    if cls is None or cls.__dict__.get("_fyers_sealed"):
+        return
+    original_init = cls.__init__
+
+    def __init__(self, *args, **kwargs):
+        if not _is_building():
+            raise OrderPathViolation(
+                "the FYERS SDK is built only by backend.services.orders.connect_sdk")
+        original_init(self, *args, **kwargs)
+
+    def __init_subclass__(sub, **kwargs):
+        raise OrderPathViolation(
+            f"{sub.__qualname__}: the FYERS SDK (FyersModel) may not be subclassed")
+
+    cls.__init__ = __init__
+    cls.__init_subclass__ = classmethod(__init_subclass__)
+    cls._fyers_sealed = True
+    stray = cls.__subclasses__()
+    if stray:
+        raise OrderPathViolation(f"FyersModel was subclassed before it was sealed: {stray}")
+
+
+_SDK_MODULE = "fyers_apiv3.fyersModel"
+
+
+class _SealOnImport(importlib.abc.MetaPathFinder):
+    """However the SDK is (re)imported — reload included — it comes sealed."""
+
+    def find_spec(self, name, path, target=None):
+        if name != _SDK_MODULE:
+            return None
+        for finder in sys.meta_path:
+            if finder is self or not hasattr(finder, "find_spec"):
+                continue
+            spec = finder.find_spec(name, path, target)
+            if spec is not None and spec.loader is not None:
+                spec.loader = _SealingLoader(spec.loader)
+                return spec
+        return None
+
+
+class _SealingLoader(importlib.abc.Loader):
+    def __init__(self, inner):
+        self._inner = inner
+
+    def create_module(self, spec):
+        return self._inner.create_module(spec)
+
+    def exec_module(self, module):
+        self._inner.exec_module(module)
+        _seal_sdk_class(module)
+
+
+def _seal() -> None:
+    _seal_http()
+    if not any(isinstance(f, _SealOnImport) for f in sys.meta_path):
+        sys.meta_path.insert(0, _SealOnImport())
+    if _SDK_MODULE in sys.modules:
+        _seal_sdk_class(sys.modules[_SDK_MODULE])
+    else:
+        try:
+            importlib.import_module(_SDK_MODULE)    # sealed by _SealOnImport
+        except ImportError:
+            pass            # not installed: nothing can build it either
+
+
+def verify_sealed() -> None:
+    """At startup: fail loudly unless the SDK and HTTP are sealed."""
+    import requests
+    _seal()
+    problems = []
+    if not getattr(requests.Session.request, "_fyers_sealed", False):
+        problems.append("requests is not sealed")
+    module = sys.modules.get(_SDK_MODULE)
+    if module is not None:
+        import gc
+        gc.collect()        # a refused subclass lingers until collected
+        cls = module.FyersModel
+        if not cls.__dict__.get("_fyers_sealed"):
+            problems.append("FyersModel is not sealed")
+        if cls.__subclasses__():
+            problems.append(f"FyersModel has subclasses: {cls.__subclasses__()}")
+    if not any(isinstance(f, _SealOnImport) for f in sys.meta_path):
+        problems.append("the import seal is missing")
+    if problems:
+        raise OrderPathViolation("; ".join(problems))
+
+
+_seal()
 
 ENTRY, STOP_LOSS, CLOSE = "ENTRY", "STOP_LOSS", "CLOSE"
 CREATED, SENDING, ACCEPTED, REJECTED, UNKNOWN, FILLED, CANCELLED, RESOLVED = (
@@ -103,6 +418,11 @@ def steps_to(old: str, new: str) -> list[str]:
 # FYERS order-book statuses.
 ORDER_LIVE = frozenset({4, 6})      # in transit, pending
 ORDER_DEAD = frozenset({1, 5, 7})   # cancelled, rejected, expired
+ORDER_FILLED = 2
+
+# After a cancel: how often to look for FYERS showing the order ended (for up
+# to settings.order_cancel_confirm_seconds).
+_CANCEL_POLL_SECONDS = 0.5
 
 # After a lost answer: look straight away at these intervals, then every
 # _POLL_SECONDS until _LOOK_UP_SECONDS are up. That is only the start of the
@@ -131,6 +451,18 @@ class Intent:
     # RESOLVED by the user as not filled, yet it may still be working at
     # FYERS: it keeps its close slot, and is watched (see order_recovery.py).
     quarantined: bool = False
+    # A stop-loss's trigger (see modify_stop): what FYERS last confirmed, the
+    # most protective one ever sent, and whether a change's answer was lost.
+    trigger_price: float | None = None
+    trigger_attempted: float | None = None
+    trigger_unknown: bool = False
+    # Cancelled, and FYERS hasn't shown it ended: it may still fill. (Its
+    # status can't go back to UNKNOWN; this flag makes it count as in doubt.)
+    cancel_unconfirmed: bool = False
+
+    @property
+    def in_doubt(self) -> bool:
+        return self.status == UNKNOWN or (self.status == ACCEPTED and self.cancel_unconfirmed)
 
     @property
     def age(self) -> float:
@@ -151,13 +483,17 @@ class IntentStore:
     """order_intents. Each call commits by itself: it must survive a crash."""
 
     _COLUMNS = ("tag, account_id, symbol, purpose, status, parent_tag, request, "
-                "order_id, created_at, payload, position_id, quarantined")
+                "order_id, created_at, payload, position_id, quarantined, "
+                "trigger_price::float AS trigger_price, "
+                "trigger_attempted::float AS trigger_attempted, trigger_unknown, "
+                "cancel_unconfirmed")
     # Today's only: day orders don't outlive the day, nor does the order book.
     _TODAY = "created_at >= :midnight"
     # A stop-loss that is ACCEPTED is doing its job; anything else unfinished
     # blocks new trades in its symbol.
     _UNRESOLVED = ("(status IN ('CREATED', 'SENDING', 'UNKNOWN') OR quarantined "
-                   "OR (status = 'ACCEPTED' AND purpose IN ('ENTRY', 'CLOSE')))")
+                   "OR (status = 'ACCEPTED' AND (purpose IN ('ENTRY', 'CLOSE') "
+                   "OR cancel_unconfirmed)))")
     _UNFINISHED = "status IN ('CREATED', 'SENDING', 'ACCEPTED', 'UNKNOWN')"
 
     async def record(self, tag, account_id, symbol, purpose, payload, parent, request,
@@ -242,7 +578,7 @@ class IntentStore:
         async with get_async_session() as s:
             rows = (await s.execute(text(
                 "SELECT account_id, order_id FROM order_intents WHERE purpose = 'STOP_LOSS' "
-                "AND status = 'ACCEPTED' AND order_id = ANY(:ids)"),
+                "AND status = 'ACCEPTED' AND NOT cancel_unconfirmed AND order_id = ANY(:ids)"),
                 {"ids": sorted({o for _, o in pairs})})).all()
         return {(str(a), str(o)) for a, o in rows} & pairs
 
@@ -278,6 +614,39 @@ class IntentStore:
             return
         async with self._session() as s:
             await s.execute(sql, {"t": tag, "m": message})
+            await s.commit()
+
+    async def trigger_sending(self, tag, attempted: float) -> None:
+        """Before a stop-loss change goes out: the most protective price ever
+        sent, and in doubt until FYERS answers. Raises if it can't be saved."""
+        async with self._session() as s:
+            await s.execute(text(
+                "UPDATE order_intents SET trigger_attempted = :a, trigger_unknown = TRUE, "
+                "updated_at = NOW() WHERE tag = :t"), {"t": tag, "a": attempted})
+            await s.commit()
+
+    async def trigger_known(self, tag, price: float | None) -> None:
+        """FYERS answered (with the price it now has, or None: it kept the old
+        one), or showed the order's trigger."""
+        async with self._session() as s:
+            await s.execute(text(
+                "UPDATE order_intents SET trigger_price = COALESCE(:p, trigger_price), "
+                "trigger_unknown = FALSE, updated_at = NOW() WHERE tag = :t"),
+                {"t": tag, "p": price})
+            await s.commit()
+
+    async def cancel_unconfirmed(self, account_id, order_id, doubt: bool,
+                                 session=None) -> None:
+        """A cancel FYERS hasn't confirmed (True), or FYERS has shown the order
+        again (False). With ``session``, as part of the caller's transaction."""
+        sql = text("UPDATE order_intents SET cancel_unconfirmed = :d, updated_at = NOW() "
+                   "WHERE account_id = :a AND order_id = :o AND status = 'ACCEPTED'")
+        params = {"a": str(account_id), "o": str(order_id), "d": doubt}
+        if session is not None:
+            await session.execute(sql, params)
+            return
+        async with self._session() as s:
+            await s.execute(sql, params)
             await s.commit()
 
     async def quarantined(self, account_id=None, symbol=None) -> list[Intent]:
@@ -451,8 +820,10 @@ def _journal_file() -> Path:
 #     SEND <tag> <time> <sum>     written, and fsynced with its directory,
 #                                 before that order goes to FYERS
 #     MARK <time> <sum>           after a damaged last line (see below)
-#     CANCEL / MODIFY <order id> <time> <sum>
-#                                 before a cancel or a stop-loss change
+#     CANCEL <order id> <time> <sum>
+#     MODIFY <order id> <trigger> <time> <sum>
+#                                 before a cancel, or a stop-loss change to
+#                                 that trigger price
 # Lines are only ever appended. Nothing in it is rewritten, truncated or
 # deleted; a journal whose orders are all finished is moved to archive/.
 #
@@ -525,8 +896,12 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
                 tags.add(fields[1])
             elif fields[0] == _MARK and len(fields) == 3:
                 at = datetime.fromisoformat(fields[1])
-            elif fields[0] in (_CANCEL, _MODIFY) and len(fields) == 4:
+            elif fields[0] == _CANCEL and len(fields) == 4:
                 at = datetime.fromisoformat(fields[2])     # (an order id, not a tag)
+            elif fields[0] == _MODIFY and len(fields) in (4, 5):
+                if len(fields) == 5:
+                    float(fields[2])                        # the trigger price
+                at = datetime.fromisoformat(fields[-2])
             else:
                 raise ValueError("unknown entry")
             if after_damage:
@@ -847,11 +1222,14 @@ async def send(
                                 f"NOT sent. Resolve it as not filled")
 
     _sent.add(tag)
+    gate = _gate_open()
     try:
         response = await client.place_order({**payload, "orderTag": tag})
     except Exception as exc:
         # Whatever went wrong, it may have left this machine.
         response = OrderResponse(message=str(exc), unknown=True)
+    finally:
+        _gate_close(gate)
 
     if is_unknown(response):
         logger.error("%s: no clear answer (%s); looking for it", what, response.message)
@@ -890,9 +1268,10 @@ async def send(
 # and is logged; nothing is sent if the journal can't be written.
 
 
-def _journal_call(kind: str, order_id: str) -> None:
+def _journal_call(kind: str, order_id: str, *more: str) -> None:
     with _locked_journal() as (fd, path):
-        _append(fd, path, _entry(kind, str(order_id), datetime.now(timezone.utc).isoformat()))
+        _append(fd, path, _entry(kind, str(order_id), *more,
+                                 datetime.now(timezone.utc).isoformat()))
 
 
 async def cancel(client, account_id, order_id, why: str) -> OrderResponse:
@@ -906,32 +1285,193 @@ async def cancel(client, account_id, order_id, why: str) -> OrderResponse:
         return OrderResponse(order_id=str(order_id), status="not_sent",
                              message=f"not sent: the order journal can't be written ({exc})")
     logger.warning("Cancelling order %s (account %s): %s", order_id, account_id, why)
+    gate = _gate_open()
     try:
         return await client.cancel_order(str(order_id))
     except Exception as exc:
         return OrderResponse(order_id=str(order_id), status="unknown", message=str(exc),
                              unknown=True)
+    finally:
+        _gate_close(gate)
 
 
-async def modify_stop(client, account_id, order_id, stop_price: float) -> OrderResponse:
-    """Move a working stop-loss's trigger. Only a stop-loss of ours that FYERS
-    accepted: never a close, an entry, or an order in doubt. One attempt."""
+@dataclass(frozen=True)
+class StopChange(OrderResponse):
+    """modify_stop's answer. ``trigger``: the stop-loss's trigger at FYERS as
+    far as is known now (FYERS showed it, or accepted it), else None."""
+    trigger: float | None = None
+
+
+def tighter(intent: Intent, a: float, b: float) -> bool:
+    """Is trigger ``a`` more protective than ``b`` for this stop-loss? A sell
+    stop (protecting a long) protects more the higher it is; a buy stop less."""
+    return a > b if int((intent.payload or {}).get("side") or 0) < 0 else a < b
+
+
+def _shown_trigger(client, order_id) -> float | str | None:
+    """The trigger FYERS shows for this working order; ABSENT if FYERS shows it
+    ended (not working: nothing to move); None if it can't be told."""
+    try:
+        book = client._fyers_model.orderbook()
+        if not isinstance(book, dict) or book.get("s") != "ok":
+            return None
+        for o in book.get("orderBook") or []:
+            if str(o.get("id")) != str(order_id):
+                continue
+            if o.get("status") not in ORDER_LIVE:
+                return ABSENT
+            price = float(o.get("stopPrice") or 0)
+            return price if price > 0 else None
+    except Exception as exc:
+        logger.warning("Order book unreadable: %s", exc)
+    return None
+
+
+def order_by_id(client, order_id, quantity: int | None = None) -> dict | str:
+    """This order as FYERS shows it, ABSENT, or UNREADABLE: its order-book
+    row; else, if the trade book has all of ``quantity`` filled under that
+    order number, a filled row."""
+    try:
+        book = client._fyers_model.orderbook()
+        if not isinstance(book, dict) or book.get("s") != "ok":
+            return UNREADABLE
+        for o in book.get("orderBook") or []:
+            if str(o.get("id")) == str(order_id):
+                return {"id": str(o.get("id")), "status": o.get("status"),
+                        "filled": int(o.get("filledQty") or 0),
+                        "price": float(o.get("tradedPrice") or 0),
+                        "stop": float(o.get("stopPrice") or 0),
+                        "message": str(o.get("message") or "")}
+        if not quantity:
+            return ABSENT
+        trades = client._fyers_model.tradebook()
+        if not isinstance(trades, dict) or trades.get("s") != "ok":
+            return UNREADABLE
+        fills = [t for t in trades.get("tradeBook") or []
+                 if str(t.get("orderNumber")) == str(order_id)]
+        filled = sum(int(t.get("tradedQty") or 0) for t in fills)
+        if filled >= quantity:
+            return {"id": str(order_id), "status": ORDER_FILLED, "filled": filled,
+                    "price": float(fills[0].get("tradePrice") or 0), "stop": 0.0,
+                    "message": "in the trade book"}
+        return ABSENT
+    except Exception as exc:
+        logger.warning("Order book unreadable: %s", exc)
+        return UNREADABLE
+
+
+def has_ended(found) -> bool:
+    """FYERS itself shows that order CANCELLED, REJECTED, EXPIRED or FILLED."""
+    return isinstance(found, dict) and (
+        found["status"] in ORDER_DEAD or found["status"] == ORDER_FILLED)
+
+
+async def cancel_and_confirm(client, account_id, order_id, why: str, *,
+                             quantity: int | None = None) -> dict | None:
+    """Cancel an order, then wait for FYERS to show that it ended.
+
+    Returns its row once FYERS POSITIVELY shows it cancelled, rejected,
+    expired or filled ("filled": how much; a stop can fill while the cancel is
+    in flight). Looks in the order book, and the trade book (for ``quantity``),
+    for up to settings.order_cancel_confirm_seconds. None if FYERS doesn't
+    show that: an acknowledged cancel, or an order missing from the books,
+    proves nothing, and the order must be taken as possibly still working.
+    Nothing may take its place then.
+    """
+    found = order_by_id(client, order_id, quantity)
+    if has_ended(found):
+        return found
+    resp = await cancel(client, account_id, order_id, why)
+    if not resp.success:
+        logger.warning("Cancel of %s: %s", order_id, resp.message)
+    wait = float(get_settings().order_cancel_confirm_seconds)
+    started = clock.monotonic()
+    while True:
+        found = order_by_id(client, order_id, quantity)
+        if has_ended(found):
+            return found
+        if clock.monotonic() - started >= wait:
+            break
+        await asyncio.sleep(_CANCEL_POLL_SECONDS)
+    logger.error("Order %s: FYERS doesn't show it ended %.0fs after the cancel (%s)",
+                 order_id, wait, found["status"] if isinstance(found, dict) else found)
+    return None
+
+
+async def modify_stop(client, account_id, order_id, stop_price: float) -> StopChange:
+    """Tighten a working stop-loss's trigger. Never loosens it. One attempt.
+
+    Only a stop-loss of ours that FYERS accepted: never a close, an entry, or
+    an order in doubt. The new trigger must be more protective than every
+    trigger it ever had or was sent: the one FYERS last confirmed, every one
+    attempted (answered or not), and the one FYERS shows now. Each attempt is
+    saved and journaled, with its price, before it is sent. If its answer is
+    lost, the trigger is unknown: nothing more is sent until FYERS shows it.
+    """
+    def refuse(why: str, trigger: float | None = None) -> StopChange:
+        logger.warning("Stop-loss %s not moved: %s", order_id, why)
+        return StopChange(order_id=str(order_id), status="not_sent",
+                          message=f"not sent: {why}", trigger=trigger)
+
     intent = await store.by_order_id(account_id, order_id)
     if intent is None or intent.purpose != STOP_LOSS or intent.status != ACCEPTED:
-        why = ("it isn't one of our stop-losses" if intent is None or intent.purpose != STOP_LOSS
-               else f"it is {intent.status}")
-        logger.warning("Stop-loss %s not moved: %s", order_id, why)
-        return OrderResponse(order_id=str(order_id), status="not_sent",
-                             message=f"not sent: {why}")
+        return refuse("it isn't one of our stop-losses"
+                      if intent is None or intent.purpose != STOP_LOSS
+                      else f"it is {intent.status}")
+    stop_price = float(stop_price)
+    shown = _shown_trigger(client, order_id)
+    if shown == ABSENT:
+        return refuse("FYERS shows it is no longer working")
+    synced = None
+    if intent.trigger_unknown:
+        if shown is None:
+            return refuse("an earlier change to it got no answer, and FYERS doesn't show "
+                          "its trigger now")
+        await store.trigger_known(intent.tag, shown)
+        logger.warning("Stop-loss %s (%s): FYERS shows trigger %.2f after a lost answer",
+                       order_id, intent.symbol, shown)
+        synced = shown
+
+    known = [p for p in (intent.trigger_price,
+                         float((intent.payload or {}).get("stopPrice") or 0) or None,
+                         intent.trigger_attempted, shown if isinstance(shown, float) else None)
+             if p is not None]
+    floor = known[0] if known else None
+    for p in known[1:]:
+        if tighter(intent, p, floor):
+            floor = p
+    if floor is None or not tighter(intent, stop_price, floor):
+        return refuse(f"{stop_price:.2f} would not be tighter than {floor}", synced)
+
     try:
-        _journal_call(_MODIFY, order_id)
-    except OSError as exc:
-        return OrderResponse(order_id=str(order_id), status="not_sent",
-                             message=f"not sent: the order journal can't be written ({exc})")
-    logger.info("Moving stop-loss %s (%s) to %.2f", order_id, intent.symbol, stop_price)
-    try:
-        return await client.modify_order(
-            {"id": str(order_id), "type": 3, "stopPrice": float(stop_price)})
+        await store.trigger_sending(intent.tag, stop_price)     # tighter than all before
+        _journal_call(_MODIFY, order_id, f"{stop_price:.4f}")
     except Exception as exc:
-        return OrderResponse(order_id=str(order_id), status="unknown", message=str(exc),
+        return refuse(f"it can't be recorded first ({exc})", synced)
+    logger.info("Moving stop-loss %s (%s) to %.2f", order_id, intent.symbol, stop_price)
+    gate = _gate_open()
+    try:
+        resp = await client.modify_order(
+            {"id": str(order_id), "type": 3, "stopPrice": stop_price})
+    except Exception as exc:
+        resp = OrderResponse(order_id=str(order_id), status="unknown", message=str(exc),
                              unknown=True)
+    finally:
+        _gate_close(gate)
+    if is_unknown(resp):
+        logger.error("Stop-loss %s (%s): no answer to the change to %.2f; nothing more is "
+                     "sent until FYERS shows its trigger", order_id, intent.symbol, stop_price)
+        return StopChange(order_id=resp.order_id, status=resp.status, message=resp.message,
+                          unknown=True, trigger=synced)
+    try:
+        await store.trigger_known(intent.tag, stop_price if resp.success else None)
+    except Exception as exc:
+        logger.error("Stop-loss %s: FYERS' answer not saved (%s); it stays in doubt",
+                     order_id, exc)
+    return StopChange(order_id=resp.order_id, status=resp.status, message=resp.message,
+                      success=resp.success, trigger=stop_price if resp.success else synced)
+
+
+# Only these three open the gate to FYERS' order endpoints: their own code,
+# so replacing them (as tests do, to count calls) doesn't move the gate.
+_admit(send, cancel, modify_stop, builder=connect_sdk)

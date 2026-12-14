@@ -110,20 +110,38 @@ class FyersAuthManager(BrokerAPI):
             CredentialManager.mask_credential(app_id) if app_id else "EMPTY",
         )
 
-    # Every SDK model assigned here — by this class or by AccountAuthManager —
-    # is wrapped so all of the account's calls share one FYERS API budget.
-    # See backend/services/fyers_rate_limiter.py.
+    # The SDK itself is held by backend/services/orders.py, never here: this
+    # gives a read-only view of it (quotes, history, books, positions, funds,
+    # profile), with no order method at all. Built by orders.connect_sdk. An
+    # SDK (or a test's stand-in) assigned here goes straight to orders.py,
+    # wrapped so all of the account's calls share one FYERS API budget (see
+    # backend/services/fyers_rate_limiter.py).
     @property
     def _fyers_model(self):
-        return self.__dict__.get("_fyers_model_wrapped")
+        from backend.services import orders
+        return orders.read_only(self)
 
     @_fyers_model.setter
     def _fyers_model(self, model) -> None:
+        from backend.services import orders
         from backend.services.fyers_rate_limiter import get_limiter, wrap_fyers_model
-        _limit_call_time(model)
-        self.__dict__["_fyers_model_wrapped"] = wrap_fyers_model(
-            model, get_limiter(self._app_id)
-        )
+        if model is not None:
+            _limit_call_time(model)
+            model = wrap_fyers_model(model, get_limiter(self._app_id))
+        orders.hold_sdk(self, model)
+
+    def _connect(self, token: str) -> None:
+        """This account's SDK, built and kept by orders.py."""
+        from backend.services import orders
+        orders.connect_sdk(self, limiter_key=self._app_id, client_id=self._app_id,
+                           is_async=False, token=token, log_path="")
+
+    def _order_sdk(self):
+        """The SDK, for the three order calls below: only while orders.send,
+        orders.cancel or orders.modify_stop is placing that call. Anything else
+        gets OrderPathViolation, before FYERS is reached."""
+        from backend.services import orders
+        return orders.order_sdk(self)
 
     @property
     def broker_name(self) -> BrokerName:
@@ -265,12 +283,7 @@ class FyersAuthManager(BrokerAPI):
                 if token_response.get("refresh_token"):
                     self._refresh_token = token_response["refresh_token"]
 
-                self._fyers_model = fyersModel.FyersModel(
-                    client_id=self._app_id,
-                    is_async=False,
-                    token=self._access_token,
-                    log_path="",
-                )
+                self._connect(self._access_token)
 
                 logger.info("FYERS authentication successful via refresh token")
                 return AuthResult(
@@ -388,12 +401,13 @@ class FyersAuthManager(BrokerAPI):
                 attempts=0,
             )
 
+        sdk = self._order_sdk()
         logger.info("FYERS place_order: symbol=%s, qty=%s, side=%s, tag=%s",
                     order_data.get("symbol", ""), order_data.get("qty", ""),
                     order_data.get("side", ""), order_data.get("orderTag", ""))
         try:
             # In a thread: a slow reply must not freeze everything else.
-            response = await asyncio.to_thread(self._fyers_model.place_order, data=order_data)
+            response = await asyncio.to_thread(sdk.place_order, data=order_data)
         except AuthenticationError:
             raise
         except Exception as e:
@@ -423,10 +437,12 @@ class FyersAuthManager(BrokerAPI):
                 "Not authenticated — call authenticate() first",
                 attempts=0,
             )
+        sdk = self._order_sdk()
         logger.info("FYERS modify_order: order_id=%s, stopPrice=%s",
                     order_data.get("id", ""), order_data.get("stopPrice", ""))
         try:
-            response = await asyncio.to_thread(self._fyers_model.update_order, data=order_data)
+            # (The SDK's name for it: fyers_apiv3 has no update_order.)
+            response = await asyncio.to_thread(sdk.modify_order, data=order_data)
         except AuthenticationError:
             raise
         except Exception as e:
@@ -467,9 +483,10 @@ class FyersAuthManager(BrokerAPI):
                 attempts=0,
             )
 
+        sdk = self._order_sdk()
         try:
             logger.info("FYERS cancel_order: order_id=%s", order_id)
-            response = self._fyers_model.cancel_order(data={"id": order_id})
+            response = sdk.cancel_order(data={"id": order_id})
             if isinstance(response, dict) and response.get("s") == "ok":
                 return OrderResponse(
                     order_id=order_id,
@@ -611,12 +628,7 @@ class FyersAuthManager(BrokerAPI):
                 if token_response.get("refresh_token"):
                     self._refresh_token = token_response["refresh_token"]
 
-                self._fyers_model = fyersModel.FyersModel(
-                    client_id=self._app_id,
-                    is_async=False,
-                    token=self._access_token,
-                    log_path="",
-                )
+                self._connect(self._access_token)
 
                 logger.info("FYERS authentication successful via auth code")
                 return AuthResult(

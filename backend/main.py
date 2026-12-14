@@ -25,6 +25,11 @@ async def lifespan(app: FastAPI):
     setup_logging()
     logger.info("stock_Automation API starting up")
 
+    # Fatal, unlike the steps below: nothing but backend/services/orders.py may
+    # build the FYERS SDK or reach its order endpoints. Raises if that's not so.
+    from backend.services.orders import verify_sealed
+    verify_sealed()
+
     # Auto-connect all active accounts with TOTP on startup
     # Use a lock file to ensure only one worker runs this
     import os
