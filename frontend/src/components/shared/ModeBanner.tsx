@@ -5,6 +5,11 @@ import { usePolling } from '@/hooks/usePolling'
 import { getErrorDetail, isRateLimited } from '@/lib/utils'
 import type { ConfigParameter, TradingSettingsAccount, TradingSettingsResponse } from '@/lib/types'
 
+interface LiveReadiness {
+  allow_live_trading: boolean
+  telegram_configured: boolean
+}
+
 interface ModeStatus {
   live_trading_enabled: boolean
   live_entry_start: string
@@ -18,15 +23,34 @@ export default function ModeBanner() {
   const [togglingUniverse, setTogglingUniverse] = useState(false)
   const [showConfirm, setShowConfirm] = useState(false)
   const [accounts, setAccounts] = useState<TradingSettingsAccount[]>([])
+  const [readiness, setReadiness] = useState<LiveReadiness | null>(null)
+  const [testing, setTesting] = useState(false)
 
-  // The limits each account would trade live with.
+  // The limits each account would trade live with, and what else live needs.
   useEffect(() => {
     if (!showConfirm) return
     api
       .get<TradingSettingsResponse>('/api/v1/trading-settings')
       .then((res) => setAccounts(res.data.accounts))
       .catch(() => setAccounts([]))
+    api
+      .get<LiveReadiness>('/api/v1/paper-trading/live-readiness')
+      .then((res) => setReadiness(res.data))
+      .catch(() => setReadiness(null))
   }, [showConfirm])
+
+  const sendTestAlert = async () => {
+    setTesting(true)
+    try {
+      const res = await api.post<{ delivered: boolean }>('/api/v1/system/alerts/test')
+      if (res.data.delivered) toast.success('Test alert sent: check Telegram')
+      else toast.error('Test alert NOT delivered: check the Telegram bot token and chat id')
+    } catch (e) {
+      toast.error(`Test alert not sent: ${getErrorDetail(e) ?? 'request failed'}`)
+    } finally {
+      setTesting(false)
+    }
+  }
 
   const fetchStatus = async () => {
     try {
@@ -107,6 +131,24 @@ export default function ModeBanner() {
               ))}
               <div>Trading window: {status?.live_entry_start}–{status?.live_entry_end} IST</div>
             </div>
+            <div className="text-xs mb-4 space-y-1 border-t border-gray-700 pt-3">
+              <div className={readiness?.allow_live_trading ? 'text-green-400' : 'text-red-400'}>
+                Server master switch ALLOW_LIVE_TRADING:{' '}
+                <strong>{readiness ? (readiness.allow_live_trading ? 'ON' : 'OFF') : '?'}</strong>
+                {readiness && !readiness.allow_live_trading && ' (set it in the server .env first)'}
+              </div>
+              <div className={readiness?.telegram_configured ? 'text-gray-300' : 'text-red-400'}>
+                Telegram: {readiness?.telegram_configured ? 'configured' : 'NOT configured'}.
+                Going live first sends a Telegram message, and is refused if it can't.
+              </div>
+              <button
+                onClick={sendTestAlert}
+                disabled={testing}
+                className="px-3 py-1 rounded-md bg-gray-700 text-gray-100 hover:bg-gray-600 disabled:opacity-40"
+              >
+                {testing ? 'Sending…' : 'Send test alert'}
+              </button>
+            </div>
             <div className="flex gap-3">
               <button
                 onClick={() => setShowConfirm(false)}
@@ -116,7 +158,8 @@ export default function ModeBanner() {
               </button>
               <button
                 onClick={handleToggleLive}
-                className="flex-1 px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 text-sm font-bold"
+                disabled={readiness !== null && !readiness.allow_live_trading}
+                className="flex-1 px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 text-sm font-bold disabled:opacity-40"
               >
                 Yes, Go LIVE
               </button>

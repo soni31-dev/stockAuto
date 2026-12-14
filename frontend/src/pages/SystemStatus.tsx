@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { useSystemStatus } from '@/hooks/useSystemStatus'
 import HealthCard from '@/components/system/HealthCard'
 import AlertHistory from '@/components/system/AlertHistory'
+import LiveTestOrder from '@/components/system/LiveTestOrder'
 
 function formatUptime(seconds: number): string {
   const d = Math.floor(seconds / 86400)
@@ -96,6 +97,8 @@ export default function SystemStatus() {
           ]}
         />
       </div>
+
+      <LiveTestOrder />
 
       <Card className="bg-card border-border">
         <CardHeader className="pb-2">

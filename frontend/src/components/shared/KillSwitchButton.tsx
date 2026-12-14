@@ -1,4 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import api from '@/lib/api'
+import type { PositionListResponse, Position } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -25,6 +27,16 @@ export default function KillSwitchButton({
   onResume,
 }: KillSwitchButtonProps) {
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [open, setOpen] = useState<Position[] | null>(null)
+
+  // What is open, so the user can decide what to close themselves.
+  useEffect(() => {
+    if (!dialogOpen) return
+    api
+      .get<PositionListResponse>('/api/v1/positions')
+      .then((res) => setOpen(res.data.positions))
+      .catch(() => setOpen(null))
+  }, [dialogOpen])
 
   const handleConfirm = async () => {
     const isResume = globalStop
@@ -34,7 +46,7 @@ export default function KillSwitchButton({
       if (isResume) {
         toast.success('Trading resumed')
       } else {
-        toast.error('Kill switch activated — all trading halted')
+        toast.error('Kill switch on: no new orders. Open positions were NOT closed.')
       }
     } else {
       toast.error(isResume ? 'Failed to resume trading' : 'Failed to activate kill switch')
@@ -70,9 +82,27 @@ export default function KillSwitchButton({
             <DialogDescription>
               {globalStop
                 ? 'Resume all trading? The system will begin scanning for new trade entries.'
-                : 'Open positions will remain with stop-losses active.'}
+                : 'Stops all new orders for every account, at once. Open positions are NOT closed: they keep their stop-losses, and closing them is up to you.'}
             </DialogDescription>
           </DialogHeader>
+          {!globalStop && (
+            <div className="text-sm" aria-label="Open positions">
+              <p className="font-medium mb-1">Open now:</p>
+              {open === null ? (
+                <p className="text-muted-foreground">Can't list them here: check FYERS.</p>
+              ) : open.length === 0 ? (
+                <p className="text-muted-foreground">No open positions.</p>
+              ) : (
+                <ul className="space-y-0.5">
+                  {open.map((p) => (
+                    <li key={`${p.account_id}-${p.id}-${p.symbol}`} className="font-mono">
+                      {p.symbol.replace('NSE:', '').replace('-EQ', '')} · {p.direction} {p.quantity}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setDialogOpen(false)} disabled={isLoading}>
               Cancel
@@ -89,7 +119,7 @@ export default function KillSwitchButton({
               {isLoading ? (
                 <Loader2 className="h-4 w-4 animate-spin mr-2" />
               ) : null}
-              {globalStop ? 'Resume Trading' : 'Stop All Trading'}
+              {globalStop ? 'Resume Trading' : 'Stop all new orders'}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -277,6 +277,24 @@ async def user_resolves(client, outcome):
                                  json={"outcome": outcome, "confirm": "I CHECKED FYERS"})
 
 
+async def admin_places_stop(client):
+    """Resolve sends nothing: the admin's own button, previewed then confirmed."""
+    from httpx import ASGITransport, AsyncClient
+    from unittest.mock import patch
+    from backend.api.auth import create_access_token
+    from backend.main import app
+    auth = SimpleNamespace(_managers={ACCOUNT_ID: client})
+    headers = {"Authorization": f"Bearer {create_access_token({'sub': 'admin'})}"}
+    [p] = [p for p in await positions() if p.status == "OPEN"]
+    with patch("backend.api.routes.orders.get_account_auth_manager", lambda: auth):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as ac:
+            plan = (await ac.get(f"/api/v1/orders/positions/{p.id}/manual",
+                                 headers=headers)).json()
+            return await ac.post(f"/api/v1/orders/positions/{p.id}/stop", headers=headers,
+                                 json={"confirm": plan["stop_confirm"],
+                                       "quantity": plan["quantity"]})
+
+
 async def add_position(**kw):
     values = dict(account_id=ACCOUNT_ID, symbol=SYMBOL, timeframe="15M", direction="LONG",
                   entry_price=100, quantity=10, sl_price=98, status="OPEN",
@@ -393,8 +411,11 @@ class TestEntry:
         assert len(await positions()) == 1           # recorded, and alerted on
         assert any("press Resolve" in a for a in world)
 
-        # The user has looked: it isn't there. Now it gets one.
+        # The user has looked: it isn't there. Resolving sends nothing...
         assert (await user_resolves(client, "never_arrived")).status_code == 200
+        assert len(broker.sent) == 2 and broker.working_stops == []
+        # ...the admin's separate button places its stop.
+        assert (await admin_places_stop(client)).status_code == 200
         protected_once(broker)
 
     async def test_failed_emergency_exit_is_not_forgotten(self, world):
@@ -461,6 +482,7 @@ class TestRestartMidOrder:
 
     async def test_saved_but_never_sent(self, world):
         """Died before the first order was even attempted: nothing to ask anyone."""
+        orders._ensure_journal()        # (as orders.prepare does first)
         request = {"direction": "LONG", "quantity": 10}
         await orders.store.record("T1", ACCOUNT_ID, SYMBOL, orders.ENTRY, {}, None, request)
         broker = FakeBroker()
@@ -494,6 +516,8 @@ class TestRestartMidOrder:
         assert (p.status, p.sl_order_id) == ("OPEN", None) and broker.net == {SYMBOL: 10}
         assert len(broker.sent) == 1 and any("UNCONFIRMED" in a for a in world)
         await user_resolves(client, "never_arrived")
+        assert len(broker.sent) == 1                 # Resolve sends nothing
+        assert (await admin_places_stop(client)).status_code == 200
         protected_once(broker)
 
     async def test_book_unreadable_at_startup_sends_nothing(self, world, monkeypatch):
@@ -735,8 +759,11 @@ class TestClose:
         assert len(broker.sent) == sent
         assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
 
-        # The user confirms: now it gets a stop, and can be closed.
+        # The user decides it did not fill. That sends nothing...
         assert (await user_resolves(client, "never_arrived")).status_code == 200
+        assert len(broker.sent) == sent and broker.working_stops == []
+        # ...the admin places a stop with its own button; then it can be closed.
+        assert (await admin_places_stop(client)).status_code == 200
         protected_once(broker)
         assert await close(client) is True
         assert broker.net == {SYMBOL: 0} and broker.working_stops == []
@@ -927,6 +954,8 @@ class TestLivePartialExit:
             await recover(client)
         assert broker.net == {SYMBOL: 10} and broker.working_stops == []
         await user_resolves(client, "never_arrived")
+        assert broker.working_stops == []            # Resolve sends nothing
+        assert (await admin_places_stop(client)).status_code == 200
         protected_once(broker, qty=10)
 
     async def test_unknown_then_found(self, world):
@@ -1152,21 +1181,30 @@ class TestResolveButton:
                              outcome="never_arrived", confirm="I CHECKED FYERS")
         assert r.status_code == 409
 
-    async def test_fyers_is_believed_over_the_user(self, world):
+    async def test_fyers_is_shown_but_does_not_decide(self, world):
+        """Resolve is the user's decision: FYERS' books are information only."""
         broker, client, order = await self._unknown()
         broker._accept({**MARKET, "orderTag": order["tag"]})     # it has turned up
+        shown = (await self._call("GET", f"/{order['tag']}/fyers", client=client)).json()
+        assert "can lag" in shown["note"]
+        assert [o["orderTag"] for o in shown["orders"]] == [f"1:{order['tag']}"]
         r = await self._call("POST", f"/{order['tag']}/resolve", client=client,
-                             outcome="never_arrived", confirm="I CHECKED FYERS")
-        assert r.status_code == 409 and "does list this order" in r.json()["detail"]
-        await recover(client)
-        protected_once(broker)
+                             outcome="not_filled", confirm="I CHECKED FYERS", shown=shown)
+        assert r.status_code == 200 and len(broker.sent) == 1
+        assert (await orders.store.get(order["tag"])).status == orders.RESOLVED
 
-    async def test_arrived(self, world):
+    async def test_filled(self, world):
         broker, client, order = await self._unknown()
         r = await self._call("POST", f"/{order['tag']}/resolve", client=client,
-                             outcome="arrived", confirm="I CHECKED FYERS")
+                             outcome="filled", confirm="I CHECKED FYERS", fill_price=100.5)
         assert r.status_code == 200 and not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
-        assert len(broker.sent) == 1
+        assert len(broker.sent) == 1                 # nothing sent
+        # Recorded, and shown as having no stop-loss until the admin places one.
+        [p] = await positions()
+        assert (p.status, p.sl_order_id, float(p.entry_price)) == ("OPEN", None, 100.5)
+        [warning] = (await self._call("GET", "/unprotected")).json()["positions"]
+        assert warning["warning"] == (
+            "⚠ SIM has NO STOP-LOSS. Check FYERS, then place one or close it.")
 
     async def test_only_once(self, world):
         _, client, order = await self._unknown()
@@ -1182,7 +1220,12 @@ class TestResolveButton:
         async with get_async_session() as s:
             message = (await s.execute(text(
                 "SELECT message FROM order_intents WHERE tag = :t"), {"t": order["tag"]})).scalar()
-        assert message == "resolved by admin: never arrived"
+        assert message == "resolved by admin: did not fill"
+        async with get_async_session() as s:
+            [row] = (await s.execute(text(
+                "SELECT action, choice, username, fyers_shown FROM order_decisions"))).all()
+        assert row[:3] == ("RESOLVE", "did not fill", "admin")
+        assert "can lag" in row[3]["at_decision"]["note"]
 
     async def test_late_broker_visibility_after_resolve_cannot_allow_another_close(self, world):
         """A stale empty book at Resolve must not untrack a close that appears later."""
@@ -1350,7 +1393,10 @@ def test_status_is_changed_in_one_place_only():
     root = Path(__file__).resolve().parents[1] / "backend"
     found = [p.relative_to(root).as_posix() for p in root.rglob("*.py")
              for _ in range(p.read_text().count("UPDATE order_intents"))]
-    assert found == ["services/orders.py"]
+    assert set(found) == {"services/orders.py"}
+    statuses = [p.relative_to(root).as_posix() for p in root.rglob("*.py")
+                for _ in range(p.read_text().count("UPDATE order_intents SET status"))]
+    assert statuses == ["services/orders.py"]
 
 
 def test_the_memory_store_has_the_same_rules():
@@ -1469,7 +1515,7 @@ class TestJournal:
             return await real(tag)
         order_store.get = get
         await orders.replay_journal()
-        assert orders._journaled() == {"T2"}
+        assert orders._journaled() == {"T1", "T2"}      # append-only: nothing removed
 
     @pytest.mark.database
     async def test_replayed_by_recovery(self, world):
@@ -1477,11 +1523,11 @@ class TestJournal:
         orders._journal("T1")
         await recover(client_for(FakeBroker()))
         assert (await orders.store.get("T1")).status == orders.UNKNOWN
-        assert orders._journaled() == set()
+        assert orders._journaled() == {"T1"}            # kept as evidence
 
-    async def test_normally_not_used(self, alerts, order_store):
+    async def test_every_order_is_journaled(self, alerts, order_store):
         await send(FakeBroker())
-        assert orders._journaled() == set()
+        assert list(orders._journaled()) == list(order_store.rows)
 
 
 @pytest.mark.database

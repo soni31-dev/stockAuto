@@ -413,3 +413,39 @@ export interface UnresolvedOrder {
   side: 'BUY' | 'SELL'
   needs_you: boolean // false while the app is still looking for it
 }
+
+/** An open live position with no stop-loss at the broker. */
+export interface UnprotectedPosition {
+  position_id: number
+  account_id: string
+  symbol: string
+  direction: 'LONG' | 'SHORT'
+  quantity: number
+  unresolved_order: boolean
+  warning: string
+}
+
+/** What FYERS showed for a stock. Information only: its books can lag. */
+export interface FyersSnapshot {
+  read_at: string
+  note: string
+  orders: Record<string, unknown>[] | null
+  trades: Record<string, unknown>[] | null
+  position: number | null
+  error?: string
+}
+
+/** What a manual close / stop-loss would send, from FYERS just now. */
+export interface ManualPlan {
+  position_id: number
+  symbol: string
+  direction: 'LONG' | 'SHORT'
+  has_stop_loss: boolean
+  fyers_quantity: number | null
+  quantity: number
+  problem: string | null
+  close_confirm: string
+  stop_confirm: string
+  released_if_confirmed: string[]
+  fyers: FyersSnapshot
+}

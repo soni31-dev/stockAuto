@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.dependencies import get_current_user, get_db
+from backend.api.dependencies import get_current_user, get_db, require_admin
 from backend.core.kill_switch import (
     audit_kill_switch_event,
     get_kill_switch_manager,
@@ -141,6 +141,16 @@ async def trading_resumeall(username: str = Depends(get_current_user)):
     await audit_kill_switch_event(result)
     await notify_kill_switch_event(result)
     return _result_to_dict(result)
+
+
+@router.post("/alerts/test")
+async def send_test_alert(username: str = Depends(require_admin)):
+    """Send a Telegram message now, and say whether it went."""
+    from backend.services.critical_alert import deliver
+    delivered = await deliver(f"Test alert from stock_Automation, sent by {username}. "
+                              f"If you can read this, alerts reach you.")
+    logger.warning("Test alert by %s: %s", username, "delivered" if delivered else "FAILED")
+    return {"delivered": delivered}
 
 
 @router.get("/alerts")

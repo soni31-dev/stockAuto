@@ -1,8 +1,9 @@
 """Emergency Kill Switch state management.
 
 Story 4.8: Per-account and global kill switches for halting new trades.
-When the global kill switch fires it can optionally exit all open positions
-and persist the stopped state to the database via registered callbacks.
+The kill switch stops NEW orders (entries) at once, for every account. It
+never closes positions: what is open keeps its stop-loss, and closing it is
+the user's decision. The stopped state is persisted via a callback.
 """
 
 import logging
@@ -37,7 +38,6 @@ class KillSwitchManager:
         self._stopped_accounts: set[str] = set()
         self._global_stop: bool = False
         self._db_persist_fn: Optional[Callable[[bool], None]] = None
-        self._exit_positions_fn: Optional[Callable[[], None]] = None
 
     # -- callback registration ------------------------------------------------
 
@@ -48,10 +48,6 @@ class KillSwitchManager:
         kill switch is activated, ``False`` when it is resumed.
         """
         self._db_persist_fn = fn
-
-    def set_exit_positions(self, fn: Callable[[], None]) -> None:
-        """Register a callback invoked on ``stop_all()`` to close all open positions."""
-        self._exit_positions_fn = fn
 
     def stop_account(self, account_id: str) -> KillSwitchResult:
         """Stop trading for a specific account."""
@@ -71,8 +67,8 @@ class KillSwitchManager:
         """Stop trading for ALL accounts (global kill switch).
 
         After setting the global flag this method calls the registered
-        ``_db_persist_fn(True)`` and ``_exit_positions_fn()`` callbacks
-        (if any).  Callback failures are logged but never propagated.
+        ``_db_persist_fn(True)`` (if any); a failure is logged, not raised.
+        Open positions are left alone.
         """
         with self._lock:
             self._global_stop = True
@@ -84,13 +80,6 @@ class KillSwitchManager:
                 self._db_persist_fn(True)
             except Exception as exc:
                 logger.warning("db_persist_fn(True) failed: %s", exc)
-
-        # Actually close open positions
-        if self._exit_positions_fn is not None:
-            try:
-                self._exit_positions_fn()
-            except Exception as exc:
-                logger.warning("exit_positions_fn() failed: %s", exc)
 
         return KillSwitchResult(
             account_id="ALL",

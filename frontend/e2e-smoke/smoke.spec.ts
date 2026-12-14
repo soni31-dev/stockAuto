@@ -30,7 +30,9 @@ const test = base.extend<{ problems: { allowStatus: (...codes: number[]) => void
   ],
 })
 
-async function scenario(name: 'normal' | 'no-settings' | 'loss-limit' | 'quotes-down' | 'unknown-order') {
+async function scenario(
+  name: 'normal' | 'no-settings' | 'loss-limit' | 'quotes-down' | 'unknown-order' | 'no-stop' | 'telegram-down',
+) {
   const res = await fetch(`${API}/__e2e/scenario/${name}`, { method: 'POST' })
   expect(res.ok, `scenario ${name}`).toBe(true)
 }
@@ -521,7 +523,8 @@ test.describe('Unconfirmed orders', () => {
     await expect(panel).toContainText('SBIN')
 
     await panel.getByRole('button', { name: 'Resolve' }).click()
-    await dialog.getByLabel('FYERS never got it').check()
+    await expect(dialog.getByLabel('What FYERS shows')).toContainText('can lag')
+    await dialog.getByLabel('It did not fill').check()
     await confirm.click()
     await expect(page.getByText('SBIN order resolved')).toBeVisible()
     await expect(panel).not.toContainText('SBIN')
@@ -536,7 +539,7 @@ test.describe('Unconfirmed orders', () => {
     await page.reload()
     await page.getByRole('button', { name: 'Resolve' }).click()
     const dialog = page.getByRole('dialog')
-    await dialog.getByLabel('FYERS never got it').check()
+    await dialog.getByLabel('It did not fill').check()
     await dialog.getByRole('button', { name: /I checked FYERS/ }).click()
     await expect(dialog.getByRole('alert')).toContainText('Admin permission required')
   })
@@ -548,4 +551,108 @@ test('no unconfirmed orders, no panel', async ({ page }) => {
   await page.goto('/')
   await expect(page.getByText('Today · sim')).toBeVisible()
   await expect(page.getByRole('region', { name: 'Unconfirmed orders' })).toHaveCount(0)
+})
+
+test.describe('No stop-loss', () => {
+  test.beforeEach(async ({ page }) => {
+    await scenario('no-stop')
+    await signIn(page)
+  })
+  test.afterAll(() => scenario('normal'))
+
+  test('a red banner names it on every page', async ({ page }) => {
+    const text = '⚠ SBIN has NO STOP-LOSS — unresolved order. Check FYERS and press Resolve.'
+    for (const path of ['/', '/trades', '/trading-settings', '/status', '/accounts', '/paper-trading']) {
+      await page.goto(path)
+      await expect(page.getByRole('alert', { name: 'Positions without a stop-loss' }))
+        .toContainText(text)
+    }
+    await page.goto('/')
+    await expect(page.getByRole('alert', { name: 'Positions without a stop-loss' })).toContainText(text)
+    await expect(page.getByRole('region', { name: 'Unconfirmed orders' })).toContainText('NO STOP-LOSS')
+    await page.screenshot({ path: `${SHOTS}/no-stop-loss-banner.png` })
+  })
+
+  test('after Resolve it stays, until a stop-loss is placed or the position closed', async ({ page }) => {
+    await page.goto('/')
+    const panel = page.getByRole('region', { name: 'Unconfirmed orders' })
+    await expect(panel).toContainText(/NO STOP-LOSS/)
+    await panel.getByRole('button', { name: 'Resolve' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('It did not fill').check()
+    await dialog.getByRole('button', { name: /I checked FYERS/ }).click()
+    await expect(page.getByText('SBIN order resolved')).toBeVisible()
+    const banner = page.getByRole('alert', { name: 'Positions without a stop-loss' })
+    await expect(banner).toContainText('⚠ SBIN has NO STOP-LOSS. Check FYERS, then place one or close it.')
+
+    // The separate admin action: FYERS read again, and the phrase typed.
+    await banner.getByRole('button', { name: 'Close position…' }).click()
+    const manual = page.getByRole('dialog')
+    await expect(manual).toContainText('This sends ONE market close for 10 shares')
+    const send = manual.getByRole('button', { name: 'Send the close' })
+    await expect(send).toBeDisabled()
+    await manual.getByLabel('Confirmation').fill('CLOSE SBIN')
+    await expect(send).toBeEnabled()
+    await page.screenshot({ path: `${SHOTS}/manual-close.png` })
+    await manual.getByRole('button', { name: 'Cancel' }).click()   // (the mock can't trade)
+  })
+})
+
+test.describe('Kill switch', () => {
+  test.beforeEach(() => scenario('no-stop'))
+  test.afterAll(() => scenario('normal'))
+
+  test('stops new orders, closes nothing, and shows what is open', async ({ page }) => {
+    await signIn(page)
+    await page.goto('/')
+    await page.getByRole('button', { name: 'KILL SWITCH' }).click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toContainText('Open positions are NOT closed')
+    await expect(dialog.getByLabel('Open positions')).toContainText('SBIN · LONG 10')
+    await page.screenshot({ path: `${SHOTS}/kill-switch.png` })
+    await dialog.getByRole('button', { name: 'Stop all new orders' }).click()
+    await expect(page.getByRole('button', { name: 'RESUME', exact: true })).toBeVisible()
+    // Still open: the banner still shows it.
+    await expect(page.getByRole('alert', { name: 'Positions without a stop-loss' }))
+      .toContainText('SBIN')
+  })
+})
+
+test.describe('Going live needs Telegram', () => {
+  test.afterEach(() => scenario('normal'))
+
+  test('the test alert button says whether it arrived', async ({ page }) => {
+    await scenario('normal')
+    await signIn(page)
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Switch to LIVE' }).click()
+    await expect(page.getByText('Server master switch ALLOW_LIVE_TRADING: ON')).toBeVisible()
+    await page.getByRole('button', { name: 'Send test alert' }).click()
+    await expect(page.getByText('Test alert sent: check Telegram')).toBeVisible()
+  })
+
+  test('without it, live stays off and the user is told why', async ({ page, problems }) => {
+    problems.allowStatus(409)
+    await scenario('telegram-down')
+    await signIn(page)
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Switch to LIVE' }).click()
+    await page.getByRole('button', { name: 'Send test alert' }).click()
+    await expect(page.getByText('Test alert NOT delivered')).toBeVisible()
+    await page.getByRole('button', { name: 'Yes, Go LIVE' }).click()
+    await expect(page.getByText(/Trading mode not changed: The Telegram test alert could not be sent/)).toBeVisible()
+    await expect(page.getByText('Simulated fills only')).toBeVisible()
+  })
+})
+
+test('the live test order needs its phrase typed', async ({ page }) => {
+  await scenario('normal')
+  await signIn(page)
+  await page.goto('/status')
+  const card = page.getByLabel('Live test order')
+  const run = card.getByRole('button', { name: 'Run live test order' })
+  await expect(run).toBeDisabled()
+  await card.getByLabel('Test order confirmation').fill('BUY 1 SBIN')
+  await expect(run).toBeEnabled()
+  await page.screenshot({ path: `${SHOTS}/live-test-order.png` })
 })

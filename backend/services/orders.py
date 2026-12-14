@@ -8,15 +8,22 @@ moves forward (``IntentStore.mark`` is the one place that changes it):
                           ACCEPTED -> FILLED | CANCELLED | RESOLVED
                           UNKNOWN  -> whatever FYERS later says, or RESOLVED
 
-SENDING is on record before FYERS is called: in the database or, if that has
-just failed, in a local journal file. So CREATED (and not in the journal) means
-never sent, and such an order may be withdrawn: CREATED -> CANCELLED.
+Every order is also appended to the journal file (checksummed, fsynced with
+its directory) before FYERS is called; if it can't be, nothing is sent. The
+journal is append-only evidence: an order is known never sent only if it is
+CREATED and an intact journal begun before it has no entry for it. Missing,
+torn or corrupt means it may have been sent. Such a never-sent order may be
+withdrawn: CREATED -> CANCELLED.
 
 FYERS gets the tag with the order, so when an answer is lost the order can be
 looked for. NOT FINDING IT PROVES NOTHING: FYERS' books can lag. It stays
 UNKNOWN, its symbol takes no new trades, and order_recovery.py keeps looking
 for ORDER_RECONCILE_SECONDS before asking the user (the Resolve button). Only
-FYERS' own rejection of that very order means it was not placed.
+FYERS' own rejection of that very order means it was not placed. Resolve is the
+user's decision alone and sends nothing; an exit order resolved as "did not
+fill" stays quarantined, holding its close slot, until FYERS shows it ended.
+
+New positions (ENTRY) need ALLOW_LIVE_TRADING and no kill switch, here as well.
 
 After a start, an account sends nothing until its broker state was readable.
 """
@@ -24,6 +31,8 @@ After a start, an account sends nothing until its broker state was readable.
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -119,6 +128,9 @@ class Intent:
     created_at: datetime
     payload: dict | None = None
     position_id: int | None = None
+    # RESOLVED by the user as not filled, yet it may still be working at
+    # FYERS: it keeps its close slot, and is watched (see order_recovery.py).
+    quarantined: bool = False
 
     @property
     def age(self) -> float:
@@ -139,12 +151,12 @@ class IntentStore:
     """order_intents. Each call commits by itself: it must survive a crash."""
 
     _COLUMNS = ("tag, account_id, symbol, purpose, status, parent_tag, request, "
-                "order_id, created_at, payload, position_id")
+                "order_id, created_at, payload, position_id, quarantined")
     # Today's only: day orders don't outlive the day, nor does the order book.
     _TODAY = "created_at >= :midnight"
     # A stop-loss that is ACCEPTED is doing its job; anything else unfinished
     # blocks new trades in its symbol.
-    _UNRESOLVED = ("(status IN ('CREATED', 'SENDING', 'UNKNOWN') "
+    _UNRESOLVED = ("(status IN ('CREATED', 'SENDING', 'UNKNOWN') OR quarantined "
                    "OR (status = 'ACCEPTED' AND purpose IN ('ENTRY', 'CLOSE')))")
     _UNFINISHED = "status IN ('CREATED', 'SENDING', 'ACCEPTED', 'UNKNOWN')"
 
@@ -214,6 +226,11 @@ class IntentStore:
             {"a": str(account_id), "o": str(order_id)})).scalar()
         if tag is not None:
             await self._mark(session, tag, status, None, None)
+        # FYERS has shown that very order finished: a quarantined one with it
+        # can't be working any more.
+        await session.execute(text(
+            "UPDATE order_intents SET quarantined = FALSE WHERE account_id = :a "
+            "AND order_id = :o AND quarantined"), {"a": str(account_id), "o": str(order_id)})
 
     async def by_order_id(self, account_id, order_id) -> Intent | None:
         async with get_async_session() as s:
@@ -223,12 +240,41 @@ class IntentStore:
                 {"a": str(account_id), "o": str(order_id)})).mappings().first()
         return Intent(**row) if row else None
 
+    async def any_unfinished(self) -> bool:
+        """Of any day."""
+        async with get_async_session() as s:
+            return bool((await s.execute(text(
+                f"SELECT 1 FROM order_intents WHERE {self._UNFINISHED} OR quarantined LIMIT 1")
+            )).scalar())
+
+    async def resolve(self, tag, quarantine: bool, message: str, session) -> None:
+        """The user's answer: RESOLVED. An exit order that did not fill, as far
+        as the user can tell, may still be working: it is quarantined."""
+        await self._mark(session, tag, RESOLVED, None, message)
+        if quarantine:
+            await session.execute(text(
+                "UPDATE order_intents SET quarantined = TRUE WHERE tag = :t"), {"t": tag})
+
+    async def release(self, tag, message: str, session=None) -> None:
+        """It can no longer be working at FYERS: it gives up its close slot."""
+        sql = text("UPDATE order_intents SET quarantined = FALSE, "
+                   "message = COALESCE(message, '') || ' / ' || :m, updated_at = NOW() WHERE tag = :t")
+        if session is not None:
+            await session.execute(sql, {"t": tag, "m": message})
+            return
+        async with self._session() as s:
+            await s.execute(sql, {"t": tag, "m": message})
+            await s.commit()
+
+    async def quarantined(self, account_id=None, symbol=None) -> list[Intent]:
+        return await self._select("quarantined", account_id, symbol)
+
     async def expired(self) -> list[Intent]:
-        """Unfinished orders from earlier days."""
+        """Unfinished or quarantined orders from earlier days."""
         async with get_async_session() as s:
             rows = (await s.execute(text(
                 f"SELECT {self._COLUMNS} FROM order_intents "
-                f"WHERE created_at < :midnight AND {self._UNFINISHED}"),
+                f"WHERE created_at < :midnight AND ({self._UNFINISHED} OR quarantined)"),
                 {"midnight": _midnight()})).mappings().all()
         return [Intent(**r) for r in rows]
 
@@ -368,6 +414,7 @@ async def prepare(account_id, payload: dict, purpose: str, *, parent: str | None
 
     Raises if it can't be saved, in which case it must not be sent.
     """
+    _ensure_journal()       # (it vouches only for orders created after it)
     tag = new_tag()
     extra = {"position_id": position_id} if position_id is not None else {}
     await store.record(tag, str(account_id), payload["symbol"], purpose,
@@ -383,45 +430,283 @@ def _journal_file() -> Path:
     return Path(get_settings().order_journal_file)
 
 
-def _journal(tag: str) -> None:
-    """Note durably that this is about to be sent, as the database can't."""
+# --- The journal: append-only evidence that an order may have been sent -------
+#
+# One line per entry, each with its own checksum:
+#     BEGIN <time> <sum>          the first line of every journal
+#     SEND <tag> <time> <sum>     written, and fsynced with its directory,
+#                                 before that order goes to FYERS
+#     MARK <time> <sum>           after a damaged last line (see below)
+# Lines are only ever appended. Nothing in it is rewritten, truncated or
+# deleted; a journal whose orders are all finished is moved to archive/.
+#
+# A journal vouches for orders created after its BEGIN: an order is known to
+# be unsent only if such a journal has no SEND for it. Missing, torn, corrupt
+# or unreadable means it may have been sent. Entries are appended one at a
+# time, in order, and timestamped under the lock; an order's SEND comes after
+# the order was created. So a damaged line can only be the SEND of an order
+# created before the next intact entry was written: orders created after that
+# are still vouched for. A damaged LAST line vouches for nothing until a MARK
+# follows it (prepare writes one).
+
+_BEGIN, _SEND_ENTRY, _MARK = "BEGIN", "SEND", "MARK"
+
+
+def _checksum(body: str) -> str:
+    return hashlib.sha256(body.encode("ascii")).hexdigest()[:16]
+
+
+def _entry(*fields: str) -> bytes:
+    body = " ".join(fields)
+    return f"{body} {_checksum(body)}\n".encode("ascii")
+
+
+class JournalContents(frozenset):
+    """The tags in the journal, and whether it can vouch for anything."""
+
+    begun: datetime | None = None
+    damaged: bool = False
+    # Orders created from then on are vouched for: its BEGIN, or the first
+    # intact entry after the last damaged line. None: nothing is.
+    trusted_from: datetime | None = None
+    end: int = 0            # bytes up to the end of the last whole line
+
+    def __new__(cls, tags=(), begun=None, damaged=False, end=0, trusted_from=None):
+        self = super().__new__(cls, tags)
+        self.begun, self.damaged, self.end = begun, damaged, end
+        self.trusted_from = trusted_from
+        return self
+
+    def vouches_for(self, created_at: datetime) -> bool:
+        return self.trusted_from is not None and self.trusted_from <= created_at
+
+
+def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
+    tags: set[str] = set()
+    begun, damaged, end = None, False, start
+    trusted, after_damage = None, False
+    pos = start
+    while pos < len(data):
+        newline = data.find(b"\n", pos)
+        raw = data[pos:] if newline < 0 else data[pos:newline]
+        pos = len(data) if newline < 0 else newline + 1
+        if newline >= 0:
+            end = pos
+        if not raw:
+            continue
+        try:
+            fields = raw.decode("ascii").split(" ")
+            body = " ".join(fields[:-1])
+            if len(fields) < 3 or fields[-1] != _checksum(body):
+                raise ValueError("bad checksum")
+            if fields[0] == _BEGIN and len(fields) == 3:
+                at = datetime.fromisoformat(fields[1])
+                if start == 0 and begun is None and not tags and not damaged:
+                    begun = trusted = at
+            elif fields[0] == _SEND_ENTRY and len(fields) == 4:
+                at = datetime.fromisoformat(fields[2])
+                tags.add(fields[1])
+            elif fields[0] == _MARK and len(fields) == 3:
+                at = datetime.fromisoformat(fields[1])
+            else:
+                raise ValueError("unknown entry")
+            if after_damage:
+                trusted, after_damage = at, False
+        except ValueError:      # (UnicodeDecodeError is one)
+            damaged, after_damage, trusted = True, True, None
+    if begun is None and not damaged:
+        trusted = None          # no BEGIN: not a journal from its start
+    return JournalContents(tags, begun, damaged, end, trusted)
+
+
+def _journaled() -> JournalContents:
+    """Everything in the journal. Raises OSError if it can't be read."""
+    path = _journal_file()
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return JournalContents()        # vouches for nothing
+    return _parse_journal(data)
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _locked_journal():
+    """The journal file, opened for appending, locked against other processes."""
     path = _journal_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as f:
-        f.write(tag + "\n")
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o640)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                same = os.fstat(fd).st_ino == os.stat(path).st_ino
+            except FileNotFoundError:
+                same = False
+            if same:            # not archived while this waited for the lock
+                yield fd, path
+                return
+        finally:
+            os.close(fd)        # (also releases the lock)
+
+
+def _append(fd: int, path: Path, *entries: bytes) -> None:
+    out = b""
+    size = os.fstat(fd).st_size
+    if size == 0:
+        out += _entry(_BEGIN, datetime.now(timezone.utc).isoformat())
+    elif os.pread(fd, 1, size - 1) != b"\n":
+        out += b"\n"           # a torn line stays torn; it doesn't swallow this one
+    out += b"".join(entries)
+    view = memoryview(out)
+    while view:
+        view = view[os.write(fd, view):]
+    os.fsync(fd)
+    _fsync_dir(path.parent)
+
+
+def _ensure_journal() -> None:
+    """Have a journal that vouches for orders created from now on: start one
+    if there is none, mark one whose last line is damaged. Raises OSError."""
+    path = _journal_file()
+    if path.exists() and path.stat().st_size and _journaled().trusted_from is not None:
+        return
+    with _locked_journal() as (fd, path):
+        if not os.fstat(fd).st_size:
+            _append(fd, path)
+        elif _parse_journal(path.read_bytes()).trusted_from is None:
+            _append(fd, path, _entry(_MARK, datetime.now(timezone.utc).isoformat()))
+
+
+def _journal(tag: str) -> None:
+    """On record, durably, that this order is about to be sent."""
+    with _locked_journal() as (fd, path):
+        _append(fd, path, _entry(_SEND_ENTRY, tag, datetime.now(timezone.utc).isoformat()))
+
+
+def _checkpoint_file() -> Path:
+    path = _journal_file()
+    return path.with_name(path.name + ".replayed")
+
+
+def _read_checkpoint(inode: int) -> int:
+    try:
+        saved = json.loads(_checkpoint_file().read_text())
+        if saved.get("inode") == inode and isinstance(saved.get("end"), int):
+            return saved["end"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 0
+
+
+def _write_checkpoint(inode: int, end: int) -> None:
+    """How far replay got. (Losing it only means replaying from the start.)"""
+    target = _checkpoint_file()
+    temp = target.with_name(target.name + ".tmp")
+    with temp.open("w") as f:
+        f.write(json.dumps({"inode": inode, "end": end}))
         f.flush()
         os.fsync(f.fileno())
+    temp.replace(target)
+    _fsync_dir(target.parent)
 
 
-def _journaled() -> set[str]:
-    path = _journal_file()
-    return set(path.read_text().split()) if path.exists() else set()
+_journal_damage_reported = False
 
 
 async def replay_journal() -> None:
-    """Move the journal into the database, now that it works again."""
-    tags = _journaled()
-    for tag in tags:
+    """Bring the database up to date with the journal. Only ever moves forward.
+
+    Reads the journal and never writes to it: it stays as it is.
+    """
+    global _journal_damage_reported
+    path = _journal_file()
+    try:
+        data = path.read_bytes()
+        inode = os.stat(path).st_ino
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        await send_critical_alert(
+            "order-journal-unreadable",
+            f"The order journal can't be read ({exc}): every unconfirmed order is treated as "
+            f"possibly sent, and its stock is locked until resolved.")
+        return
+    whole = _parse_journal(data)
+    if whole.damaged or whole.begun is None:
+        if not _journal_damage_reported:
+            _journal_damage_reported = True
+            await send_critical_alert(
+                "order-journal-damaged",
+                f"The order journal {path} has a damaged entry: every unconfirmed order is "
+                f"treated as possibly sent, and its stock is locked until resolved.")
+    start = _read_checkpoint(inode)
+    if start > len(data):
+        start = 0
+    new = _parse_journal(data, start)
+    for tag in sorted(new):
         intent = await store.get(tag)
         if intent is not None and intent.status == CREATED:
-            await store.mark(tag, SENDING)
-    if tags:
-        # Some may have been added meanwhile; those wait for the next time.
-        path = _journal_file()
-        rest = path.with_suffix(".new")
-        rest.write_text("".join(t + "\n" for t in _journaled() - tags))
-        rest.replace(path)
+            await store.mark(tag, SENDING, message="sent, by the journal")
+    if new.end > start:
+        try:
+            _write_checkpoint(inode, new.end)
+        except OSError as exc:
+            logger.warning("Order journal checkpoint not saved: %s", exc)
+
+
+async def rotate_journal() -> bool:
+    """Archive the journal once every order in it is finished. Never deletes it.
+
+    Only when no order at all is unfinished, so that the new journal, which
+    vouches only for orders created after it, leaves nothing out.
+    """
+    path = _journal_file()
+    try:
+        contents = _journaled()
+    except OSError:
+        return False
+    if contents.begun is None and not contents and not contents.damaged:
+        return False        # nothing there
+    if contents.begun is not None and contents.begun.astimezone(IST).date() >= \
+            datetime.now(IST).date():
+        return False        # today's
+    if await store.any_unfinished():
+        return False
+    for tag in contents:
+        intent = await store.get(tag)
+        if intent is not None and intent.status in ACTIVE:
+            return False
+    archive = path.parent / "archive"
+    archive.mkdir(exist_ok=True)
+    with _locked_journal() as (fd, path):
+        target = archive / f"{path.stem}.{datetime.now(IST):%Y%m%d-%H%M%S}{path.suffix}"
+        os.rename(path, target)         # never replaces: the name is new
+        _fsync_dir(archive)
+        _fsync_dir(path.parent)
+    _ensure_journal()
+    logger.info("Order journal archived to %s", target)
+    return True
 
 
 def never_sent(intent: Intent) -> bool:
     """By our own record, made before anything is sent. (FYERS not showing an
-    order says nothing of the kind.)"""
+    order says nothing of the kind, and neither does a missing journal.)"""
+    if intent.status != CREATED or intent.tag in _sent:
+        return False
     try:
-        return (intent.status == CREATED and intent.tag not in _sent
-                and intent.tag not in _journaled())
+        journal = _journaled()
     except OSError as exc:
         logger.error("The order journal is unreadable: %s", exc)
         return False
+    return journal.vouches_for(intent.created_at) and intent.tag not in journal
 
 
 async def withdraw(*tags) -> None:
@@ -457,6 +742,19 @@ async def note(tag: str, status: str, order_id=None, message=None) -> None:
 _ready: set[str] = set()
 
 
+def new_orders_blocked(account_id) -> str | None:
+    """Why no new position may be opened in this account, if it may not.
+
+    ALLOW_LIVE_TRADING in the server's .env overrides everything else.
+    """
+    if not get_settings().allow_live_trading:
+        return "ALLOW_LIVE_TRADING is off on the server"
+    from backend.core.kill_switch import get_kill_switch_manager
+    if get_kill_switch_manager().is_account_stopped(str(account_id)):
+        return "the KILL SWITCH is on"
+    return None
+
+
 async def send(
     client, account_id, payload: dict, purpose: str, *,
     tag: str | None = None, parent: str | None = None, request: dict | None = None,
@@ -485,9 +783,17 @@ async def send(
     if getattr(client, "_fyers_model", client) is None:
         return await refuse("the account isn't connected to FYERS")
 
+    if purpose == ENTRY:
+        # New positions only: stop-losses and closes protect what is open.
+        why = new_orders_blocked(account_id)
+        if why:
+            await withdraw(tag)
+            return await refuse(why)
+
     tag = tag or new_tag()
     if not prepared:
         try:
+            _ensure_journal()
             await store.record(tag, account_id, symbol, purpose,
                                {**payload, "orderTag": tag}, parent, request)
             await store.attempted(tag)
@@ -502,7 +808,7 @@ async def send(
             return await refuse(str(exc))
         except Exception as exc:
             # It is saved, and real money waits for it, so it may go out even
-            # though the database has just failed: on record in the journal.
+            # though the database has just failed: the journal has it.
             if tag in _sent:
                 return await refuse("it has been sent before")
             logger.error("Could not note that %s is being sent: %s", tag, exc)
@@ -510,6 +816,16 @@ async def send(
                 _journal(tag)
             except OSError as err:
                 return await refuse(f"that can't be recorded anywhere ({exc}; {err})")
+            prepared = None     # journaled already
+
+    if prepared is not None:
+        try:
+            _journal(tag)
+        except OSError as exc:
+            # SENDING in the database, so it will be looked for, as it should:
+            # nothing says so for certain, but it was not sent.
+            return await refuse(f"the order journal can't be written ({exc}), so it was "
+                                f"NOT sent. Resolve it as not filled")
 
     _sent.add(tag)
     try:

@@ -1,16 +1,28 @@
-"""Orders FYERS never confirmed, and the user's answer to what became of them."""
+"""Orders FYERS never confirmed, the user's decision about them, and the
+admin's manual close / stop-loss for a position.
+
+Resolve is the user's decision alone. What FYERS shows is given to them as
+information (its books can lag); it never decides, and Resolve sends nothing.
+A new order is a separate admin action, confirmed twice.
+"""
 
 import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import select
 
 from backend.api.dependencies import get_current_user, require_admin
 from backend.core.config import get_settings
+from backend.database import get_async_session
+from backend.models.position import Position
 from backend.services import orders
 from backend.services.account_auth_manager import get_account_auth_manager
-from backend.services.order_recovery import resolve_by_user
+from backend.services.order_recovery import (
+    broker_positions, fyers_snapshot, log_decision, no_stop_text, resolve_by_user,
+    unprotected_positions,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -19,9 +31,23 @@ CONFIRM_PHRASE = "I CHECKED FYERS"
 
 
 class ResolveRequest(BaseModel):
-    # "arrived": FYERS got it (whatever came of it). "never_arrived": it didn't.
-    outcome: Literal["arrived", "never_arrived"]
+    # "never_arrived" is what earlier dashboards sent for "did not fill".
+    outcome: Literal["filled", "not_filled", "never_arrived"]
     confirm: str
+    fill_price: float | None = None
+    # What the dashboard showed the user from FYERS, for the log.
+    shown: dict | None = None
+
+
+def _client(account_id):
+    client = get_account_auth_manager()._managers.get(str(account_id))
+    if client is not None and not getattr(client, "_fyers_model", None):
+        return None
+    return client
+
+
+def short(symbol: str) -> str:
+    return symbol.replace("NSE:", "").replace("-EQ", "")
 
 
 @router.get("/unresolved")
@@ -43,9 +69,25 @@ async def list_unresolved(username: str = Depends(get_current_user)):
         and not orders.being_placed(i.parent_tag)]}
 
 
+@router.get("/unprotected")
+async def list_unprotected(username: str = Depends(get_current_user)):
+    """Open live positions with no stop-loss at the broker: the red banner."""
+    return {"positions": [{**p, "warning": no_stop_text(p["symbol"], p["unresolved_order"])}
+                          for p in await unprotected_positions()]}
+
+
+@router.get("/{tag}/fyers")
+async def fyers_for_order(tag: str, username: str = Depends(get_current_user)):
+    """What FYERS shows for this order's stock now. Information only."""
+    intent = await orders.store.get(tag)
+    if intent is None:
+        raise HTTPException(status_code=404, detail="No such order")
+    return fyers_snapshot(_client(intent.account_id), intent.symbol, tag)
+
+
 @router.post("/{tag}/resolve")
 async def resolve(tag: str, body: ResolveRequest, username: str = Depends(require_admin)):
-    """Record what the user found at FYERS. Sends no order in its place."""
+    """Record the user's decision. Sends no order, and FYERS doesn't overrule it."""
     if body.confirm != CONFIRM_PHRASE:
         raise HTTPException(status_code=400, detail=f"Requires confirm='{CONFIRM_PHRASE}'")
     intent = await orders.store.get(tag)
@@ -54,11 +96,166 @@ async def resolve(tag: str, body: ResolveRequest, username: str = Depends(requir
         raise HTTPException(status_code=404, detail="That order is not waiting to be resolved")
     if intent.age < get_settings().order_reconcile_seconds:
         raise HTTPException(status_code=409, detail="Still looking for it; try again in a minute")
-    client = get_account_auth_manager()._managers.get(intent.account_id)
-    if client is not None and not getattr(client, "_fyers_model", None):
-        client = None
+    if orders.being_placed(tag) or orders.being_placed(intent.parent_tag):
+        raise HTTPException(status_code=409, detail="It is still being placed")
+    filled = body.outcome == "filled"
+    shown = {"shown_to_user": body.shown,
+             "at_decision": fyers_snapshot(_client(intent.account_id), intent.symbol, tag)}
     try:
-        await resolve_by_user(intent, client, body.outcome == "arrived", username)
-    except ValueError as exc:
+        await resolve_by_user(intent, filled, username, shown, body.fill_price)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"resolved": tag, "outcome": "filled" if filled else "not_filled"}
+
+
+# --- Manual close / stop-loss: admin only, previewed, confirmed twice ----------
+
+
+class ManualOrder(BaseModel):
+    confirm: str            # "CLOSE SBIN" / "STOP SBIN"
+    quantity: int           # what the preview showed; must still be what FYERS has
+
+
+async def _live_position(position_id: int) -> Position:
+    async with get_async_session() as s:
+        position = (await s.execute(select(Position).where(
+            Position.id == position_id, Position.status == "OPEN"))).scalars().first()
+    if position is None:
+        raise HTTPException(status_code=404, detail="No such open position")
+    return position
+
+
+def _plan(position: Position, client) -> dict:
+    """Re-read FYERS' positions: what a manual order would be for."""
+    held = broker_positions(client) if client is not None else None
+    sign = 1 if position.direction == "LONG" else -1
+    net = None if held is None else held.get(position.symbol)
+    problem = None
+    if client is None:
+        problem = "the account isn't connected to FYERS"
+    elif held is None:
+        problem = "FYERS' positions can't be read"
+    elif net is None:
+        problem = "FYERS doesn't list this position"
+    elif net * sign <= 0:
+        problem = f"FYERS shows {net}, not a {position.direction} position"
+    elif abs(net) != position.quantity:
+        problem = (f"FYERS has {abs(net)}, our records {position.quantity}: "
+                   f"fix it in FYERS first")
+    return {"fyers_quantity": net, "quantity": abs(net) if net else 0, "problem": problem}
+
+
+@router.get("/positions/{position_id}/manual")
+async def manual_preview(position_id: int, username: str = Depends(require_admin)):
+    """Step 1: what a manual close or stop-loss would send, from FYERS now."""
+    position = await _live_position(position_id)
+    client = _client(position.account_id)
+    plan = _plan(position, client)
+    quarantined = await orders.store.quarantined(position.account_id, position.symbol)
+    return {
+        "position_id": position.id, "symbol": position.symbol,
+        "direction": position.direction, "has_stop_loss": bool(position.sl_order_id),
+        **plan,
+        "close_confirm": f"CLOSE {short(position.symbol)}",
+        "stop_confirm": f"STOP {short(position.symbol)}",
+        "released_if_confirmed": [i.tag for i in quarantined],
+        "fyers": fyers_snapshot(client, position.symbol),
+    }
+
+
+async def _manual(position_id: int, body: ManualOrder, username: str, action: str):
+    from backend.api.routes.paper_trading import (
+        _close_live_position, _position_lock, _replace_protective_sl)
+    word = "CLOSE" if action == "MANUAL_CLOSE" else "STOP"
+    async with _position_lock, get_async_session() as session:
+        position = (await session.execute(select(Position).where(
+            Position.id == position_id, Position.status == "OPEN"))).scalars().first()
+        if position is None:
+            raise HTTPException(status_code=404, detail="No such open position")
+        if body.confirm != f"{word} {short(position.symbol)}":
+            raise HTTPException(status_code=400,
+                                detail=f"Requires confirm='{word} {short(position.symbol)}'")
+        client = _client(position.account_id)
+        plan = _plan(position, client)       # read again, now
+        if plan["problem"]:
+            raise HTTPException(status_code=409, detail=plan["problem"])
+        if plan["quantity"] != body.quantity:
+            raise HTTPException(status_code=409, detail=(
+                f"FYERS now has {plan['quantity']}, not the {body.quantity} you confirmed"))
+        account_id, symbol = position.account_id, position.symbol
+        busy = [i for i in await orders.store.unfinished(account_id, symbol)
+                if i.purpose != orders.ENTRY and not (
+                    i.status == orders.ACCEPTED and i.order_id == position.sl_order_id)]
+        if busy:
+            raise HTTPException(status_code=409, detail=(
+                f"{len(busy)} exit order(s) for {short(symbol)} aren't finished: resolve them"))
+        if word == "STOP" and position.sl_order_id:
+            raise HTTPException(status_code=409, detail="It has a stop-loss already")
+        shown = fyers_snapshot(client, symbol)
+        quarantined = await orders.store.quarantined(account_id, symbol)
+        for q in quarantined:
+            found = orders.find(client, q.tag)
+            if isinstance(found, dict) and (found["status"] in orders.ORDER_LIVE
+                                            or found["filled"]):
+                raise HTTPException(status_code=409, detail=(
+                    f"FYERS now shows order {q.tag}, resolved as not filled, as "
+                    f"{'working' if found['status'] in orders.ORDER_LIVE else 'filled'}"))
+        for q in quarantined:
+            # The admin, having seen FYERS again, takes it as gone.
+            await orders.store.release(q.tag, f"released by {username} for a manual "
+                                              f"{word.lower()}", session)
+        await log_decision(session, action, f"{word.lower()} {plan['quantity']}", username,
+                           shown, account_id=account_id, symbol=symbol,
+                           detail={"position_id": position.id, "quantity": plan["quantity"],
+                                   "released": [q.tag for q in quarantined]})
+        await session.commit()
+
+        if word == "CLOSE":
+            closed = await _close_live_position(client, position, "MANUAL_CLOSE", None,
+                                                session)
+            await session.commit()
+            return {"closed": closed, "status": position.status}
+        await _replace_protective_sl(client, position)
+        await session.commit()
+        return {"stop_loss_order_id": position.sl_order_id}
+
+
+@router.post("/positions/{position_id}/close")
+async def manual_close(position_id: int, body: ManualOrder,
+                       username: str = Depends(require_admin)):
+    """Step 2: send one close for what FYERS holds. Still one close at a time."""
+    try:
+        return await _manual(position_id, body, username, "MANUAL_CLOSE")
+    except orders.ActiveCloseExists as exc:
         raise HTTPException(status_code=409, detail=str(exc))
-    return {"resolved": tag, "outcome": body.outcome}
+
+
+@router.post("/positions/{position_id}/stop")
+async def manual_stop(position_id: int, body: ManualOrder,
+                      username: str = Depends(require_admin)):
+    """Step 2: place a stop-loss for a position that has none."""
+    return await _manual(position_id, body, username, "MANUAL_STOP")
+
+
+# --- LIVE TEST ORDER: 1 share, the whole cycle, real FYERS -----------------------
+
+
+class LiveTestRequest(BaseModel):
+    account_id: str
+    symbol: str             # e.g. NSE:SBIN-EQ
+    confirm: str            # "BUY 1 SBIN"
+
+
+@router.post("/live-test")
+async def live_test_order(body: LiveTestRequest, username: str = Depends(require_admin)):
+    """Buy 1 share, confirm the fill, place and confirm its stop-loss, cancel
+    it, sell the share and confirm. Needs ALLOW_LIVE_TRADING on the server."""
+    from backend.services import live_test_order as test_order
+    if body.confirm != f"BUY 1 {short(body.symbol)}":
+        raise HTTPException(status_code=400,
+                            detail=f"Requires confirm='BUY 1 {short(body.symbol)}'")
+    try:
+        return await test_order.run(_client(body.account_id), body.account_id, body.symbol,
+                                    username)
+    except test_order.TestOrderRefused as exc:
+        raise HTTPException(status_code=409, detail=f"Nothing was sent: {exc}")

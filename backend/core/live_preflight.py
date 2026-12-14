@@ -153,7 +153,16 @@ async def evaluate_preflight(
     now_ist = (now or datetime.now(IST)).astimezone(IST)
     now_t = now_ist.time()
 
-    # Gate 1: live trading enabled (MASTER SWITCH)
+    # Gate 0: the server's own master switch, ALLOW_LIVE_TRADING in .env.
+    from backend.core.config import get_settings
+    if not get_settings().allow_live_trading:
+        return PreflightResult(
+            allowed=False,
+            reason="LIVE_TRADING_NOT_ALLOWED — ALLOW_LIVE_TRADING is off on the server",
+            failed_check="LIVE_TRADING_NOT_ALLOWED",
+        )
+
+    # Gate 1: live trading enabled (dashboard toggle)
     if not cfg.enabled:
         return PreflightResult(
             allowed=False,

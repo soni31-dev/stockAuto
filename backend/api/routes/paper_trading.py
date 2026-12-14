@@ -22,6 +22,7 @@ from backend.core.adaptive_blocklist import (
     fetch_pattern_stats,
     is_pattern_blocked,
 )
+from backend.core.config import get_settings
 from backend.core.live_executor import LiveTradeRequest, execute_live_trade
 from backend.core.live_preflight import evaluate_preflight, load_preflight_config
 from backend.core.market_calendar import is_trading_day
@@ -440,6 +441,18 @@ async def toggle_live_trading(
             status_code=400,
             detail=f"Enabling live trading requires confirm='{LIVE_CONFIRM_PHRASE}'",
         )
+    if not current:
+        # Both switches: the server's, then a Telegram message that arrives.
+        if not get_settings().allow_live_trading:
+            raise HTTPException(status_code=409, detail=(
+                "ALLOW_LIVE_TRADING is off in the server's .env: live trading can't be "
+                "switched on from the dashboard"))
+        from backend.services.critical_alert import deliver
+        if not await deliver(f"Live trading is being switched ON by {username}. "
+                             f"This message proves alerts reach you."):
+            raise HTTPException(status_code=409, detail=(
+                "The Telegram test alert could not be sent, and live trading needs alerts. "
+                "Check the bot token and chat id, then press Send test alert"))
     new_val = "false" if current else "true"
     await db.execute(
         text("UPDATE system_config SET parameter_value=:v WHERE parameter_name='live_trading_enabled'"),
@@ -453,6 +466,15 @@ async def toggle_live_trading(
     await db.commit()
     logger.warning("Live trading toggled: %s → %s by %s", current, new_val, username)
     return {"live_trading_enabled": new_val == "true", "previous": current}
+
+
+@router.get("/live-readiness")
+async def live_readiness(username: str = Depends(get_current_user)):
+    """What switching live on needs, besides the admin's confirmation."""
+    settings = get_settings()
+    return {"allow_live_trading": settings.allow_live_trading,
+            "telegram_configured": bool(settings.telegram_bot_token
+                                        and settings.telegram_chat_id)}
 
 
 @router.post("/toggle-universe")
@@ -980,6 +1002,29 @@ async def settle_position_exits(fyers_client, position, session) -> bool:
         return False
 
 
+def record_closed(position: Position, price: float | None, why: str) -> None:
+    """Mark a live position closed in our records. Sends nothing."""
+    sign = 1 if position.direction == "LONG" else -1
+    # Fold in exits already booked (partial fills), so quantity, price and
+    # P&L — and the loss limit computed from them — cover the whole trade.
+    done = getattr(position, "partial_exit_qty", None) or 0
+    if done:
+        if price is not None:
+            _add_exit_fill(position, position.quantity, price)
+        total = position.quantity + done
+        if price is not None:
+            price = round((position.quantity * price
+                           + done * float(position.partial_exit_price)) / total, 4)
+        position.quantity = total
+    position.status = "CLOSED"
+    position.exit_price = price
+    position.exit_reason = why
+    position.exit_time = position.closed_at = datetime.now(IST)
+    if price is not None:
+        position.pnl = round(
+            sign * (price - float(position.entry_price)) * position.quantity, 2)
+
+
 async def _close_live_position(
     fyers_client, position: Position, reason: str, exit_price: float | None, db_session,
     part: int | None = None,
@@ -1030,24 +1075,7 @@ async def _close_live(
         return False
 
     async def finish(price: float | None, why: str) -> bool:
-        # Fold in exits already booked (partial fills), so quantity, price and
-        # P&L — and the loss limit computed from them — cover the whole trade.
-        done = getattr(position, "partial_exit_qty", None) or 0
-        if done:
-            if price is not None:
-                _add_exit_fill(position, position.quantity, price)
-            total = position.quantity + done
-            if price is not None:
-                price = round((position.quantity * price
-                               + done * float(position.partial_exit_price)) / total, 4)
-            position.quantity = total
-        position.status = "CLOSED"
-        position.exit_price = price
-        position.exit_reason = why
-        position.exit_time = position.closed_at = datetime.now(IST)
-        if price is not None:
-            position.pnl = round(
-                sign * (price - float(position.entry_price)) * position.quantity, 2)
+        record_closed(position, price, why)
         await db_session.commit()
         if price is None:
             # Better no P&L than a made-up one. (Today's total assumes the stop.)

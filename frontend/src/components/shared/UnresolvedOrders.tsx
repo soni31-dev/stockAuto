@@ -4,7 +4,8 @@ import api from '@/lib/api'
 import { usePolling } from '@/hooks/usePolling'
 import { getErrorDetail, isRateLimited } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import type { UnresolvedOrder } from '@/lib/types'
+import FyersInfo from '@/components/orders/FyersInfo'
+import type { FyersSnapshot, UnresolvedOrder } from '@/lib/types'
 
 const PURPOSE = { ENTRY: 'Entry', STOP_LOSS: 'Stop-loss', CLOSE: 'Close' } as const
 
@@ -52,6 +53,11 @@ export default function UnresolvedOrders() {
           <span>
             <strong>{shortSymbol(o.symbol)}</strong> · {PURPOSE[o.purpose]}: {o.side} {o.quantity} ·
             sent {time(o.sent_at)}
+            {o.purpose !== 'ENTRY' && (
+              <strong className="block text-loss">
+                ⚠ {shortSymbol(o.symbol)} has NO STOP-LOSS until this is resolved.
+              </strong>
+            )}
           </span>
           {o.needs_you ? (
             <Button size="sm" variant="destructive" onClick={() => setResolving(o)}>
@@ -77,9 +83,20 @@ export default function UnresolvedOrders() {
 }
 
 function ResolveDialog({ order, onClose }: { order: UnresolvedOrder; onClose: () => void }) {
-  const [outcome, setOutcome] = useState<'arrived' | 'never_arrived' | null>(null)
+  const [outcome, setOutcome] = useState<'filled' | 'not_filled' | null>(null)
+  const [fillPrice, setFillPrice] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [fyers, setFyers] = useState<FyersSnapshot | null>(null)
+
+  useEffect(() => {
+    api
+      .get<FyersSnapshot>(`/api/v1/orders/${order.tag}/fyers`)
+      .then((res) => setFyers(res.data))
+      .catch(() =>
+        setFyers({ read_at: new Date().toISOString(), note: '', orders: null, trades: null,
+                   position: null, error: "FYERS can't be read from here: check it in FYERS" }))
+  }, [order.tag])
 
   const submit = async () => {
     setSaving(true)
@@ -88,8 +105,11 @@ function ResolveDialog({ order, onClose }: { order: UnresolvedOrder; onClose: ()
       await api.post(`/api/v1/orders/${order.tag}/resolve`, {
         outcome,
         confirm: 'I CHECKED FYERS',
+        fill_price: outcome === 'filled' && fillPrice ? Number(fillPrice) : null,
+        shown: fyers,
       })
       toast.success(`${shortSymbol(order.symbol)} order resolved`)
+      window.dispatchEvent(new Event('orders-changed'))   // the no-stop-loss banner
       onClose()
     } catch (err) {
       setError(getErrorDetail(err) ?? 'Something went wrong')
@@ -97,40 +117,58 @@ function ResolveDialog({ order, onClose }: { order: UnresolvedOrder; onClose: ()
     }
   }
 
+  const exit = order.purpose !== 'ENTRY'
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="resolve-title"
-        className="bg-card border border-loss rounded-xl p-6 max-w-lg w-full mx-4 space-y-4"
+        className="bg-card border border-loss rounded-xl p-6 max-w-lg w-full mx-4 space-y-4 max-h-[90vh] overflow-y-auto"
       >
         <h2 id="resolve-title" className="text-lg font-bold">
-          What happened to this order?
+          Did this order fill?
         </h2>
         <p className="text-sm">
           {shortSymbol(order.symbol)} · {PURPOSE[order.purpose]}: {order.side} {order.quantity} ·
-          sent {time(order.sent_at)}
+          sent {time(order.sent_at)} · tag {order.tag}
         </p>
         <p className="text-sm text-muted-foreground">
-          Open FYERS and look at today's orders and positions for this stock first. This does not
-          send any order.
+          Open FYERS and look at today's orders, trades and positions for this stock. You decide:
+          what FYERS shows below is for information only. Resolving sends no order.
         </p>
+        <FyersInfo snapshot={fyers} />
         <fieldset className="space-y-2 text-sm" disabled={saving}>
           <legend className="sr-only">Outcome</legend>
           <Choice
-            checked={outcome === 'never_arrived'}
-            onChange={() => setOutcome('never_arrived')}
-            label="FYERS never got it"
-            hint="It's not in today's orders. If the position is missing its stop-loss, a new one is placed."
+            checked={outcome === 'filled'}
+            onChange={() => setOutcome('filled')}
+            label="It filled"
+            hint={exit
+              ? 'The position is closed in our records. Nothing is sent.'
+              : 'The position is recorded, with NO stop-loss until you place one. Nothing is sent.'}
           />
           <Choice
-            checked={outcome === 'arrived'}
-            onChange={() => setOutcome('arrived')}
-            label="FYERS got it, and I've dealt with it"
-            hint="It was there. You have made sure the position and its stop-loss are right."
+            checked={outcome === 'not_filled'}
+            onChange={() => setOutcome('not_filled')}
+            label="It did not fill"
+            hint={exit
+              ? 'Nothing is sent. The position keeps NO stop-loss until you place one or close it; the order is still watched in case it turns up.'
+              : 'Nothing is sent, and the stock can trade again.'}
           />
         </fieldset>
+        {outcome === 'filled' && (
+          <label className="block text-sm">
+            Fill price from FYERS (optional)
+            <input
+              type="number"
+              step="0.01"
+              value={fillPrice}
+              onChange={(e) => setFillPrice(e.target.value)}
+              className="block mt-1 w-40 rounded-md border border-border bg-background px-2 py-1"
+            />
+          </label>
+        )}
         {error && <p role="alert" className="text-sm text-loss">{error}</p>}
         <div className="flex gap-2 justify-end">
           <Button variant="outline" onClick={onClose} disabled={saving}>Cancel</Button>

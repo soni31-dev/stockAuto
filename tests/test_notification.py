@@ -36,16 +36,15 @@ class TestTelegramAlerterSendAlert:
         assert "parse_mode" not in call_kwargs.kwargs or call_kwargs.kwargs.get("parse_mode") is None
 
     @pytest.mark.asyncio
-    async def test_send_alert_logs_warning_on_failure(self, caplog):
-        """send_alert() should log WARNING and not raise on TelegramError."""
+    async def test_send_alert_raises_on_failure(self):
+        """send_alert() raises, so that whether an alert arrived can be checked
+        (critical_alert.deliver catches it; live trading needs it to work)."""
         alerter = TelegramAlerter(bot_token="test_token", chat_id="12345")
         alerter.bot = AsyncMock()
         alerter.bot.send_message.side_effect = Exception("Network error")
 
-        with caplog.at_level(logging.WARNING):
-            await alerter.send_alert("test")  # Should not raise
-
-        assert any("Failed to send Telegram" in r.message for r in caplog.records)
+        with pytest.raises(Exception, match="Network error"):
+            await alerter.send_alert("test")
 
 
 class TestTelegramAlerterSendWarning:

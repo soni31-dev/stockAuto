@@ -9,19 +9,21 @@ Pushing to main deploys and restarts the service, so the push comes last.
 
 ## 0. Check for open LIVE trades (must print 0; otherwise close them first)
     ssh root@stockauto.duckdns.org "sudo -u postgres psql -d stock_automation -tAc \"select count(*) from positions where status <> 'CLOSED'\""
+The order journal (var/order_journal.txt and var/archive/) is evidence of what
+was sent: keep it whatever you roll back. The older code ignores it.
 
 ## (a) Stop the service and save the current state
     ssh root@stockauto.duckdns.org 'systemctl stop stock-automation && umask 077 && cd /tmp && sudo -u postgres pg_dump -Fc -Z 9 stock_automation > /root/backups/before_rollback_$(date +%F_%H%M).dump && ls -lh /root/backups'
 
 ## (c) Database: pick one
 ### A. Leave it alone (default)
-050-054 only add tables and columns, plus config values. Skip to (b).
+050-055 only add tables and columns, plus config values. Skip to (b).
 
-### B. Downgrade 054-050 (keeps all trades; the scripts are in the repo)
+### B. Downgrade 055-050 (keeps all trades; the scripts are in the repo)
 Before reverting main: the revert removes them from the server.
 Shows what it will undo, then does it:
     ssh root@stockauto.duckdns.org 'cd /opt/stock_automation && scripts/downgrade_db.sh 049 && scripts/downgrade_db.sh 049 --yes'
-What 050-054 stored moves to the migration_archive schema, and comes back if they are applied again.
+What 050-055 stored moves to the migration_archive schema, and comes back if they are applied again.
 
 ### C. Restore the dump (loses everything recorded after the backup)
 Not `pg_restore --clean`: it fails, because 051-054 add foreign keys to accounts.

@@ -80,10 +80,20 @@ def broker_positions(client) -> dict[str, int] | None:
 
 
 async def resolve_orders(clients: dict, context: str) -> None:
-    await orders.replay_journal()
+    try:
+        await orders.replay_journal()
+    except Exception as exc:
+        logger.error("Order journal replay failed: %s", exc)
     for intent in await orders.store.expired():
         # A day order can't outlive its day.
-        await orders.learn(intent, orders.RESOLVED, message="expired with its trading day")
+        if intent.status in orders.ACTIVE:
+            await orders.learn(intent, orders.RESOLVED, message="expired with its trading day")
+        if intent.quarantined:
+            await orders.store.release(intent.tag, "expired with its trading day")
+    try:
+        await orders.rotate_journal()
+    except Exception as exc:
+        logger.error("Order journal not archived: %s", exc)
     intents = await orders.store.unfinished()
     # Exits first: whether an entry still needs protecting depends on them.
     for intent in sorted(intents, key=lambda i: i.purpose == orders.ENTRY):
@@ -99,6 +109,110 @@ async def resolve_orders(clients: dict, context: str) -> None:
                 await _resolve_exit(intent, client, context)
         except Exception as exc:
             await _alert(intent, context, f"checking it failed: {exc}")
+    for intent in await orders.store.quarantined():
+        client = clients.get(intent.account_id)
+        if client is not None:
+            try:
+                await _watch_quarantined(intent, client, context)
+            except Exception as exc:
+                logger.error("Checking quarantined order %s failed: %s", intent.tag, exc)
+    try:
+        await alert_unprotected(context)
+    except Exception as exc:
+        logger.error("Checking for positions without a stop-loss failed: %s", exc)
+
+
+async def _watch_quarantined(intent, client, context: str) -> None:
+    """The user said it did not fill. FYERS may yet show otherwise.
+
+    Releases its close slot only once FYERS shows that very order cancelled
+    or rejected (or, in finish_order, filled and accounted for).
+    """
+    from backend.api.routes.paper_trading import (
+        _broker_net_qty, _close_live_position, _position_lock)
+    found = orders.find(client, intent.tag)
+    if not isinstance(found, dict):
+        return      # still not shown: still may be working
+    if found["status"] in orders.ORDER_DEAD and not found["filled"]:
+        await orders.store.release(intent.tag, f"FYERS shows it {found['message'] or 'ended'}")
+        return
+    late = (f"{context}: the {intent.purpose} order for {intent.symbol} (account "
+            f"{intent.account_id}) that was resolved as NOT FILLED is at FYERS after all "
+            f"({'filled' if found['status'] not in orders.ORDER_LIVE else 'working'}). "
+            f"Tag {intent.tag}.")
+    await send_critical_alert(f"quarantine-late:{intent.tag}", late)
+    async with _position_lock, get_async_session() as session:
+        await orders.store.mark(intent.tag, orders.RESOLVED, found["id"], session=session)
+        position = await _open_position(session, intent)
+        if intent.purpose == orders.ENTRY or position is None:
+            await session.commit()
+            return
+        if found["status"] in orders.ORDER_LIVE:
+            # It is the position's exit order: the next close cancels it, and
+            # accounts for it, before sending anything.
+            if position.sl_order_id is None:
+                position.sl_order_id = found["id"]
+            await session.commit()
+            return
+        # It filled.
+        net = _broker_net_qty(client, intent.symbol)
+        if net == 0:
+            await session.commit()
+            await _close_live_position(client, position, "RECOVERED",
+                                       found["price"] or None, session)
+            await orders.store.release(intent.tag, "it filled; its position is closed")
+        elif position.sl_order_id is None:
+            position.sl_order_id = found["id"]
+        await session.commit()
+
+
+async def unprotected_positions() -> list[dict]:
+    """Open live positions with no stop-loss at the broker."""
+    async with get_async_session() as session:
+        rows = (await session.execute(select(Position).where(
+            Position.status == "OPEN", Position.sl_order_id.is_(None)))).scalars().all()
+    out = []
+    for p in rows:
+        # Waiting for the user's Resolve. (A quarantined one was resolved.)
+        waiting = [i for i in await orders.store.unfinished(p.account_id, p.symbol)
+                   if i.status in (orders.CREATED, orders.SENDING, orders.UNKNOWN)]
+        out.append({"position_id": p.id, "account_id": str(p.account_id), "symbol": p.symbol,
+                    "direction": p.direction, "quantity": p.quantity,
+                    "unresolved_order": bool(waiting)})
+    return out
+
+
+UNPROTECTED_REPEAT_SECONDS = 5 * 60
+
+
+def no_stop_text(symbol: str, unresolved_order: bool) -> str:
+    short = symbol.replace("NSE:", "").replace("-EQ", "")
+    if unresolved_order:
+        return (f"⚠ {short} has NO STOP-LOSS — unresolved order. "
+                f"Check FYERS and press Resolve.")
+    return f"⚠ {short} has NO STOP-LOSS. Check FYERS, then place one or close it."
+
+
+# Position id -> when its no-stop-loss alert last went out (monotonic).
+_unprotected_alerted: dict[int, float] = {}
+
+
+async def alert_unprotected(context: str) -> None:
+    """Telegram, at once and every 5 minutes, for each position without a stop."""
+    import time
+    now = time.monotonic()
+    current = await unprotected_positions()
+    for p in current:
+        last = _unprotected_alerted.get(p["position_id"])
+        if last is not None and now - last < UNPROTECTED_REPEAT_SECONDS:
+            continue
+        _unprotected_alerted[p["position_id"]] = now
+        await send_critical_alert(
+            f"no-stop-loss:{p['position_id']}:{now}",     # a new key: never held back
+            f"{no_stop_text(p['symbol'], p['unresolved_order'])} "
+            f"(account {p['account_id']}, {p['direction']} {p['quantity']})")
+    for gone in set(_unprotected_alerted) - {p["position_id"] for p in current}:
+        del _unprotected_alerted[gone]      # protected again, or closed
 
 
 async def _alert(intent, context: str, why: str) -> None:
@@ -192,6 +306,8 @@ async def _restore_stop(client, position, net) -> None:
     for other in await orders.store.unfinished(position.account_id, position.symbol):
         if other.purpose != orders.ENTRY:
             return      # there may be one already, or a close that would sell twice
+    if await orders.store.quarantined(position.account_id, position.symbol):
+        return          # one that "did not fill" may still be working
     await _replace_protective_sl(client, position)
 
 
@@ -346,27 +462,92 @@ async def _resolve_entry(intent, client, context: str) -> None:
 # --- The user resolves one ----------------------------------------------------
 
 
-async def resolve_by_user(intent, client, arrived: bool, username: str) -> None:
-    """What the user found out about an order FYERS never confirmed.
+async def resolve_by_user(intent, filled: bool, username: str, fyers_shown: dict | None,
+                          fill_price: float | None = None) -> None:
+    """The user's decision about an order FYERS never confirmed. Theirs alone:
+    FYERS' books are shown to them, not consulted here. Sends no order.
 
-    Raises ValueError if FYERS itself says otherwise.
+    Filled: an entry gets its Position row (with NO stop-loss: the dashboard
+    says so until one is placed), a close or stop-loss closes its position in
+    our records. A close or stop-loss that did not fill is quarantined: it keeps
+    its close slot until FYERS shows it cancelled or rejected, or the day ends.
+
+    Raises LookupError if it isn't waiting to be resolved.
     """
-    if client is not None and isinstance(orders.find(client, intent.tag), dict):
-        raise ValueError("FYERS does list this order, so it is being handled automatically")
-    await orders.learn(
-        intent, orders.RESOLVED,
-        message=f"resolved by {username}: {'it reached FYERS' if arrived else 'never arrived'}")
-    logger.warning("Order %s (%s %s) resolved by %s: arrived=%s",
-                   intent.tag, intent.purpose, intent.symbol, username, arrived)
-    if client is None or arrived:
-        return
-    # It isn't there, so a position it left without a stop-loss gets one.
-    from backend.api.routes.paper_trading import _broker_net_qty, _position_lock
+    from backend.api.routes.paper_trading import _position_lock, record_closed
+    choice = "filled" if filled else "did not fill"
+    message = f"resolved by {username}: {choice}"
     async with _position_lock, get_async_session() as session:
+        current = await orders.store.get(intent.tag)
+        if current is None or current.status not in (
+                orders.CREATED, orders.SENDING, orders.UNKNOWN):
+            raise LookupError("That order is not waiting to be resolved")
+        await orders.store.resolve(
+            intent.tag, not filled and intent.purpose != orders.ENTRY, message, session)
         position = await _open_position(session, intent)
-        if position is not None:
-            await _restore_stop(client, position, _broker_net_qty(client, intent.symbol))
-            await session.commit()
+        if filled and intent.purpose != orders.ENTRY and position is not None:
+            record_closed(position, fill_price, f"{intent.purpose} FILLED ({message})")
+        elif filled and intent.purpose == orders.ENTRY and position is None:
+            known = {f.name for f in fields(LiveTradeRequest)}
+            request = {k: v for k, v in (intent.request or {}).items() if k in known}
+            if request:
+                if fill_price:
+                    request["entry_price"] = fill_price
+                await protect_entry(None, LiveTradeRequest(**request), session, intent.tag,
+                                    intent.order_id or "", place_stop=False)
+        await log_decision(session, "RESOLVE", choice, username, fyers_shown, intent=intent,
+                           detail={"fill_price": fill_price})
+        await session.commit()
+    logger.warning("Order %s (%s %s) resolved by %s: %s",
+                   intent.tag, intent.purpose, intent.symbol, username, choice)
+
+
+async def log_decision(session, action: str, choice: str, username: str,
+                       fyers_shown: dict | None, *, intent=None, account_id=None,
+                       symbol=None, detail: dict | None = None) -> None:
+    """order_decisions: who chose what, when, and what FYERS showed them."""
+    import json
+    from sqlalchemy import text
+    await session.execute(text(
+        "INSERT INTO order_decisions (action, choice, tag, account_id, symbol, username, "
+        "fyers_shown, detail) VALUES (:action, :choice, :tag, :a, :s, :u, "
+        "CAST(:shown AS JSONB), CAST(:detail AS JSONB))"), {
+        "action": action, "choice": choice, "tag": getattr(intent, "tag", None),
+        "a": str(getattr(intent, "account_id", account_id) or "") or None,
+        "s": getattr(intent, "symbol", symbol), "u": username,
+        "shown": json.dumps(fyers_shown, default=str),
+        "detail": json.dumps(detail or {}, default=str)})
+
+
+def fyers_snapshot(client, symbol: str, tag: str | None = None) -> dict:
+    """What FYERS shows for this stock right now. For the user to look at:
+    its books can lag, so it is information, never proof."""
+    from datetime import datetime, timezone
+    out: dict = {"read_at": datetime.now(timezone.utc).isoformat(),
+                 "note": "FYERS' books can lag by minutes. This is information, not proof.",
+                 "orders": None, "trades": None, "position": None}
+    if client is None or getattr(client, "_fyers_model", None) is None:
+        out["error"] = "the account isn't connected to FYERS"
+        return out
+
+    def mine(row) -> bool:
+        return row.get("symbol") == symbol or (
+            tag is not None and str(row.get("orderTag") or "").split(":", 1)[-1] == tag)
+
+    for key, call, rows in (("orders", "orderbook", "orderBook"),
+                            ("trades", "tradebook", "tradeBook")):
+        try:
+            resp = getattr(client._fyers_model, call)()
+            if isinstance(resp, dict) and resp.get("s") == "ok":
+                out[key] = [{k: r.get(k) for k in (
+                    "id", "orderNumber", "orderTag", "side", "qty", "tradedQty", "filledQty",
+                    "status", "type", "tradedPrice", "tradePrice", "orderDateTime", "message")
+                    if k in r} for r in resp.get(rows) or [] if mine(r)]
+        except Exception as exc:
+            out[f"{key}_error"] = str(exc)
+    held = broker_positions(client)
+    out["position"] = None if held is None else held.get(symbol)
+    return out
 
 
 # --- Positions at the broker that aren't in our records ------------------------

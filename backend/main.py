@@ -198,22 +198,9 @@ async def lifespan(app: FastAPI):
                 except RuntimeError:
                     pass  # no event loop — skip
 
-            async def _ks_exit_positions():
-                """Emergency-close all live positions via FYERS."""
-                from backend.api.routes.paper_trading import close_live_positions
-                try:
-                    closed, total = await close_live_positions("KILL_SWITCH")
-                    if total:
-                        logger.warning("Kill switch: %d/%d live positions closed", closed, total)
-                except Exception as exc:
-                    from backend.services.critical_alert import send_critical_alert
-                    await send_critical_alert(
-                        "kill-switch-exit",
-                        f"KILL SWITCH could not close live positions: {exc}",
-                    )
-
             kill_switch.set_db_persist(_ks_persist)
-            kill_switch.set_exit_positions(lambda: _asyncio.get_event_loop().create_task(_ks_exit_positions()))
+            # (No exit callback: the kill switch stops new orders only. Closing
+            # open positions is the user's decision.)
 
             # Only start scheduler if kill switch is not active
             if not kill_switch._global_stop:
@@ -227,6 +214,20 @@ async def lifespan(app: FastAPI):
             app.state.kill_switch = kill_switch
         except Exception as e:
             logger.warning("Trading orchestrator startup failed: %s", e)
+
+        # Say so whenever the service (re)starts: it may have been mid-order.
+        try:
+            from backend.core.config import get_settings as _gs
+            from backend.services.critical_alert import send_critical_alert
+            from backend.services.orders import _ensure_journal
+            _ensure_journal()
+            await send_critical_alert(
+                "service-restart",
+                f"stock_Automation (re)started. ALLOW_LIVE_TRADING="
+                f"{'on' if _gs().allow_live_trading else 'off'}. Check the dashboard for "
+                f"unconfirmed orders and positions without a stop-loss.")
+        except Exception as e:
+            logger.warning("Startup alert failed: %s", e)
 
         # The lock is kept until shutdown, not released here: releasing it let a
         # second worker that starts later also launch a scheduler, and every

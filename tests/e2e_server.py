@@ -25,7 +25,8 @@ from backend.database import get_async_session  # noqa: E402
 from backend.main import app  # noqa: E402
 from backend.models.paper_position import PaperPosition  # noqa: E402
 from backend.models.position import Position  # noqa: E402
-from backend.services import account_auth_manager, loss_limit  # noqa: E402
+from backend.core.kill_switch import get_kill_switch_manager  # noqa: E402
+from backend.services import account_auth_manager, critical_alert, loss_limit  # noqa: E402
 from tests.market_sim import ACCOUNT_ID, SETTINGS, reset_db  # noqa: E402
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -36,6 +37,7 @@ class MockFyers:
     """Read-only market and account data."""
 
     quotes_up = True
+    held: dict[str, int] = {}
 
     def funds(self):
         return {"s": "ok", "fund_limit": [
@@ -48,7 +50,8 @@ class MockFyers:
         return {"s": "ok", "d": [{"n": s, "v": {"lp": 101.0}} for s in data["symbols"].split(",")]}
 
     def positions(self):
-        return {"s": "ok", "netPositions": []}
+        return {"s": "ok", "netPositions": [
+            {"symbol": s, "netQty": n} for s, n in MockFyers.held.items()]}
 
     def orderbook(self):
         return {"s": "ok", "orderBook": []}
@@ -102,10 +105,25 @@ async def _seed(settings: dict | None, loss: float = 0.0) -> None:
         await s.commit()
 
 
+# A Telegram stand-in: what was "sent", and whether it "arrives".
+TELEGRAM: dict = {"sent": [], "works": True}
+
+
+async def _fake_deliver(message: str) -> bool:
+    TELEGRAM["sent"].append(message)
+    return TELEGRAM["works"]
+
+
+critical_alert.deliver = _fake_deliver
+
+
 @app.post("/__e2e/scenario/{name}")
 async def scenario(name: str):
     MockFyers.quotes_up = name != "quotes-down"
-    if name == "normal":
+    MockFyers.held = {"NSE:SBIN-EQ": 10} if name == "no-stop" else {}
+    get_kill_switch_manager().resume_all()
+    TELEGRAM["works"] = name != "telegram-down"
+    if name in ("normal", "telegram-down"):
         await _seed(SETTINGS)
     elif name == "no-settings":
         await _seed(None)
@@ -121,6 +139,20 @@ async def scenario(name: str):
                     "payload, created_at) VALUES (:t, :a, :s, 'ENTRY', 'UNKNOWN', "
                     "'{\"qty\": 10, \"side\": 1}', NOW() - :age * INTERVAL '1 second')"),
                     {"t": tag, "a": ACCOUNT_ID, "s": symbol, "age": age})
+            await s.commit()
+    elif name == "no-stop":
+        # A live SBIN position whose close FYERS never confirmed: no stop-loss.
+        await _seed(SETTINGS)
+        async with get_async_session() as s:
+            s.add(Position(account_id=ACCOUNT_ID, symbol="NSE:SBIN-EQ", timeframe="15M",
+                           direction="LONG", entry_price=800, quantity=10, sl_price=790,
+                           status="OPEN", initial_sl_distance=10,
+                           opened_at=datetime.now(timezone.utc) - timedelta(hours=1)))
+            await s.execute(text(
+                "INSERT INTO order_intents (tag, account_id, symbol, purpose, status, "
+                "payload, created_at) VALUES ('SAclose', :a, 'NSE:SBIN-EQ', 'CLOSE', "
+                "'UNKNOWN', '{\"qty\": 10, \"side\": -1}', NOW() - INTERVAL '90 seconds')"),
+                {"a": ACCOUNT_ID})
             await s.commit()
     elif name == "quotes-down":
         await _seed(SETTINGS)

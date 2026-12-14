@@ -104,7 +104,8 @@ def clean_process_state(monkeypatch, tmp_path):
     from backend.core import kill_switch, security, tick_size
     from backend.core.config import get_settings
     from backend.services import (
-        account_auth_manager, critical_alert, fyers_rate_limiter, loss_limit, orders)
+        account_auth_manager, critical_alert, fyers_rate_limiter, loss_limit, order_recovery,
+        orders)
 
     monkeypatch.setattr(security, "_rate_limiter", security.RateLimiter(
         max_requests=security._rate_limiter.max_requests,
@@ -114,9 +115,17 @@ def clean_process_state(monkeypatch, tmp_path):
     monkeypatch.setattr(loss_limit, "_marks", {})
     monkeypatch.setattr(orders, "_sent", set())
     monkeypatch.setattr(orders, "_in_progress", set())
+    monkeypatch.setattr(orders, "_journal_damage_reported", False)
+    monkeypatch.setattr(order_recovery, "_unprotected_alerted", {})
     monkeypatch.setattr(get_settings(), "order_journal_file", str(tmp_path / "journal.txt"))
     monkeypatch.setattr(kill_switch, "_kill_switch_instance", None)
     monkeypatch.setattr(account_auth_manager, "_account_auth_manager", None)
+    # So do asyncio locks, once contended: one left bound to an earlier test's
+    # loop fails the next test that has to wait for it.
+    import asyncio
+    from backend.api.routes import paper_trading
+    monkeypatch.setattr(paper_trading, "_position_lock", asyncio.Lock())
+    monkeypatch.setattr(paper_trading, "_scan_lock", asyncio.Lock())
     # A database engine belongs to the event loop (i.e. the test) that made it.
     monkeypatch.setattr(database, "_engine", None)
     monkeypatch.setattr(database, "_async_session_factory", None)
