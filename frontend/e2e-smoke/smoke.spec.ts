@@ -31,7 +31,9 @@ const test = base.extend<{ problems: { allowStatus: (...codes: number[]) => void
 })
 
 async function scenario(
-  name: 'normal' | 'no-settings' | 'loss-limit' | 'quotes-down' | 'unknown-order' | 'no-stop' | 'telegram-down',
+  name:
+    | 'normal' | 'no-settings' | 'loss-limit' | 'quotes-down' | 'unknown-order' | 'no-stop'
+    | 'telegram-down' | 'stops',
 ) {
   const res = await fetch(`${API}/__e2e/scenario/${name}`, { method: 'POST' })
   expect(res.ok, `scenario ${name}`).toBe(true)
@@ -655,4 +657,39 @@ test('the live test order needs its phrase typed', async ({ page }) => {
   await card.getByLabel('Test order confirmation').fill('BUY 1 SBIN')
   await expect(run).toBeEnabled()
   await page.screenshot({ path: `${SHOTS}/live-test-order.png` })
+})
+
+test.describe('Stop-loss: planned price vs live at FYERS', () => {
+  test.afterAll(() => scenario('normal'))
+
+  test('one protected and one unprotected position', async ({ page }) => {
+    await scenario('stops')
+    await signIn(page)
+    await page.goto('/')
+    const row = (symbol: string) => page.getByRole('row').filter({ hasText: symbol }).first()
+    const sbin = row('NSE:SBIN-EQ').getByTestId('stop-loss')
+    const tcs = row('NSE:TCS-EQ').getByTestId('stop-loss')
+    await expect(sbin).toContainText('Planned SL: 790.00')
+    await expect(sbin).toContainText('✅ SL live at FYERS (order id O-SBIN-SL)')
+    await expect(tcs).toContainText('Planned SL: 790.00')
+    await expect(tcs).toContainText('❌ NO LIVE STOP-LOSS')
+    await expect(tcs.getByText('❌ NO LIVE STOP-LOSS')).toHaveClass(/text-loss/)
+    // The banner agrees: TCS only.
+    const banner = page.getByRole('alert', { name: 'Positions without a stop-loss' })
+    await expect(banner).toContainText('TCS has NO STOP-LOSS')
+    await expect(banner).not.toContainText('SBIN')
+    await page.screenshot({ path: `${SHOTS}/stop-loss-live-status.png` })
+  })
+
+  test('paper stops are labelled simulated, never live', async ({ page }) => {
+    await scenario('normal')
+    await signIn(page)
+    await page.goto('/')
+    const panel = page.locator('[data-slot="card"]').filter({ hasText: 'Paper Positions' })
+    const paper = panel.getByTestId('stop-loss').first()
+    await expect(paper).toContainText('Planned SL:')
+    await expect(paper).toContainText('paper: simulated, no order at FYERS')
+    await page.goto('/paper-trading')
+    await expect(page.getByTestId('stop-loss').first()).toContainText('paper: simulated')
+  })
 })

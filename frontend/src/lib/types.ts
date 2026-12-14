@@ -65,6 +65,10 @@ export interface Position {
   pattern_detected: string | null
   status: 'ACTIVE' | 'PARTIAL_EXIT' | 'CLOSED'
   account_id: string
+  // The stop-loss working at FYERS: ours, accepted, and not cancelled, filled
+  // or UNKNOWN. sl_price is only the planned price.
+  stop_loss_live: boolean
+  stop_loss_order_id: string | null
 }
 
 export interface PositionListResponse {

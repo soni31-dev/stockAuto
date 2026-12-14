@@ -120,8 +120,11 @@ critical_alert.deliver = _fake_deliver
 @app.post("/__e2e/scenario/{name}")
 async def scenario(name: str):
     MockFyers.quotes_up = name != "quotes-down"
-    MockFyers.held = {"NSE:SBIN-EQ": 10} if name == "no-stop" else {}
+    MockFyers.held = ({"NSE:SBIN-EQ": 10} if name == "no-stop" else
+                      {"NSE:SBIN-EQ": 10, "NSE:TCS-EQ": 10} if name == "stops" else {})
     get_kill_switch_manager().resume_all()
+    from backend.api.routes import positions as positions_route
+    positions_route._broker_positions_cache.update(at=0.0, positions=[])   # new FYERS
     TELEGRAM["works"] = name != "telegram-down"
     if name in ("normal", "telegram-down"):
         await _seed(SETTINGS)
@@ -153,6 +156,23 @@ async def scenario(name: str):
                 "payload, created_at) VALUES ('SAclose', :a, 'NSE:SBIN-EQ', 'CLOSE', "
                 "'UNKNOWN', '{\"qty\": 10, \"side\": -1}', NOW() - INTERVAL '90 seconds')"),
                 {"a": ACCOUNT_ID})
+            await s.commit()
+    elif name == "stops":
+        # Two live positions: SBIN's stop-loss FYERS accepted, TCS's in doubt.
+        await _seed(SETTINGS)
+        async with get_async_session() as s:
+            for symbol, order_id, status in (("NSE:SBIN-EQ", "O-SBIN-SL", "ACCEPTED"),
+                                             ("NSE:TCS-EQ", "O-TCS-SL", "UNKNOWN")):
+                s.add(Position(account_id=ACCOUNT_ID, symbol=symbol, timeframe="15M",
+                               direction="LONG", entry_price=800, quantity=10, sl_price=790,
+                               sl_order_id=order_id, status="OPEN", initial_sl_distance=10,
+                               opened_at=datetime.now(timezone.utc) - timedelta(hours=1)))
+                await s.execute(text(
+                    "INSERT INTO order_intents (tag, account_id, symbol, purpose, status, "
+                    "order_id, payload, created_at) VALUES (:t, :a, :s, 'STOP_LOSS', :st, :o, "
+                    "'{\"qty\": 10, \"side\": -1}', NOW() - INTERVAL '10 minutes')"),
+                    {"t": "SA" + order_id.replace("-", ""), "a": ACCOUNT_ID, "s": symbol,
+                     "st": status, "o": order_id})
             await s.commit()
     elif name == "quotes-down":
         await _seed(SETTINGS)

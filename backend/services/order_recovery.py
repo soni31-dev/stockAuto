@@ -166,13 +166,28 @@ async def _watch_quarantined(intent, client, context: str) -> None:
         await session.commit()
 
 
+async def live_stop_ids(positions) -> dict[int, str | None]:
+    """Position id -> its live stop-loss order id, or None if it has none.
+
+    Live: our records show a stop-loss order for it that FYERS accepted and
+    that isn't cancelled, filled, rejected or UNKNOWN (orders.live_stops). A
+    planned stop price is not a stop-loss; neither is a close standing in as
+    its exit order.
+    """
+    live = await orders.store.live_stops(
+        (p.account_id, p.sl_order_id) for p in positions if p.sl_order_id)
+    return {p.id: (p.sl_order_id if (str(p.account_id), str(p.sl_order_id)) in live
+                   else None) for p in positions}
+
+
 async def unprotected_positions() -> list[dict]:
-    """Open live positions with no stop-loss at the broker."""
+    """Open live positions with no live stop-loss at FYERS."""
     async with get_async_session() as session:
         rows = (await session.execute(select(Position).where(
-            Position.status == "OPEN", Position.sl_order_id.is_(None)))).scalars().all()
+            Position.status == "OPEN"))).scalars().all()
+    stops = await live_stop_ids(rows)
     out = []
-    for p in rows:
+    for p in (p for p in rows if stops[p.id] is None):
         # Waiting for the user's Resolve. (A quarantined one was resolved.)
         waiting = [i for i in await orders.store.unfinished(p.account_id, p.symbol)
                    if i.status in (orders.CREATED, orders.SENDING, orders.UNKNOWN)]

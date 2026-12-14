@@ -4,6 +4,7 @@ import { usePolling } from '@/hooks/usePolling'
 import { isRefreshPaused } from '@/lib/refreshPause'
 import { getErrorDetail, isRateLimited } from '@/lib/utils'
 import type { PaperScanResult } from '@/lib/types'
+import { PaperStopLoss } from '@/components/positions/StopLossCell'
 
 interface PaperPosition {
   id: string
@@ -414,7 +415,7 @@ export default function PaperTrading() {
                       <td className={`px-3 py-2 text-right font-bold ${(p.pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
                         {p.pnl === null ? 'unknown' : formatCurrency(p.pnl)}
                       </td>
-                      <td className="px-3 py-2 text-right">{p.stop_loss?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right"><PaperStopLoss planned={p.stop_loss} /></td>
                       <td className="px-3 py-2 text-xs">{p.pattern_name}</td>
                       <td className="px-3 py-2 text-right">{p.confidence_score}%</td>
                     </tr>

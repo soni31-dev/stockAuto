@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -44,6 +45,10 @@ class PositionResponse(BaseModel):
     pattern_detected: str | None = None
     status: str
     account_id: str
+    # The stop-loss actually working at FYERS (see order_recovery.live_stop_ids).
+    # sl_price above is only the planned price.
+    stop_loss_live: bool = False
+    stop_loss_order_id: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -83,7 +88,18 @@ class ConfidenceBreakdownResponse(BaseModel):
 # --- Helpers ---
 
 
-def _position_to_dict(p: Position) -> dict:
+async def _live_stops(positions) -> dict[int, str | None]:
+    """Each position's live stop-loss order id. If that can't be read, none is
+    shown as live: better a false alarm than a false all-clear."""
+    from backend.services.order_recovery import live_stop_ids
+    try:
+        return await live_stop_ids(positions)
+    except Exception as exc:
+        logger.error("Live stop-losses unreadable: %s", exc)
+        return {p.id: None for p in positions}
+
+
+def _position_to_dict(p: Position, live_stop: str | None = None) -> dict:
     """Convert a Position ORM object to a dict for JSON serialization."""
     return {
         "id": p.id,
@@ -100,6 +116,8 @@ def _position_to_dict(p: Position) -> dict:
         "pattern_detected": None,
         "status": p.status,
         "account_id": str(p.account_id),
+        "stop_loss_live": live_stop is not None,
+        "stop_loss_order_id": live_stop,
     }
 
 
@@ -117,11 +135,16 @@ async def get_positions(
         select(Position).where(Position.status.in_(_OPEN_STATUSES))
     )
     db_positions = result.scalars().all()
-    all_positions = [PositionResponse.model_validate(p) for p in db_positions]
+    stops = await _live_stops(db_positions)
+    recorded = [f for f in PositionResponse.model_fields
+                if f not in ("stop_loss_live", "stop_loss_order_id")]
+    all_positions = [PositionResponse.model_validate({
+        **{f: getattr(p, f, None) for f in recorded},
+        "stop_loss_live": stops[p.id] is not None, "stop_loss_order_id": stops[p.id],
+    }) for p in db_positions]
 
-    # Fetch live broker positions
-    broker_positions = _fetch_broker_positions()
-    all_positions.extend(broker_positions)
+    # FYERS positions we have no record of (ours are listed above already).
+    all_positions.extend(_not_ours(_fetch_broker_positions(), db_positions))
 
     return PositionListResponse(
         positions=all_positions,
@@ -136,6 +159,13 @@ async def get_positions(
 # copy and refresh it at most once per TTL.
 BROKER_POSITIONS_TTL_SECONDS = 15.0
 _broker_positions_cache: dict = {"at": 0.0, "positions": []}
+
+
+def _not_ours(broker: list[PositionResponse], ours) -> list[PositionResponse]:
+    """FYERS' rows for positions that aren't in our records. Listing ours twice
+    showed each live position again, as if it had no stop-loss."""
+    known = {(str(p.account_id), p.symbol) for p in ours}
+    return [b for b in broker if (str(b.account_id), b.symbol) not in known]
 
 
 def _fetch_broker_positions() -> list[PositionResponse]:
@@ -297,18 +327,18 @@ async def websocket_positions(
                     result = await session.execute(
                         select(Position).where(Position.status.in_(_OPEN_STATUSES))
                     )
-                    positions_data = [
-                        _position_to_dict(p) for p in result.scalars().all()
-                    ]
+                    rows = result.scalars().all()
+                    stops = await _live_stops(rows)
+                    positions_data = [_position_to_dict(p, stops[p.id]) for p in rows]
                 finally:
                     await session.close()
             except Exception:
                 logger.exception("Error querying positions for WebSocket")
 
-            # Add broker positions
+            # Add FYERS positions we have no record of
             try:
-                broker_pos = _fetch_broker_positions()
-                for bp in broker_pos:
+                ours = [SimpleNamespace(**d) for d in positions_data]
+                for bp in _not_ours(_fetch_broker_positions(), ours):
                     positions_data.append(bp.model_dump())
             except Exception:
                 pass  # Don't break WebSocket if broker fetch fails

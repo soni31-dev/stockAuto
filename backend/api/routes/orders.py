@@ -20,8 +20,8 @@ from backend.models.position import Position
 from backend.services import orders
 from backend.services.account_auth_manager import get_account_auth_manager
 from backend.services.order_recovery import (
-    broker_positions, fyers_snapshot, log_decision, no_stop_text, resolve_by_user,
-    unprotected_positions,
+    broker_positions, fyers_snapshot, live_stop_ids, log_decision, no_stop_text,
+    resolve_by_user, unprotected_positions,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,9 +152,10 @@ async def manual_preview(position_id: int, username: str = Depends(require_admin
     client = _client(position.account_id)
     plan = _plan(position, client)
     quarantined = await orders.store.quarantined(position.account_id, position.symbol)
+    live = (await live_stop_ids([position]))[position.id]
     return {
         "position_id": position.id, "symbol": position.symbol,
-        "direction": position.direction, "has_stop_loss": bool(position.sl_order_id),
+        "direction": position.direction, "has_stop_loss": live is not None,
         **plan,
         "close_confirm": f"CLOSE {short(position.symbol)}",
         "stop_confirm": f"STOP {short(position.symbol)}",

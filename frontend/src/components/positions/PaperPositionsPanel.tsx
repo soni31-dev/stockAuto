@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge'
 import { Loader2 } from 'lucide-react'
 import { API_BASE_URL } from '@/lib/constants'
 import type { PaperPosition, PaperPositionListResponse } from '@/lib/types'
+import { PaperStopLoss } from '@/components/positions/StopLossCell'
 
 function formatPrice(value: number | null): string {
   if (value === null || value === undefined) return '-'
@@ -58,7 +59,7 @@ function PaperPositionRow({ position: p }: PaperPositionRowProps) {
       <td className={`px-3 py-2 text-right font-mono ${pnlColor}`}>
         {p.pnl === null ? 'unknown' : formatPnl(p.pnl)}
       </td>
-      <td className="px-3 py-2 text-right font-mono">{formatPrice(p.stop_loss)}</td>
+      <td className="px-3 py-2 text-right"><PaperStopLoss planned={p.stop_loss} /></td>
       <td className="px-3 py-2 text-center">{p.timeframe}</td>
       <td className="px-3 py-2 text-xs text-muted-foreground">{p.pattern_name ?? '-'}</td>
     </tr>

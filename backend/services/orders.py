@@ -232,6 +232,20 @@ class IntentStore:
             "UPDATE order_intents SET quarantined = FALSE WHERE account_id = :a "
             "AND order_id = :o AND quarantined"), {"a": str(account_id), "o": str(order_id)})
 
+    async def live_stops(self, pairs) -> set[tuple[str, str]]:
+        """Of these (account id, order id) pairs, the stop-losses that are live:
+        ours, purpose STOP_LOSS, and ACCEPTED by FYERS (not cancelled, filled,
+        rejected or UNKNOWN). Anything else, a close included, is not one."""
+        pairs = {(str(a), str(o)) for a, o in pairs if a and o}
+        if not pairs:
+            return set()
+        async with get_async_session() as s:
+            rows = (await s.execute(text(
+                "SELECT account_id, order_id FROM order_intents WHERE purpose = 'STOP_LOSS' "
+                "AND status = 'ACCEPTED' AND order_id = ANY(:ids)"),
+                {"ids": sorted({o for _, o in pairs})})).all()
+        return {(str(a), str(o)) for a, o in rows} & pairs
+
     async def by_order_id(self, account_id, order_id) -> Intent | None:
         async with get_async_session() as s:
             row = (await s.execute(text(
