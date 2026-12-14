@@ -294,8 +294,8 @@ async def _cancel_leftover_stop(client, intent, net) -> None:
         return
     found = orders.find(client, intent.tag)
     if isinstance(found, dict) and found["status"] in orders.ORDER_LIVE:
-        logger.warning("Cancelling leftover stop-loss %s for %s", found["id"], intent.symbol)
-        await client.cancel_order(found["id"])
+        await orders.cancel(client, intent.account_id, found["id"],
+                            f"leftover stop-loss for {intent.symbol}: nothing left to protect")
 
 
 async def _restore_stop(client, position, net) -> None:
@@ -343,7 +343,8 @@ async def settle_exit(client, intent, position, session) -> bool:
             # Two exit orders could sell twice. Cancelling one can't hurt.
             logger.error("%s has two exit orders; cancelling %s", intent.symbol, found["id"])
             await mark(orders.ACCEPTED)
-            await client.cancel_order(found["id"])
+            await orders.cancel(client, intent.account_id, found["id"],
+                                f"{intent.symbol} has two exit orders")
             return False
         if position is not None:
             position.sl_order_id = found["id"]
@@ -602,7 +603,8 @@ async def close_orphan(client, account_id: str, position: dict, context: str) ->
 async def _close_orphan(client, account_id, symbol, net, payload, tag, working, context,
                         leave) -> bool:
     for o in working:
-        if not (await client.cancel_order(str(o.get("id")))).success:
+        if not (await orders.cancel(client, account_id, str(o.get("id")),
+                                    f"{context}: closing orphan {symbol}")).success:
             return await leave("its stop-loss can't be cancelled")
 
     # Again after cancelling: one of those may have just filled.

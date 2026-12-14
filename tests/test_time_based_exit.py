@@ -305,57 +305,11 @@ class TestEvaluateTimeBasedExitPerAccount:
 # ---------------------------------------------------------------------------
 
 class TestFyersExitPositions:
-    @pytest.fixture
-    def fyers(self):
+    def test_there_is_no_close_everything_call(self):
+        """Removed: one untagged call closing every position bypassed orders.py
+        (no saved intent, no journal, no one-close-at-a-time)."""
         from backend.services.fyers_client import FyersAuthManager
-        mgr = FyersAuthManager(app_id="test_app", secret_key="test_secret")
-        mgr._fyers_model = MagicMock()
-        return mgr
-
-    @pytest.mark.asyncio
-    async def test_exit_positions_success(self, fyers):
-        """Successful exit_positions returns OrderResponse with success=True."""
-        fyers._fyers_model.exit_positions.return_value = {
-            "s": "ok",
-            "message": "All positions closed",
-        }
-        result = await fyers.exit_positions()
-        assert result.success is True
-        assert result.status == "ok"
-        fyers._fyers_model.exit_positions.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_exit_positions_failure(self, fyers):
-        """Failed exit_positions returns OrderResponse with success=False, no retry."""
-        fyers._fyers_model.exit_positions.return_value = {
-            "s": "error",
-            "message": "No open positions",
-        }
-        result = await fyers.exit_positions()
-        assert result.success is False
-        assert result.status == "error"
-        assert "No open positions" in result.message
-        # API error must NOT retry (only exceptions trigger retry)
-        assert fyers._fyers_model.exit_positions.call_count == 1
-
-    @pytest.mark.asyncio
-    async def test_exit_positions_not_authenticated(self):
-        """Raises AuthenticationError when _fyers_model is None."""
-        from backend.services.fyers_client import FyersAuthManager
-        from backend.services.broker_api import AuthenticationError
-        mgr = FyersAuthManager(app_id="test_app", secret_key="test_secret")
-        # _fyers_model is None by default
-        with pytest.raises(AuthenticationError):
-            await mgr.exit_positions()
-
-    @pytest.mark.asyncio
-    async def test_exit_positions_is_never_sent_twice(self, fyers):
-        """After a lost answer the first request may already be closing them."""
-        fyers._fyers_model.exit_positions.side_effect = Exception("Network error")
-        result = await fyers.exit_positions()
-        assert result.success is False
-        assert "Network error" in result.message
-        assert fyers._fyers_model.exit_positions.call_count == 1
+        assert not hasattr(FyersAuthManager, "exit_positions")
 
 
 # ---------------------------------------------------------------------------

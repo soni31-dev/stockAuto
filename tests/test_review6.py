@@ -16,9 +16,10 @@ from backend.api.routes import paper_trading as pt
 from backend.database import get_async_session
 from backend.services import live_test_order, order_recovery, orders
 from tests.fake_broker import FakeBroker, client_for
+from tests import test_order_safety
 from tests.market_sim import ACCOUNT_ID
 from tests.test_order_safety import (  # noqa: F401  (fixtures)
-    MARKET, SYMBOL, TestClose, alerts, close, enter, positions, protected_once, recover,
+    MARKET, SYMBOL, alerts, close, enter, positions, protected_once, recover,
     user_resolves, world,
 )
 
@@ -45,7 +46,7 @@ async def api(method, path, user="admin", client=None, **body):
 
 async def lost_close():
     """An open position whose close reached FYERS but isn't shown: no stop-loss."""
-    broker, client = await TestClose()._open()
+    broker, client = await test_order_safety.TestClose()._open()
     broker.pending_market = True
     broker.answers = ["lost_after"]
     books = broker.orderbook, broker.tradebook

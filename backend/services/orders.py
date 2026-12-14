@@ -437,6 +437,8 @@ def _journal_file() -> Path:
 #     SEND <tag> <time> <sum>     written, and fsynced with its directory,
 #                                 before that order goes to FYERS
 #     MARK <time> <sum>           after a damaged last line (see below)
+#     CANCEL / MODIFY <order id> <time> <sum>
+#                                 before a cancel or a stop-loss change
 # Lines are only ever appended. Nothing in it is rewritten, truncated or
 # deleted; a journal whose orders are all finished is moved to archive/.
 #
@@ -450,6 +452,7 @@ def _journal_file() -> Path:
 # follows it (prepare writes one).
 
 _BEGIN, _SEND_ENTRY, _MARK = "BEGIN", "SEND", "MARK"
+_CANCEL, _MODIFY = "CANCEL", "MODIFY"
 
 
 def _checksum(body: str) -> str:
@@ -508,6 +511,8 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
                 tags.add(fields[1])
             elif fields[0] == _MARK and len(fields) == 3:
                 at = datetime.fromisoformat(fields[1])
+            elif fields[0] in (_CANCEL, _MODIFY) and len(fields) == 4:
+                at = datetime.fromisoformat(fields[2])     # (an order id, not a tag)
             else:
                 raise ValueError("unknown entry")
             if after_damage:
@@ -859,3 +864,60 @@ async def send(
     else:
         await note(tag, REJECTED, response.order_id, response.message)
     return response
+
+
+
+# --- The other order calls: cancel, and moving a stop-loss ---------------------
+#
+# This module is the only code that calls FYERS' order endpoints (enforced by
+# tests/test_order_path_guard.py). A cancel or a stop-loss change can't open a
+# position, so ALLOW_LIVE_TRADING and the kill switch don't stop them: closes
+# and protection need them. Each is journaled first, is tried exactly once,
+# and is logged; nothing is sent if the journal can't be written.
+
+
+def _journal_call(kind: str, order_id: str) -> None:
+    with _locked_journal() as (fd, path):
+        _append(fd, path, _entry(kind, str(order_id), datetime.now(timezone.utc).isoformat()))
+
+
+async def cancel(client, account_id, order_id, why: str) -> OrderResponse:
+    """Cancel one order at FYERS. One attempt; the caller checks what became
+    of it (find), as a lost answer may still have cancelled it."""
+    try:
+        _journal_call(_CANCEL, order_id)
+    except OSError as exc:
+        logger.error("Cancel of %s NOT sent: the order journal can't be written (%s)",
+                     order_id, exc)
+        return OrderResponse(order_id=str(order_id), status="not_sent",
+                             message=f"not sent: the order journal can't be written ({exc})")
+    logger.warning("Cancelling order %s (account %s): %s", order_id, account_id, why)
+    try:
+        return await client.cancel_order(str(order_id))
+    except Exception as exc:
+        return OrderResponse(order_id=str(order_id), status="unknown", message=str(exc),
+                             unknown=True)
+
+
+async def modify_stop(client, account_id, order_id, stop_price: float) -> OrderResponse:
+    """Move a working stop-loss's trigger. Only a stop-loss of ours that FYERS
+    accepted: never a close, an entry, or an order in doubt. One attempt."""
+    intent = await store.by_order_id(account_id, order_id)
+    if intent is None or intent.purpose != STOP_LOSS or intent.status != ACCEPTED:
+        why = ("it isn't one of our stop-losses" if intent is None or intent.purpose != STOP_LOSS
+               else f"it is {intent.status}")
+        logger.warning("Stop-loss %s not moved: %s", order_id, why)
+        return OrderResponse(order_id=str(order_id), status="not_sent",
+                             message=f"not sent: {why}")
+    try:
+        _journal_call(_MODIFY, order_id)
+    except OSError as exc:
+        return OrderResponse(order_id=str(order_id), status="not_sent",
+                             message=f"not sent: the order journal can't be written ({exc})")
+    logger.info("Moving stop-loss %s (%s) to %.2f", order_id, intent.symbol, stop_price)
+    try:
+        return await client.modify_order(
+            {"id": str(order_id), "type": 3, "stopPrice": float(stop_price)})
+    except Exception as exc:
+        return OrderResponse(order_id=str(order_id), status="unknown", message=str(exc),
+                             unknown=True)

@@ -529,25 +529,9 @@ class TestFyersModifyOrder:
             )
 
     @pytest.mark.asyncio
-    async def test_modify_order_retry_on_failure(self):
-        """modify_order retries 2 times on exception before returning failure."""
-        mock_model = MagicMock()
-        mock_model.update_order.side_effect = [
-            Exception("Network error"),
-            Exception("Network error"),
-            Exception("Network error"),
-        ]
-        self.manager._fyers_model = mock_model
-
-        result = await self.manager.modify_order(
-            {"id": "ORD-123", "type": 3, "stopPrice": 108.0}
-        )
-        assert result.success is False
-        assert mock_model.update_order.call_count == 3  # 1 + 2 retries
-
-    @pytest.mark.asyncio
-    async def test_modify_order_retry_succeeds_on_second(self):
-        """modify_order succeeds after first failure."""
+    async def test_modify_order_is_tried_once(self):
+        """No retries: after a lost answer FYERS may have the change already,
+        or the stop may have filled. The caller looks before doing anything else."""
         mock_model = MagicMock()
         mock_model.update_order.side_effect = [
             Exception("Network error"),
@@ -558,8 +542,8 @@ class TestFyersModifyOrder:
         result = await self.manager.modify_order(
             {"id": "ORD-123", "type": 3, "stopPrice": 108.0}
         )
-        assert result.success is True
-        assert mock_model.update_order.call_count == 2
+        assert result.success is False and result.unknown
+        assert mock_model.update_order.call_count == 1
 
 
 # ---------------------------------------------------------------------------

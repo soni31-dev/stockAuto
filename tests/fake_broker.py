@@ -20,6 +20,7 @@ class FakeBroker:
         self.answers = list(answers)
         self.orders: list[dict] = []      # what FYERS has
         self.sent: list[dict] = []        # what was tried
+        self.modified: list[dict] = []    # changes tried
         self.price: float | None = price
         self.net: dict[str, int] = {}
         self.book_up = self.positions_up = True
@@ -62,6 +63,14 @@ class FakeBroker:
                 o["status"] = 1
                 return {"s": "ok"}
         return {"s": "error", "message": "not cancellable"}
+
+    def update_order(self, data):
+        self.modified.append(data)
+        for o in self.orders:
+            if o["id"] == data["id"] and o["status"] in (4, 6):
+                o["stopPrice"] = data.get("stopPrice", o["stopPrice"])
+                return {"s": "ok", "id": o["id"], "message": "modified"}
+        return {"s": "error", "message": "not modifiable"}
 
     def orderbook(self, data=None):
         return {"s": "ok", "orderBook": [dict(o) for o in self.orders]} if self.book_up else dict(SDK_FAILURE)

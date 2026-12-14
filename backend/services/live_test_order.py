@@ -130,7 +130,7 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
     if not step("buy filled", isinstance(found, dict) and found["filled"] >= 1,
                 found=found if isinstance(found, dict) else str(found)):
         if isinstance(found, dict) and found["status"] in orders.ORDER_LIVE:
-            await client.cancel_order(found["id"])
+            await orders.cancel(client, account_id, found["id"], "test order: buy didn't fill")
         return None, None, None
     bought, price = found["id"], found["price"]
 
@@ -150,7 +150,7 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
         return bought, price, None
     sl_id = found["id"]
 
-    cancel = await client.cancel_order(sl_id)
+    cancel = await orders.cancel(client, account_id, sl_id, "test order: cancel its stop-loss")
     found = await _wait_for(client, sl_tag, lambda f: f["status"] in orders.ORDER_DEAD
                             or f["filled"])
     gone = isinstance(found, dict) and found["status"] in orders.ORDER_DEAD \

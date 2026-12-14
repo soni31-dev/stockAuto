@@ -1025,6 +1025,30 @@ def record_closed(position: Position, price: float | None, why: str) -> None:
             sign * (price - float(position.entry_price)) * position.quantity, 2)
 
 
+async def _trail_live_stop(fyers_client, position: Position, prev_candle) -> bool:
+    """Move a live position's stop-loss up (LONG) or down (SHORT) to the
+    previous candle's low (high). Only through orders.modify_stop, which moves
+    only a stop-loss of ours that FYERS accepted; the new price is recorded
+    once FYERS has taken it. Returns True if it moved."""
+    if position.direction == "LONG":
+        new_sl = float(round_stop(position.symbol, prev_candle[3], "LONG"))
+        better = new_sl > float(position.sl_price)
+    else:
+        new_sl = float(round_stop(position.symbol, prev_candle[2], "SHORT"))
+        better = new_sl < float(position.sl_price)
+    if not better or not position.sl_order_id:
+        return False
+    old = float(position.sl_price)
+    resp = await orders.modify_stop(fyers_client, position.account_id,
+                                    position.sl_order_id, new_sl)
+    if not resp.success:
+        logger.warning("LIVE TRAIL SL not moved: %s %s", position.symbol, resp.message)
+        return False
+    position.sl_price = new_sl
+    logger.info("LIVE TRAIL SL updated: %s sl=%.2f→%.2f", position.symbol, old, new_sl)
+    return True
+
+
 async def _close_live_position(
     fyers_client, position: Position, reason: str, exit_price: float | None, db_session,
     part: int | None = None,
@@ -1121,7 +1145,8 @@ async def _close_live(
         order_id = position.sl_order_id
         cancelled = False
         try:
-            resp = await fyers_client.cancel_order(order_id)
+            resp = await orders.cancel(fyers_client, account_id, order_id,
+                                       f"{reason}: its standing exit, before closing")
             cancelled = resp.success
             if not cancelled:
                 logger.warning("Exit order cancel for %s refused: %s", symbol, resp.message)
@@ -1284,7 +1309,8 @@ async def _finish_partial_exit(
     if state is not None and state[2] in _LIVE_ORDER_STATUSES:
         # Don't leave the rest without a stop-loss waiting for it.
         try:
-            await fyers_client.cancel_order(order_id)
+            await orders.cancel(fyers_client, position.account_id, order_id,
+                                "partial exit not filled: protect the rest")
         except Exception as exc:
             logger.warning("Cancelling partial exit of %s failed: %s", position.symbol, exc)
         state = _order_state(fyers_client, order_id)
@@ -2163,49 +2189,8 @@ async def _execute_paper_scan():
                                         })
                                         trail_candles = trail_data.get("candles", []) or []
                                         if trail_candles and len(trail_candles) >= 2:
-                                            prev = trail_candles[-2]
-                                            if lpos.direction == "LONG":
-                                                new_sl = float(round_stop(lpos.symbol, prev[3], "LONG"))  # prev candle low
-                                                if new_sl > float(lpos.sl_price):
-                                                    # Update DB
-                                                    lpos.sl_price = new_sl
-                                                    # Update broker SL order
-                                                    if lpos.sl_order_id:
-                                                        mod_resp = await live_fyers.modify_order({
-                                                            "id": lpos.sl_order_id,
-                                                            "type": 3,  # SL-MKT
-                                                            "stopPrice": float(new_sl),
-                                                        })
-                                                        if mod_resp.success:
-                                                            logger.info(
-                                                                "LIVE TRAIL SL updated: %s sl=%.2f→%.2f",
-                                                                lpos.symbol, sl, new_sl,
-                                                            )
-                                                        else:
-                                                            logger.warning(
-                                                                "LIVE TRAIL SL modify failed: %s %s",
-                                                                lpos.symbol, mod_resp.message,
-                                                            )
-                                            else:
-                                                new_sl = float(round_stop(lpos.symbol, prev[2], "SHORT"))  # prev candle high
-                                                if new_sl < float(lpos.sl_price):
-                                                    lpos.sl_price = new_sl
-                                                    if lpos.sl_order_id:
-                                                        mod_resp = await live_fyers.modify_order({
-                                                            "id": lpos.sl_order_id,
-                                                            "type": 3,
-                                                            "stopPrice": float(new_sl),
-                                                        })
-                                                        if mod_resp.success:
-                                                            logger.info(
-                                                                "LIVE TRAIL SL updated: %s sl=%.2f→%.2f",
-                                                                lpos.symbol, sl, new_sl,
-                                                            )
-                                                        else:
-                                                            logger.warning(
-                                                                "LIVE TRAIL SL modify failed: %s %s",
-                                                                lpos.symbol, mod_resp.message,
-                                                            )
+                                            await _trail_live_stop(
+                                                live_fyers, lpos, trail_candles[-2])
                                     except Exception as trail_exc:
                                         logger.debug("Trail SL update failed for %s: %s", lpos.symbol, trail_exc)
 

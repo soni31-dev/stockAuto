@@ -1128,10 +1128,9 @@ def test_every_order_goes_through_the_one_place_that_saves_it_first():
                     "convert_position", "place_multileg_order"):
                 found.append((path.relative_to(root).as_posix(), node.attr))
     assert sorted(found) == [
-        ("services/fyers_client.py", "exit_positions"),     # defined there, called nowhere
         ("services/fyers_client.py", "place_order"),
         ("services/orders.py", "place_order"),
-    ]
+    ]   # (exit_positions is gone; see tests/test_order_path_guard.py for the rest)
 
 
 @pytest.mark.database
