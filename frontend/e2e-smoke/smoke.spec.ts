@@ -485,6 +485,26 @@ test.describe('Unconfirmed orders', () => {
   })
   test.afterAll(() => scenario('normal'))
 
+  test('an unconfirmed close clearly warns that the position has no stop-loss', async ({ page }) => {
+    await page.route('**/api/v1/orders/unresolved', (route) => route.fulfill({
+      status: 200,
+      json: { orders: [{
+        tag: 'CLOSE123',
+        account_id: '11111111-1111-4111-8111-111111111111',
+        symbol: 'NSE:SBIN-EQ',
+        purpose: 'CLOSE',
+        sent_at: new Date().toISOString(),
+        quantity: 10,
+        side: 'SELL',
+        needs_you: true,
+      }] },
+    }))
+    await page.reload()
+    const panel = page.getByRole('region', { name: 'Unconfirmed orders' })
+    await expect(panel).toContainText('SBIN · Close: SELL 10')
+    await expect(panel).toContainText(/NO STOP-LOSS/i)
+  })
+
   test('are shown, and can be resolved once FYERS has been checked', async ({ page }) => {
     const panel = page.getByRole('region', { name: 'Unconfirmed orders' })
     await expect(panel).toContainText('SBIN · Entry: BUY 10')

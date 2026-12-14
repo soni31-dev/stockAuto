@@ -6,10 +6,12 @@ The real order code and FYERS client, against a fake broker.
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import stat
 from sqlalchemy import select, text
 
 from backend.api.routes import paper_trading as pt
@@ -1182,6 +1184,58 @@ class TestResolveButton:
                 "SELECT message FROM order_intents WHERE tag = :t"), {"t": order["tag"]})).scalar()
         assert message == "resolved by admin: never arrived"
 
+    async def test_late_broker_visibility_after_resolve_cannot_allow_another_close(self, world):
+        """A stale empty book at Resolve must not untrack a close that appears later."""
+        broker, client = await TestClose()._open()
+        broker.pending_market = True
+        broker.answers = ["lost_after"]
+        visible_orderbook, visible_tradebook = broker.orderbook, broker.tradebook
+        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
+        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+
+        assert await close(client) is False
+        assert len([o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]) == 1
+        assert (await user_resolves(client, "never_arrived")).status_code == 200
+        protected_once(broker)
+
+        # The old close now appears after Resolve's readable-but-stale lookup.
+        broker.orderbook, broker.tradebook = visible_orderbook, visible_tradebook
+        await recover(client)
+        await close(client)       # e.g. 3:20 square-off retries the open position
+        working = [o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]
+        assert len(working) == 1, f"Resolve allowed another close: {working}"
+
+    async def test_lost_journal_record_cannot_reopen_a_close_slot(self, world, monkeypatch):
+        """A missing fallback file must not let recovery replace an accepted close."""
+        broker, client = await TestClose()._open()
+        broker.pending_market = True
+        broker.answers = ["lost_after"]
+        visible_orderbook, visible_tradebook = broker.orderbook, broker.tradebook
+        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
+        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        store = orders.store
+        attempted, mark = store.attempted, store.mark
+        monkeypatch.setattr(store, "attempted", AsyncMock(side_effect=RuntimeError("db down")))
+        monkeypatch.setattr(store, "mark", AsyncMock(side_effect=RuntimeError("db down")))
+
+        assert await close(client) is False
+        close_intent = next(i for i in await store.unfinished(ACCOUNT_ID, SYMBOL)
+                            if i.purpose == orders.CLOSE)
+        path = orders._journal_file()
+        assert close_intent.tag in path.read_text()
+
+        # File loss between a successful fsync and process restart.
+        monkeypatch.setattr(store, "attempted", attempted)
+        monkeypatch.setattr(store, "mark", mark)
+        monkeypatch.setattr(orders, "_sent", set())
+        path.unlink()
+        await recover(client)
+
+        broker.orderbook, broker.tradebook = visible_orderbook, visible_tradebook
+        await close(client)       # retry after recovery
+        working = [o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]
+        assert len(working) == 1, f"missing journal let recovery send a second close: {working}"
+
 
 @pytest.mark.database
 class TestKillSwitchSweep:
@@ -1323,6 +1377,68 @@ class TestJournal:
         await self._send(order_store, broker)
         assert seen == [True]
 
+    async def test_new_journal_entry_and_directory_are_durable_before_send(
+            self, alerts, order_store, monkeypatch):
+        fsynced = []
+        real_fsync = orders.os.fsync
+
+        def track_fsync(fd):
+            fsynced.append(stat.S_ISDIR(orders.os.fstat(fd).st_mode))
+            return real_fsync(fd)
+
+        monkeypatch.setattr(orders.os, "fsync", track_fsync)
+        broker = FakeBroker()
+        real_send = broker.place_order
+        visible_before_send = []
+
+        def send(data):
+            visible_before_send.append((orders._journaled(), tuple(fsynced)))
+            return real_send(data)
+
+        broker.place_order = send
+        await self._send(order_store, broker)
+        assert visible_before_send and visible_before_send[0][0]
+        assert any(visible_before_send[0][1]), "journal directory entry wasn't fsynced"
+
+    @pytest.mark.parametrize("damage", ["missing", "partial", "invalid_utf8"])
+    async def test_damaged_journal_never_says_an_order_was_not_sent(
+            self, alerts, order_store, monkeypatch, damage):
+        """A torn or lost fallback record must remain a possible broker order."""
+        tag = await orders.prepare(ACCOUNT_ID, MARKET, orders.CLOSE)
+        monkeypatch.setattr(order_store, "attempted", AsyncMock(side_effect=RuntimeError("db down")))
+        monkeypatch.setattr(order_store, "mark", AsyncMock(side_effect=RuntimeError("db down")))
+        broker = FakeBroker("lost_before")
+        await orders.send(client_for(broker), ACCOUNT_ID, MARKET, orders.CLOSE,
+                          tag=tag, prepared=True)
+        assert len(broker.sent) == 1
+
+        # Simulate a process restart: memory cannot supply the missing evidence.
+        monkeypatch.setattr(orders, "_sent", set())
+        path = orders._journal_file()
+        if damage == "missing":
+            path.unlink()
+        elif damage == "partial":
+            path.write_text(tag[:8])
+        else:
+            path.write_bytes(bytes([255]))
+
+        intent = await order_store.get(tag)
+        assert not orders.never_sent(intent)
+
+    async def test_replay_does_not_overwrite_a_record_appended_during_replace(
+            self, alerts, order_store, monkeypatch):
+        """The append-only journal cannot lose an order in its read/replace window."""
+        orders._journal("T1")
+        real_replace = Path.replace
+
+        def append_then_replace(path, target):
+            orders._journal("T2")
+            return real_replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", append_then_replace)
+        await orders.replay_journal()
+        assert "T2" in orders._journaled()
+
     async def test_nowhere_to_record_it_means_not_sent(self, alerts, order_store, monkeypatch):
         monkeypatch.setattr(orders, "_journal", lambda tag: (_ for _ in ()).throw(OSError("disk full")))
         broker = FakeBroker()
@@ -1437,6 +1553,25 @@ class TestOneActiveClose:
                 "SELECT position_id, status FROM order_intents "
                 "WHERE purpose = 'CLOSE' AND position_id IS NOT NULL"))).all()
         assert [tuple(r) for r in rows] == [((await positions())[0].id, orders.FILLED)]
+
+    async def test_loss_quote_and_1520_closes_racing_leave_one_working_order(
+            self, world, monkeypatch):
+        import asyncio
+
+        broker = FakeBroker()
+        client = client_for(broker)
+        await enter(client)
+        broker.pending_market = True
+        monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: {ACCOUNT_ID: client})
+
+        await asyncio.gather(
+            pt.close_live_positions("DAILY_LOSS_LIMIT"),
+            pt.close_live_positions("QUOTE_OUTAGE"),
+            pt._execute_auto_squareoff(),
+        )
+
+        working = [o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]
+        assert len(working) == 1 and working[0]["qty"] == 10
 
 
 @pytest.mark.database
