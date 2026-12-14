@@ -1226,7 +1226,8 @@ class TestResolveButton:
         assert row[:3] == ("RESOLVE", "did not fill", "admin")
         assert "can lag" in row[3]["at_decision"]["note"]
 
-    async def test_late_broker_visibility_after_resolve_cannot_allow_another_close(self, world):
+    async def test_late_broker_visibility_after_resolve_cannot_allow_another_close(
+            self, world, monkeypatch):
         """A stale empty book at Resolve must not untrack a close that appears later."""
         broker, client = await TestClose()._open()
         broker.pending_market = True
@@ -1237,11 +1238,39 @@ class TestResolveButton:
 
         assert await close(client) is False
         assert len([o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]) == 1
+        [old_close] = [i for i in await orders.store.unfinished(ACCOUNT_ID, SYMBOL)
+                       if i.purpose == orders.CLOSE]
+        sent = len(broker.sent)
         assert (await user_resolves(client, "never_arrived")).status_code == 200
-        protected_once(broker)
+        assert len(broker.sent) == sent                # Resolve itself sends nothing
+        [quarantined] = await orders.store.quarantined(ACCOUNT_ID, SYMBOL)
+        assert (quarantined.tag, quarantined.purpose) == (old_close.tag, orders.CLOSE)
+        assert broker.working_stops == []
+        [warning] = (await self._call("GET", "/unprotected", client=client)).json()["positions"]
+        assert "NO STOP-LOSS" in warning["warning"]
+
+        # The unprotected-position Telegram alert repeats every five minutes.
+        clock = [1000.0]
+        monkeypatch.setattr("time.monotonic", lambda: clock[0])
+        world.clear()
+        await order_recovery.alert_unprotected("Test")
+        assert sum("NO STOP-LOSS" in a for a in world) == 1
+        clock[0] += 300
+        await order_recovery.alert_unprotected("Test")
+        assert sum("NO STOP-LOSS" in a for a in world) == 2
 
         # The old close now appears after Resolve's readable-but-stale lookup.
         broker.orderbook, broker.tradebook = visible_orderbook, visible_tradebook
+        [position] = await positions()
+        plan = (await self._call("GET", f"/positions/{position.id}/manual",
+                                 client=client)).json()
+        assert (await self._call(
+            "POST", f"/positions/{position.id}/stop", client=client,
+            confirm=plan["stop_confirm"], quantity=plan["quantity"])).status_code == 409
+        assert (await self._call(
+            "POST", f"/positions/{position.id}/close", client=client,
+            confirm=plan["close_confirm"], quantity=plan["quantity"])).status_code == 409
+        assert len(broker.sent) == sent
         await recover(client)
         await close(client)       # e.g. 3:20 square-off retries the open position
         working = [o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]

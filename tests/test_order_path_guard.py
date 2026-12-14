@@ -136,6 +136,22 @@ def test_the_sdk_is_built_in_one_place():
     assert stray == []
 
 
+def test_guard_rejects_computed_getattr_on_an_sdk_subclass():
+    """Adversarial source: concatenate the method name to evade literal scans."""
+    source = '''
+class RogueModel(FyersModel):
+    def close(self, data):
+        method = "place" + "_order"
+        return getattr(self, method)(data=data)
+'''
+    tree = ast.parse(source)
+    attributes = _uses(tree)
+    constants = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)}
+    violations = bool(attributes or "place_order" in constants
+                      or re.search(r"\bFyersModel\(", source))
+    assert violations, "computed getattr + FyersModel subclass bypassed the guard"
+
+
 def test_send_keeps_its_guards():
     """The single function every new order goes through still does all of it."""
     source = (ROOT / "services/orders.py").read_text()

@@ -339,6 +339,21 @@ class TestManualClose:
                       confirm="CLOSE SIM", quantity=plan["quantity"])
         assert r.status_code == 409 and len(working_closes(broker)) == 1
 
+    async def test_manual_close_does_not_release_quarantined_close_on_stale_absence(self, world):
+        """A cancel acknowledgement plus empty book is not proof it is gone."""
+        broker, client, _ = await lost_close()
+        await user_resolves(client, "not_filled")
+        [p] = [p for p in await positions() if p.status == "OPEN"]
+        plan = (await api("GET", f"/orders/positions/{p.id}/manual", client=client)).json()
+        # Simulate FYERS acknowledging the cancel request while its working order
+        # is still present but omitted from the lagging order book.
+        broker.cancel_order = lambda data: {"s": "ok", "message": "cancel accepted"}
+        sent = len(broker.sent)
+        r = await api("POST", f"/orders/positions/{p.id}/close", client=client,
+                      confirm=plan["close_confirm"], quantity=plan["quantity"])
+        broker.orderbook, broker.tradebook = _
+        assert (r.status_code, len(broker.sent), len(working_closes(broker))) == (409, sent, 1)
+
 
 # --- 3. No stop-loss: banner and Telegram --------------------------------------------
 
@@ -461,6 +476,17 @@ class TestLiveTestOrder:
             ("ENTRY", "FILLED"), ("STOP_LOSS", "CANCELLED"), ("CLOSE", "FILLED")]
         await recover(client)
         assert len(broker.sent) == 3 and await positions() == []
+
+    async def test_close_rejection_after_test_stop_cancel_keeps_position_protected(
+            self, world, every_alert):
+        """The test tool must not leave its one-share buy without a stop."""
+        broker = FakeBroker("ok", "ok", "reject")
+        client = client_for(broker)
+        r = await api("POST", "/orders/live-test", client=client, account_id=ACCOUNT_ID,
+                      symbol=SYMBOL, confirm="BUY 1 SIM")
+        assert r.status_code == 200 and not r.json()["passed"]
+        assert broker.net == {SYMBOL: 1}
+        assert len(broker.working_stops) == 1
 
     @pytest.mark.parametrize("why", ["master", "kill", "viewer", "phrase", "holding"])
     async def test_refused_with_nothing_sent(self, world, every_alert, monkeypatch, why):

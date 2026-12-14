@@ -110,6 +110,26 @@ class TestTrailingStop:
         [p] = await positions()
         assert float(p.sl_price) == 98.0
 
+    async def test_lost_modify_answer_cannot_be_retried_at_a_weaker_price(self, world):
+        broker, client = await self._open()
+        calls = []
+        apply = broker.update_order
+
+        def accepted_then_lost(data):
+            calls.append(data["stopPrice"])
+            result = apply(data)             # FYERS applied 99; its answer was lost
+            if len(calls) == 1:
+                raise TimeoutError("read timed out")
+            return result
+
+        broker.update_order = accepted_then_lost
+        first = await self._trail(client, low=99.0)
+        # The database still says 98, so a later candle proposes 98.50. If the
+        # first modification took effect, that would loosen the live stop at 99.
+        second = await self._trail(client, low=98.5)
+        [stop] = broker.working_stops
+        assert (first, second, calls, stop["stopPrice"]) == (False, False, [99.0], 99.0)
+
     async def test_never_turns_a_working_close_into_a_stop(self, world):
         """sl_order_id can be a close FYERS hasn't finished (the standing exit)."""
         broker, client = await self._open()
