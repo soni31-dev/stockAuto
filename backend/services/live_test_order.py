@@ -1,7 +1,8 @@
 """The LIVE TEST ORDER: one share, the whole order cycle, against real FYERS.
 
 Buy 1 share at market, confirm the fill, place its stop-loss and confirm it
-is working, cancel it and confirm that, sell the share at market and confirm
+is working, tighten it by one tick (orders.modify_stop) and confirm FYERS shows
+the new trigger, cancel it and confirm that, sell the share at market and confirm
 the fill, and check FYERS shows the position flat. Every order goes through
 orders.send, so each one is saved, tagged and journaled before it is sent,
 exactly as a real trade's are.
@@ -16,12 +17,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import asdict
+from decimal import Decimal
 
 from sqlalchemy import select
 
 from backend.core.live_executor import (
     LiveTradeRequest, _build_entry_order, _build_exit_order, _build_sl_order, protect_entry,
 )
+from backend.core.tick_size import tick_for
 from backend.database import get_async_session
 from backend.models.position import Position
 from backend.services import orders
@@ -151,6 +154,32 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
         return bought, price, None
     sl_id = found["id"]
 
+    # Tighten it by one tick, through the only code that may (orders.modify_stop),
+    # and confirm FYERS shows the new trigger. If that fails the original stop
+    # stays, and the failure is reported; the cycle goes on with it.
+    trigger = sl_payload["stopPrice"]
+    tighter_by_a_tick = float(Decimal(str(trigger)) + tick_for(symbol, price))
+    change = await orders.modify_stop(client, account_id, sl_id, tighter_by_a_tick)
+    shown = None
+    if change.success:
+        for _ in range(POLLS):
+            shown = orders.shown_trigger(client, sl_id)
+            if isinstance(shown, float) and abs(shown - tighter_by_a_tick) < 1e-6:
+                break
+            await asyncio.sleep(POLL_SECONDS)
+    tightened = change.success and isinstance(shown, float) and abs(
+        shown - tighter_by_a_tick) < 1e-6
+    step("stop-loss tightened by one tick", tightened, order_id=sl_id, was=trigger,
+         wanted=tighter_by_a_tick, fyers_shows=shown if isinstance(shown, float) else None,
+         message=("FYERS shows the new trigger" if tightened else
+                  f"the change failed ({change.message}); the original stop-loss "
+                  f"({trigger}) is kept" if not change.success else
+                  f"FYERS shows {shown!r}, not {tighter_by_a_tick}"))
+    if tightened:
+        trigger = tighter_by_a_tick
+    elif change.unknown and isinstance(shown, float):
+        trigger = max(trigger, shown)       # whatever FYERS shows is what it has
+
     # Its stop-loss goes first, and only on FYERS' word: cancelled, or filled
     # while the cancel was on its way (then the share is sold already).
     ended = await orders.cancel_and_confirm(client, account_id, sl_id,
@@ -174,7 +203,7 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
     async def stop_back(why: str):
         """FYERS explicitly rejected the sell: the share gets its stop back."""
         sl_back = await restore_stop_after_rejection(
-            client, account_id, symbol, "LONG", sl_payload["stopPrice"], cap=1,
+            client, account_id, symbol, "LONG", trigger, cap=1,
             parent=entry_tag, why=f"LIVE TEST ORDER: {why}")
         step("stop-loss put back", sl_back is not None, order_id=sl_back)
         return bought, price, sl_back

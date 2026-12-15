@@ -21,7 +21,8 @@ from backend.services import orders
 from backend.services.account_auth_manager import get_account_auth_manager
 from backend.services.order_recovery import (
     broker_positions, fyers_snapshot, live_stop_ids, log_decision, no_stop_text,
-    resolve_by_user, unprotected_positions,
+    resolve_by_user, unprotected_positions, manual_stops, never_arrived_problems,
+    LOST_ORDER_WARNING, lost_order_phrase,
 )
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,9 @@ async def resolve(tag: str, body: ResolveRequest, username: str = Depends(requir
 class ManualOrder(BaseModel):
     confirm: str            # "CLOSE SBIN" / "STOP SBIN"
     quantity: int           # what the preview showed; must still be what FYERS has
+    # Only for a stop-loss beside an order resolved as "never arrived": the
+    # second confirmation, with its warning (see never_arrived_problems).
+    lost_order_confirm: str | None = None
 
 
 async def _live_position(position_id: int) -> Position:
@@ -160,6 +164,16 @@ async def manual_preview(position_id: int, username: str = Depends(require_admin
         "close_confirm": f"CLOSE {short(position.symbol)}",
         "stop_confirm": f"STOP {short(position.symbol)}",
         "released_if_confirmed": [i.tag for i in quarantined],
+        # An order resolved as never arrived, with no FYERS id and not in its book:
+        # a stop-loss (never a close) may go beside it, on five conditions.
+        "lost_orders": [{"tag": i.tag, "purpose": i.purpose, "sent_at": i.created_at.isoformat(),
+                         "wait_minutes_left": max(0.0, round(
+                             (get_settings().never_arrived_wait_minutes * 60 - i.age) / 60, 1))}
+                        for i in quarantined if not i.order_id],
+        "lost_order_warning": LOST_ORDER_WARNING,
+        "lost_order_confirm": lost_order_phrase(position.symbol),
+        "manual_stops": await manual_stops(client, position.account_id, position.symbol,
+                                           position.direction) if client is not None else None,
         "fyers": fyers_snapshot(client, position.symbol),
     }
 
@@ -192,8 +206,15 @@ async def _manual(position_id: int, body: ManualOrder, username: str, action: st
                 f"{len(busy)} exit order(s) for {short(symbol)} aren't finished: resolve them"))
         if word == "STOP" and position.sl_order_id:
             raise HTTPException(status_code=409, detail="It has a stop-loss already")
+        if word == "STOP":
+            mine = await manual_stops(client, account_id, symbol, position.direction)
+            if mine:
+                raise HTTPException(status_code=409, detail=(
+                    f"FYERS shows a stop-loss for {short(symbol)} that you placed yourself "
+                    f"({mine[0]['id']}): this app doesn't touch it, and won't place another"))
         shown = fyers_snapshot(client, symbol)
         quarantined = await orders.store.quarantined(account_id, symbol)
+        lost = []       # resolved as never arrived: FYERS never listed them
         for q in quarantined:
             # A held close is replaced only once FYERS POSITIVELY shows it
             # cancelled or rejected: cancelled first if need be, and confirmed.
@@ -211,6 +232,13 @@ async def _manual(position_id: int, body: ManualOrder, username: str, action: st
                 ended = await orders.cancel_and_confirm(
                     client, account_id, order_id,
                     f"manual {word.lower()} by {username}: its held close {q.tag} goes first")
+            elif found == orders.ABSENT and word == "STOP":
+                lost.append(q)      # a stop-loss only, and only on five conditions
+                continue
+            elif found == orders.UNREADABLE:
+                raise HTTPException(status_code=409, detail=(
+                    f"FYERS' order book can't be read, so order {q.tag}, resolved as not "
+                    f"filled, can't be ruled out: nothing is sent"))
             else:
                 raise HTTPException(status_code=409, detail=(
                     f"Order {q.tag}, resolved as not filled, isn't in FYERS' order book and "
@@ -226,14 +254,28 @@ async def _manual(position_id: int, body: ManualOrder, username: str, action: st
                 raise HTTPException(status_code=409, detail=(
                     f"FYERS shows order {q.tag}, resolved as not filled, filled "
                     f"{ended['filled']}: check the position in FYERS first"))
+        if lost:
+            problem = never_arrived_problems(client, position, lost, body.lost_order_confirm)
+            if problem:
+                raise HTTPException(status_code=409, detail=problem)
         for q in quarantined:
+            if q in lost:
+                continue
             # FYERS has shown each of them ended.
             await orders.store.release(q.tag, f"FYERS shows it ended; released by {username} "
                                               f"for a manual {word.lower()}", session)
+        for q in lost:
+            # No close slot held any more (or a stop-loss couldn't be placed), but
+            # the order is watched for good: see order_recovery._watch_lost.
+            await orders.store.accept_lost(q.tag, session)
         await log_decision(session, action, f"{word.lower()} {plan['quantity']}", username,
                            shown, account_id=account_id, symbol=symbol,
                            detail={"position_id": position.id, "quantity": plan["quantity"],
-                                   "released": [q.tag for q in quarantined]})
+                                   "released": [q.tag for q in quarantined if q not in lost],
+                                   "never_arrived": [q.tag for q in lost],
+                                   "never_arrived_confirmed": bool(lost) and (
+                                       body.lost_order_confirm), "warning": (
+                                       LOST_ORDER_WARNING if lost else None)})
         await session.commit()
 
         if word == "CLOSE":
@@ -241,7 +283,10 @@ async def _manual(position_id: int, body: ManualOrder, username: str, action: st
                                                 session)
             await session.commit()
             return {"closed": closed, "status": position.status}
-        await _replace_protective_sl(client, position)
+        await _replace_protective_sl(client, position, quantity=plan["quantity"])
+        if lost and not position.sl_order_id:
+            for q in lost:      # no stop-loss went out: back to holding its slot
+                await orders.store.reinstate_lost(q.tag, session)
         await session.commit()
         return {"stop_loss_order_id": position.sl_order_id}
 

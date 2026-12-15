@@ -179,3 +179,31 @@ answer blocks further changes until FYERS shows the trigger, which our record
 is then synced to (`_trail_live_stop` `paper_trading.py:1047`). A new trigger
 must be tighter than the recorded one, every attempted one and FYERS' shown
 one. Tests: `tests/test_review7_rules.py`.
+
+## 7. REVIEW_8: "never arrived" stops, stops placed by hand, the live test's modify
+
+**A stop-loss beside an order resolved as "never arrived".** Such an order has no
+FYERS id and isn't in FYERS' books, so Rule 1 can't confirm it gone. `_manual`
+(`api/routes/orders.py`) lets a STOP (never a CLOSE) go beside it only when
+`order_recovery.never_arrived_problems` finds all of: (1) the user resolved it;
+(2) `NEVER_ARRIVED_WAIT_MINUTES` (default 5) since it was sent; (3) a fresh FYERS
+read shows the whole position held and no working order of any kind in the
+symbol; (4) the second typed confirmation (`BOTH COULD FILL <SYMBOL>`, warning
+"If the lost order turns up later, both could fill."); (5) the stop-loss goes
+for exactly the held quantity, through `orders.send`. Else 409 with the reason.
+The order then stops holding the close slot but is watched for good
+(`order_intents.lost_watch`, migration 057): `_watch_lost` raises a CRITICAL
+alert if it ever appears, and cancels the new stop through `cancel_and_confirm`
+if both are working. Tests: `tests/test_review8_never_arrived.py`.
+
+**A stop the user placed by hand in FYERS** (working, a stop type, the exit side,
+for all of the position, not tagged by this app: `order_recovery.manual_stops`)
+clears the red banner, shows as "SL live at FYERS (placed manually)"
+(`stop_loss_manual`) and is never modified or cancelled. While it works the app
+sends no close (a close beside it could sell twice: CRITICAL alert instead), no
+second stop, and no stop put back after a rejection.
+
+**The live test order** tightens its stop by one tick through
+`orders.modify_stop` and confirms FYERS shows the new trigger
+(`live_test_order._cycle`); if that fails the original stop is kept, the failure
+is reported, and the cycle goes on.

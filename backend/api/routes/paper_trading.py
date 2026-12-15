@@ -1238,6 +1238,15 @@ async def _close_live(
         "offlineOrder": False,
     }
     if net:
+        # A stop-loss the user placed by hand is theirs: never modified or
+        # cancelled here, so a close beside it could sell twice.
+        from backend.services.order_recovery import manual_stops
+        by_hand = await manual_stops(fyers_client, account_id, symbol, position.direction)
+        if by_hand:
+            return await refuse(
+                f"a stop-loss you placed yourself in FYERS ({by_hand[0]['id']}) is working. "
+                f"This app never modifies or cancels it, and a close beside it could sell "
+                f"twice: cancel it in FYERS, or close the position there")
         try:
             close_tag = await orders.prepare(
                 account_id, payload, orders.CLOSE, position_id=getattr(position, "id", None))

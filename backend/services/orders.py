@@ -459,6 +459,9 @@ class Intent:
     # Cancelled, and FYERS hasn't shown it ended: it may still fill. (Its
     # status can't go back to UNKNOWN; this flag makes it count as in doubt.)
     cancel_unconfirmed: bool = False
+    # Resolved as "never arrived" and a stop-loss placed on that word: it no
+    # longer holds the close slot, but is looked for at FYERS for good.
+    lost_watch: bool = False
 
     @property
     def in_doubt(self) -> bool:
@@ -486,7 +489,7 @@ class IntentStore:
                 "order_id, created_at, payload, position_id, quarantined, "
                 "trigger_price::float AS trigger_price, "
                 "trigger_attempted::float AS trigger_attempted, trigger_unknown, "
-                "cancel_unconfirmed")
+                "cancel_unconfirmed, lost_watch")
     # Today's only: day orders don't outlive the day, nor does the order book.
     _TODAY = "created_at >= :midnight"
     # A stop-loss that is ACCEPTED is doing its job; anything else unfinished
@@ -651,6 +654,40 @@ class IntentStore:
 
     async def quarantined(self, account_id=None, symbol=None) -> list[Intent]:
         return await self._select("quarantined", account_id, symbol)
+
+    async def accept_lost(self, tag, session=None) -> None:
+        """The user's "never arrived" was accepted (see never_arrived_problems):
+        it gives up its close slot, and is watched for good."""
+        await self._set_lost(tag, True, session)
+
+    async def reinstate_lost(self, tag, session=None) -> None:
+        """The stop-loss placed on that word failed: back to quarantine."""
+        await self._set_lost(tag, False, session)
+
+    async def _set_lost(self, tag, accepted: bool, session) -> None:
+        sql = text("UPDATE order_intents SET quarantined = :q, lost_watch = :w, "
+                   "updated_at = NOW() WHERE tag = :t")
+        params = {"t": tag, "q": not accepted, "w": accepted}
+        if session is not None:
+            await session.execute(sql, params)
+            return
+        async with self._session() as s:
+            await s.execute(sql, params)
+            await s.commit()
+
+    async def lost_watched(self, account_id=None, symbol=None) -> list[Intent]:
+        """Every one, of any day: they are looked for for good."""
+        sql = f"SELECT {self._COLUMNS} FROM order_intents WHERE lost_watch"
+        params: dict = {}
+        if account_id is not None:
+            sql += " AND account_id = :a"
+            params["a"] = str(account_id)
+        if symbol is not None:
+            sql += " AND symbol = :s"
+            params["s"] = symbol
+        async with get_async_session() as s:
+            rows = (await s.execute(text(sql + " ORDER BY created_at"), params)).mappings().all()
+        return [Intent(**r) for r in rows]
 
     async def expired(self) -> list[Intent]:
         """Unfinished or quarantined orders from earlier days."""
@@ -1325,6 +1362,9 @@ def _shown_trigger(client, order_id) -> float | str | None:
     except Exception as exc:
         logger.warning("Order book unreadable: %s", exc)
     return None
+
+
+shown_trigger = _shown_trigger     # for the live test order: read-only
 
 
 def order_by_id(client, order_id, quantity: int | None = None) -> dict | str:

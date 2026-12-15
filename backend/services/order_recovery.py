@@ -18,6 +18,8 @@ What can't be found for ORDER_RECONCILE_SECONDS is left for the user.
 from __future__ import annotations
 
 import logging
+import math
+import re
 from dataclasses import fields
 
 from sqlalchemy import select
@@ -116,6 +118,13 @@ async def resolve_orders(clients: dict, context: str) -> None:
                 await _watch_quarantined(intent, client, context)
             except Exception as exc:
                 logger.error("Checking quarantined order %s failed: %s", intent.tag, exc)
+    for intent in await orders.store.lost_watched():
+        client = clients.get(intent.account_id)
+        if client is not None:
+            try:
+                await _watch_lost(intent, client, context)
+            except Exception as exc:
+                logger.error("Watching lost order %s failed: %s", intent.tag, exc)
     try:
         await alert_unprotected(context)
     except Exception as exc:
@@ -186,8 +195,9 @@ async def unprotected_positions() -> list[dict]:
         rows = (await session.execute(select(Position).where(
             Position.status == "OPEN"))).scalars().all()
     stops = await live_stop_ids(rows)
+    manual = await manual_stop_ids([p for p in rows if stops[p.id] is None])
     out = []
-    for p in (p for p in rows if stops[p.id] is None):
+    for p in (p for p in rows if stops[p.id] is None and manual.get(p.id) is None):
         # Waiting for the user's Resolve. (A quarantined one was resolved.)
         waiting = [i for i in await orders.store.unfinished(p.account_id, p.symbol)
                    if i.status in (orders.CREATED, orders.SENDING, orders.UNKNOWN)]
@@ -324,6 +334,8 @@ async def _restore_stop(client, position, net) -> None:
             return      # there may be one already, or a close that would sell twice
     if await orders.store.quarantined(position.account_id, position.symbol):
         return          # one that "did not fill" may still be working
+    if await manual_stops(client, position.account_id, position.symbol, position.direction):
+        return          # one the user placed by hand (or the book is unreadable): not touched
     await _replace_protective_sl(client, position)
 
 
@@ -348,6 +360,9 @@ async def restore_stop_after_rejection(client, account_id, symbol: str, directio
                 f"unprotected:{account_id}:{symbol}",
                 f"{symbol} (account {account_id}) may have NO STOP-LOSS at the broker: "
                 f"{why}, and FYERS' positions can't be read to put one back. Check FYERS now.")
+        return None
+    if await manual_stops(client, account_id, symbol, direction):
+        logger.warning("%s: not putting a stop-loss back: the user's own is working", symbol)
         return None
     quantity = abs(held) if cap is None else min(abs(held), int(cap))
     payload = {
@@ -520,6 +535,200 @@ async def _resolve_entry(intent, client, context: str) -> None:
                if not result.success else
                "it is now being managed, and has a stop-loss." if result.sl_order_id else
                "it is now being managed, but its STOP-LOSS IS UNCONFIRMED. Check FYERS now."))
+
+
+# --- A stop placed by hand in the FYERS app ----------------------------------
+
+_OUR_TAG = re.compile(r"SA[0-9a-f]{24}")
+
+
+def is_ours(row: dict) -> bool:
+    """Placed by this app: FYERS stores our tag as "1:<tag>". Anything else
+    ("2:Untagged", or no tag) was placed by hand."""
+    return _OUR_TAG.fullmatch(str(row.get("orderTag") or "").split(":", 1)[-1]) is not None
+
+
+def _client_for(account_id):
+    from backend.services.account_auth_manager import get_account_auth_manager
+    client = get_account_auth_manager()._managers.get(str(account_id))
+    return client if client is not None and getattr(client, "_fyers_model", None) else None
+
+
+async def _known_order_ids(account_id, symbol: str) -> set[str]:
+    """Order ids our own records know: any order we sent, and any position's
+    standing exit. Whatever else is working in the symbol isn't ours."""
+    from sqlalchemy import text
+    async with get_async_session() as session:
+        known = {str(r[0]) for r in await session.execute(text(
+            "SELECT order_id FROM order_intents WHERE account_id = :a AND symbol = :s "
+            "AND order_id IS NOT NULL"), {"a": str(account_id), "s": symbol})}
+        known |= {str(r[0]) for r in await session.execute(
+            select(Position.sl_order_id).where(
+                Position.account_id == account_id, Position.symbol == symbol,
+                Position.sl_order_id.isnot(None)))}
+    return known
+
+
+async def manual_stops(client, account_id, symbol: str, direction: str) -> list[dict] | None:
+    """Working stop-loss orders in this symbol that this app did NOT place and
+    that would sell a long (buy a short): not tagged as ours, and not an order
+    our records know. None if the order book can't be read.
+
+    This app never modifies or cancels one: it is the user's.
+    """
+    try:
+        book = client._fyers_model.orderbook()
+    except Exception as exc:
+        logger.warning("Order book unreadable looking for manual stops: %s", exc)
+        return None
+    if not isinstance(book, dict) or book.get("s") != "ok":
+        return None
+    side = -1 if direction.upper() == "LONG" else 1
+    candidates = [o for o in book.get("orderBook") or []
+                  if o.get("symbol") == symbol and o.get("status") in orders.ORDER_LIVE
+                  and int(o.get("type") or 0) in (3, 4) and int(o.get("side") or 0) == side
+                  and not is_ours(o)]
+    if not candidates:
+        return []
+    try:
+        known = await _known_order_ids(account_id, symbol)
+    except Exception as exc:
+        logger.warning("Manual stop check for %s: our records unreadable: %s", symbol, exc)
+        return None
+    return [{"id": str(o.get("id")), "quantity": int(o.get("qty") or 0),
+             "trigger": float(o.get("stopPrice") or 0)}
+            for o in candidates if str(o.get("id")) not in known]
+
+
+async def manual_stop_ids(positions, clients: dict | None = None) -> dict[int, str | None]:
+    """Position id -> the id of the stop the user placed by hand at FYERS for all
+    of it, else None. Anything unreadable is None: better a false alarm."""
+    out: dict[int, str | None] = {}
+    for p in positions:
+        out[p.id] = None
+        try:
+            client = (clients or {}).get(str(p.account_id)) if clients else _client_for(p.account_id)
+            if client is None:
+                continue
+            found = await manual_stops(client, p.account_id, p.symbol, p.direction)
+            whole = [m for m in found or [] if m["quantity"] == p.quantity]
+            if len(whole) == 1 and len(found) == 1:
+                out[p.id] = whole[0]["id"]
+        except Exception as exc:
+            logger.warning("Manual stop check for %s failed: %s", p.symbol, exc)
+    return out
+
+
+# --- "Never arrived": a stop-loss beside an order that may yet turn up ----------
+
+LOST_ORDER_WARNING = "If the lost order turns up later, both could fill."
+
+
+def lost_order_phrase(symbol: str) -> str:
+    return f"BOTH COULD FILL {symbol.replace('NSE:', '').replace('-EQ', '')}"
+
+
+def never_arrived_problems(client, position, lost: list, typed: str | None) -> str | None:
+    """Why a stop-loss may NOT be placed on the user's word that ``lost`` orders
+    never arrived; None if all five conditions hold.
+
+    1. the user resolved each as "never arrived" (that is what ``lost`` are);
+    2. NEVER_ARRIVED_WAIT_MINUTES have passed since each was sent;
+    3. FYERS now positively shows the whole position held and no working order
+       of any kind in the symbol;
+    4. the user typed the second confirmation, warning included;
+    5. (the order is a stop-loss, for what FYERS shows held: the caller's)
+    """
+    short = position.symbol.replace("NSE:", "").replace("-EQ", "")
+    wait = get_settings().never_arrived_wait_minutes * 60
+    for q in lost:
+        if q.age < wait:
+            more = max(1, math.ceil((wait - q.age) / 60))
+            return (f"order {q.tag} ({q.purpose}) was sent only {int(q.age // 60)} min ago: "
+                    f"wait {more} more minute{'s' if more != 1 else ''} before it can be "
+                    f"treated as never arrived")
+    try:
+        book = client._fyers_model.orderbook()
+    except Exception as exc:
+        return f"FYERS' order book can't be read ({exc})"
+    if not isinstance(book, dict) or book.get("s") != "ok":
+        return "FYERS' order book can't be read"
+    working = [o for o in book.get("orderBook") or []
+               if o.get("symbol") == position.symbol and o.get("status") in orders.ORDER_LIVE]
+    if working:
+        return (f"FYERS shows a working order for {short} ({working[0].get('id')}): "
+                f"nothing is placed beside it")
+    held = broker_positions(client)
+    sign = 1 if position.direction == "LONG" else -1
+    shown = None if held is None else held.get(position.symbol)
+    if shown is None:
+        return "FYERS' positions can't be read"
+    if shown * sign <= 0 or abs(shown) != position.quantity:
+        return (f"FYERS shows {shown} in {short}, not the full {position.direction} "
+                f"{position.quantity} expected")
+    if typed != lost_order_phrase(position.symbol):
+        return (f"{LOST_ORDER_WARNING} To place the stop-loss anyway, type "
+                f"'{lost_order_phrase(position.symbol)}'")
+    return None
+
+
+async def _watch_lost(intent, client, context: str) -> None:
+    """An order resolved as "never arrived" is still looked for. If it EVER shows
+    up: CRITICAL alert; and if it and the stop-loss placed beside it are both
+    working, that stop-loss is cancelled (only on FYERS' word that it ended)."""
+    from backend.api.routes.paper_trading import (
+        _broker_net_qty, _close_live_position, _position_lock)
+    found = orders.find(client, intent.tag)
+    if not isinstance(found, dict):
+        return
+    state = ("filled" if found["filled"] else
+             "working" if found["status"] in orders.ORDER_LIVE else "ended")
+    await send_critical_alert(
+        f"lost-order-turned-up:{intent.tag}",
+        f"CRITICAL: the {intent.purpose} order for {intent.symbol} (account "
+        f"{intent.account_id}) that was resolved as NEVER ARRIVED is at FYERS after all "
+        f"({state}). Tag {intent.tag}, order {found['id']}. A stop-loss was placed beside "
+        f"it on your word; check {intent.symbol} in FYERS now.")
+    if state == "ended":
+        return
+    async with _position_lock, get_async_session() as session:
+        await orders.store.mark(intent.tag, orders.RESOLVED, found["id"], session=session)
+        position = await _open_position(session, intent)
+        if position is None:
+            await session.commit()
+            return
+        stop_id = position.sl_order_id
+        if stop_id and stop_id != found["id"]:
+            why = f"{context}: order {intent.tag} turned up after it was resolved as never arrived"
+            ended = await orders.cancel_and_confirm(
+                client, intent.account_id, stop_id, why, quantity=position.quantity)
+            if ended is None:
+                await orders.store.cancel_unconfirmed(intent.account_id, stop_id, True, session)
+                await send_critical_alert(
+                    f"lost-order-stop:{intent.tag}",
+                    f"CRITICAL: {intent.symbol} has TWO exit orders ({found['id']} and "
+                    f"{stop_id}) and FYERS doesn't confirm {stop_id} cancelled. Check FYERS now.")
+            else:
+                await orders.store.finish_order(
+                    intent.account_id, stop_id,
+                    orders.FILLED if ended["filled"] else orders.CANCELLED, session)
+                position.sl_order_id = None
+                if ended["filled"] and found["status"] in orders.ORDER_LIVE:
+                    # The stop-loss filled, so the late order would open the other
+                    # side: it is ours, and goes too.
+                    await orders.cancel_and_confirm(client, intent.account_id, found["id"],
+                                                    f"{why}: its stop-loss already filled")
+        if state == "working":
+            if position.sl_order_id is None and intent.purpose == orders.STOP_LOSS:
+                position.sl_order_id = found["id"]      # it is the stop-loss after all
+            await session.commit()
+            return
+        net = _broker_net_qty(client, intent.symbol)
+        await session.commit()
+        if net == 0:
+            await _close_live_position(client, position, "RECOVERED", found["price"] or None,
+                                       session)
+            await session.commit()
 
 
 # --- The user resolves one ----------------------------------------------------

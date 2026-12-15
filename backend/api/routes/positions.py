@@ -49,6 +49,9 @@ class PositionResponse(BaseModel):
     # sl_price above is only the planned price.
     stop_loss_live: bool = False
     stop_loss_order_id: str | None = None
+    # A stop-loss the user placed by hand in the FYERS app: working, not ours,
+    # never touched by this app (see order_recovery.manual_stops).
+    stop_loss_manual: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -99,6 +102,16 @@ async def _live_stops(positions) -> dict[int, str | None]:
         return {p.id: None for p in positions}
 
 
+async def _manual_stops(positions, stops) -> dict[int, str | None]:
+    """The stop-loss placed by hand at FYERS, for each position without one of ours."""
+    from backend.services.order_recovery import manual_stop_ids
+    try:
+        return await manual_stop_ids([p for p in positions if stops[p.id] is None])
+    except Exception as exc:
+        logger.error("Manual stop-losses unreadable: %s", exc)
+        return {}
+
+
 def _position_to_dict(p: Position, live_stop: str | None = None) -> dict:
     """Convert a Position ORM object to a dict for JSON serialization."""
     return {
@@ -136,11 +149,13 @@ async def get_positions(
     )
     db_positions = result.scalars().all()
     stops = await _live_stops(db_positions)
+    manual = await _manual_stops(db_positions, stops)
     recorded = [f for f in PositionResponse.model_fields
-                if f not in ("stop_loss_live", "stop_loss_order_id")]
+                if f not in ("stop_loss_live", "stop_loss_order_id", "stop_loss_manual")]
     all_positions = [PositionResponse.model_validate({
         **{f: getattr(p, f, None) for f in recorded},
         "stop_loss_live": stops[p.id] is not None, "stop_loss_order_id": stops[p.id],
+        "stop_loss_manual": manual.get(p.id) is not None,
     }) for p in db_positions]
 
     # FYERS positions we have no record of (ours are listed above already).

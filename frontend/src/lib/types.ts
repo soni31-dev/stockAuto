@@ -69,6 +69,9 @@ export interface Position {
   // or UNKNOWN. sl_price is only the planned price.
   stop_loss_live: boolean
   stop_loss_order_id: string | null
+  // A stop-loss you placed yourself in the FYERS app: working, and never
+  // modified or cancelled by this app.
+  stop_loss_manual?: boolean
 }
 
 export interface PositionListResponse {

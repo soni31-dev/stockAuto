@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     # After cancelling an order that something is to replace (a stop-loss
     # before a close): how long to wait for FYERS to show it ended.
     order_cancel_confirm_seconds: float = Field(default=10.0, ge=0, le=60)
+    # An order the user resolved as "never arrived" may be replaced by a stop-loss
+    # only this long after it was sent (FYERS' books lag by seconds, not minutes).
+    never_arrived_wait_minutes: float = Field(default=5.0, ge=0, le=240)
     # Every order is noted here before it is sent (see services/orders.py).
     order_journal_file: str = "var/order_journal.txt"
     # The server's master switch for live trading. Off, no new live position
