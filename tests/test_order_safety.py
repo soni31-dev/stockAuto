@@ -773,8 +773,13 @@ class TestClose:
         broker, client = await self._open("lost_after")
         broker.pending_market = True
         books = broker.orderbook, broker.tradebook
-        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
-        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        # Keep the existing stop visible so its cancellation can be confirmed;
+        # only the newly submitted close is hidden by the lagging books.
+        visible_ids = {str(row["id"]) for row in broker.orderbook()["orderBook"]}
+        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": [
+            row for row in books[0](data)["orderBook"] if str(row["id"]) in visible_ids]}
+        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": [
+            row for row in books[1](data)["tradeBook"] if str(row["orderNumber"]) in visible_ids]}
         assert await close(client) is False
         for _ in range(3):
             await recover(client)
@@ -1233,8 +1238,15 @@ class TestResolveButton:
         broker.pending_market = True
         broker.answers = ["lost_after"]
         visible_orderbook, visible_tradebook = broker.orderbook, broker.tradebook
-        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
-        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        # Show the original entry and its cancelled stop; hide only the close
+        # that appears after this snapshot, simulating broker-book lag.
+        visible_ids = {str(row["id"]) for row in visible_orderbook()["orderBook"]}
+        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": [
+            row for row in visible_orderbook(data)["orderBook"]
+            if str(row["id"]) in visible_ids]}
+        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": [
+            row for row in visible_tradebook(data)["tradeBook"]
+            if str(row["orderNumber"]) in visible_ids]}
 
         assert await close(client) is False
         assert len([o for o in broker.of_type(2) if o["status"] in orders.ORDER_LIVE]) == 1
@@ -1282,8 +1294,15 @@ class TestResolveButton:
         broker.pending_market = True
         broker.answers = ["lost_after"]
         visible_orderbook, visible_tradebook = broker.orderbook, broker.tradebook
-        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
-        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        # The standing stop must be confirmed cancelled before the close is
+        # sent; make only that later close invisible to the lagging book.
+        visible_ids = {str(row["id"]) for row in visible_orderbook()["orderBook"]}
+        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": [
+            row for row in visible_orderbook(data)["orderBook"]
+            if str(row["id"]) in visible_ids]}
+        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": [
+            row for row in visible_tradebook(data)["tradeBook"]
+            if str(row["orderNumber"]) in visible_ids]}
         store = orders.store
         attempted, mark = store.attempted, store.mark
         monkeypatch.setattr(store, "attempted", AsyncMock(side_effect=RuntimeError("db down")))

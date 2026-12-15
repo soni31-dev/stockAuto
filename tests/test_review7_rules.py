@@ -143,6 +143,47 @@ class TestStopBeforeClose:
             await pt.close_live_positions(reason)
         assert closes(broker) == [] and broker.net == {SYMBOL: 10}
 
+    async def test_review8_stop_filled_during_cancel_is_not_replaced(self, world):
+        broker, client, stop = await opened()
+
+        def fills_during_cancel(data):
+            stop.update(status=2, filledQty=10, tradedPrice=97.9)
+            broker._fill(stop)
+            return {"s": "ok", "message": "cancel accepted"}
+
+        broker.cancel_order = fills_during_cancel
+        assert await close(client) is True
+        assert closes(broker) == []
+        assert broker.net == {SYMBOL: 0}
+
+    async def test_review8_partial_stop_fill_closes_only_broker_remainder(self, world):
+        broker, client, stop = await opened()
+
+        def partially_fills_then_cancels(data):
+            stop.update(status=1, filledQty=4, tradedPrice=97.9)
+            broker.net[SYMBOL] -= 4
+            return {"s": "ok", "message": "cancel accepted"}
+
+        broker.cancel_order = partially_fills_then_cancels
+        assert await close(client) is True
+        assert [order["qty"] for order in closes(broker)] == [6]
+        assert broker.net == {SYMBOL: 0}
+
+    async def test_review8_unconfirmed_stop_cancel_is_unknown_and_alerted(
+            self, world, monkeypatch):
+        broker, client, stop = await opened()
+        broker.cancel_order = lambda data: {"s": "ok", "message": "cancel accepted"}
+        monkeypatch.setattr(get_settings(), "order_cancel_confirm_seconds", 0)
+
+        assert await close(client) is False
+        assert closes(broker) == [] and broker.net == {SYMBOL: 10}
+        intent = await orders.store.by_order_id(ACCOUNT_ID, stop["id"])
+        assert intent is not None and intent.in_doubt and intent.cancel_unconfirmed
+        [banner] = (await api("GET", "/orders/unprotected")).json()["positions"]
+        assert "NO STOP-LOSS" in banner["warning"]
+        await order_recovery.alert_unprotected("Review 8 cancel confirmation")
+        assert any("NO STOP-LOSS" in alert for alert in world)
+
 
 class TestHeldCloseReplaced:
     """Manual close/stop with a close the user resolved as "did not fill"."""

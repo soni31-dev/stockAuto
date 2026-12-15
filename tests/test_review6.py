@@ -50,8 +50,13 @@ async def lost_close():
     broker.pending_market = True
     broker.answers = ["lost_after"]
     books = broker.orderbook, broker.tradebook
-    broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
-    broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+    # The stop must first be visible as cancelled during close's confirmation
+    # poll. Then let the books lag only the newly submitted close.
+    visible_ids = {str(row["id"]) for row in broker.orderbook()["orderBook"]}
+    broker.orderbook = lambda data=None: {"s": "ok", "orderBook": [
+        row for row in books[0](data)["orderBook"] if str(row["id"]) in visible_ids]}
+    broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": [
+        row for row in books[1](data)["tradeBook"] if str(row["orderNumber"]) in visible_ids]}
     assert await close(client) is False
     return broker, client, books
 
