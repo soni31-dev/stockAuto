@@ -148,7 +148,9 @@ def test_reimporting_or_reloading_the_sdk_comes_sealed(network):
         with pytest.raises(OrderPathViolation):
             fresh.FyersModel(client_id="X", token="Y", log_path="")
     finally:
+        import fyers_apiv3      # the package's attribute too, or later imports get the copy
         sys.modules["fyers_apiv3.fyersModel"] = saved
+        fyers_apiv3.fyersModel = saved
     orders.verify_sealed()
     assert order_calls(network) == []
 
