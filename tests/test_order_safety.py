@@ -277,7 +277,7 @@ async def user_resolves(client, outcome):
                                  json={"outcome": outcome, "confirm": "I CHECKED FYERS"})
 
 
-async def admin_places_stop(client):
+async def admin_places_stop(client, *, lost_order_confirm=None):
     """Resolve sends nothing: the admin's own button, previewed then confirmed."""
     from httpx import ASGITransport, AsyncClient
     from unittest.mock import patch
@@ -290,9 +290,39 @@ async def admin_places_stop(client):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as ac:
             plan = (await ac.get(f"/api/v1/orders/positions/{p.id}/manual",
                                  headers=headers)).json()
+            body = {"confirm": plan["stop_confirm"], "quantity": plan["quantity"]}
+            if lost_order_confirm is not None:
+                body["lost_order_confirm"] = lost_order_confirm
             return await ac.post(f"/api/v1/orders/positions/{p.id}/stop", headers=headers,
-                                 json={"confirm": plan["stop_confirm"],
-                                       "quantity": plan["quantity"]})
+                                 json=body)
+
+
+async def assert_manual_stop_requires_wait_and_clean_book(client, broker, quantity=10):
+    """A resolved lost send needs delay, a fresh empty book and both phrases."""
+    phrase = order_recovery.lost_order_phrase(SYMBOL)
+    initial_sends = len(broker.sent)
+
+    # Even a fully typed second confirmation cannot waive the configured wait.
+    too_early = await admin_places_stop(client, lost_order_confirm=phrase)
+    assert too_early.status_code == 409 and len(broker.sent) == initial_sends
+
+    # The entire symbol book must be clear of every working order.
+    foreign = broker._accept({"symbol": SYMBOL, "qty": 1, "side": 1,
+                              "type": 1, "stopPrice": 0})
+    async with get_async_session() as s:
+        await s.execute(text("UPDATE order_intents SET created_at = NOW() - "
+                             "INTERVAL '6 minutes' WHERE quarantined"))
+        await s.commit()
+    blocked = await admin_places_stop(client, lost_order_confirm=phrase)
+    assert blocked.status_code == 409 and len(broker.sent) == initial_sends
+    foreign["status"] = 1
+
+    allowed = await admin_places_stop(client, lost_order_confirm=phrase)
+    assert allowed.status_code == 200 and len(broker.sent) == initial_sends + 1
+    [stop] = [order for order in broker.sent[initial_sends:] if order["type"] == 3]
+    assert (stop["qty"], stop["type"], stop["side"]) == (quantity, 3, -1)
+    assert len(broker.working_stops) == 1
+    return allowed
 
 
 async def add_position(**kw):
@@ -415,7 +445,8 @@ class TestEntry:
         assert (await user_resolves(client, "never_arrived")).status_code == 200
         assert len(broker.sent) == 2 and broker.working_stops == []
         # ...the admin's separate button places its stop.
-        assert (await admin_places_stop(client)).status_code == 200
+        assert (await assert_manual_stop_requires_wait_and_clean_book(
+            client, broker)).status_code == 200
         protected_once(broker)
 
     async def test_failed_emergency_exit_is_not_forgotten(self, world):
@@ -517,7 +548,8 @@ class TestRestartMidOrder:
         assert len(broker.sent) == 1 and any("UNCONFIRMED" in a for a in world)
         await user_resolves(client, "never_arrived")
         assert len(broker.sent) == 1                 # Resolve sends nothing
-        assert (await admin_places_stop(client)).status_code == 200
+        assert (await assert_manual_stop_requires_wait_and_clean_book(
+            client, broker)).status_code == 200
         protected_once(broker)
 
     async def test_book_unreadable_at_startup_sends_nothing(self, world, monkeypatch):
@@ -763,7 +795,8 @@ class TestClose:
         assert (await user_resolves(client, "never_arrived")).status_code == 200
         assert len(broker.sent) == sent and broker.working_stops == []
         # ...the admin places a stop with its own button; then it can be closed.
-        assert (await admin_places_stop(client)).status_code == 200
+        assert (await assert_manual_stop_requires_wait_and_clean_book(
+            client, broker)).status_code == 200
         protected_once(broker)
         assert await close(client) is True
         assert broker.net == {SYMBOL: 0} and broker.working_stops == []
@@ -960,7 +993,8 @@ class TestLivePartialExit:
         assert broker.net == {SYMBOL: 10} and broker.working_stops == []
         await user_resolves(client, "never_arrived")
         assert broker.working_stops == []            # Resolve sends nothing
-        assert (await admin_places_stop(client)).status_code == 200
+        assert (await assert_manual_stop_requires_wait_and_clean_book(
+            client, broker)).status_code == 200
         protected_once(broker, qty=10)
 
     async def test_unknown_then_found(self, world):
