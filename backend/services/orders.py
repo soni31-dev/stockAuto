@@ -465,7 +465,7 @@ class Intent:
 
     @property
     def in_doubt(self) -> bool:
-        return self.status == UNKNOWN or (self.status == ACCEPTED and self.cancel_unconfirmed)
+        return in_doubt(self)
 
     @property
     def age(self) -> float:
@@ -476,6 +476,28 @@ class Intent:
         """FYERS may have it, or have had it."""
         return self.status not in (CREATED, REJECTED) and not (
             self.status == CANCELLED and self.order_id is None)     # withdrawn
+
+
+def in_doubt(order) -> bool:
+    """THE one test of "FYERS may have this order and we can't say what became of
+    it": it is UNKNOWN, or it is ACCEPTED but a cancel of it was never confirmed
+    (an order's status can't go back to UNKNOWN, so cancel_unconfirmed carries
+    that). Nothing outside this module reads either fact itself: a new kind of
+    doubt is added here, and in IN_DOUBT_SQL, and every guard has it.
+
+    ``order`` is an Intent, or anything with ``status`` and ``cancel_unconfirmed``.
+    """
+    return order.status == UNKNOWN or (
+        order.status == ACCEPTED and bool(order.cancel_unconfirmed))
+
+
+def awaiting_resolve(order) -> bool:
+    """The user's Resolve may decide it: not yet answered, or in doubt."""
+    return order.status in (CREATED, SENDING) or in_doubt(order)
+
+
+# in_doubt(), for SQL. Keep the two the same.
+IN_DOUBT_SQL = "(status = 'UNKNOWN' OR (status = 'ACCEPTED' AND cancel_unconfirmed))"
 
 
 def _midnight() -> datetime:
@@ -494,9 +516,8 @@ class IntentStore:
     _TODAY = "created_at >= :midnight"
     # A stop-loss that is ACCEPTED is doing its job; anything else unfinished
     # blocks new trades in its symbol.
-    _UNRESOLVED = ("(status IN ('CREATED', 'SENDING', 'UNKNOWN') OR quarantined "
-                   "OR (status = 'ACCEPTED' AND (purpose IN ('ENTRY', 'CLOSE') "
-                   "OR cancel_unconfirmed)))")
+    _UNRESOLVED = (f"(status IN ('CREATED', 'SENDING') OR {IN_DOUBT_SQL} OR quarantined "
+                   "OR (status = 'ACCEPTED' AND purpose IN ('ENTRY', 'CLOSE')))")
     _UNFINISHED = "status IN ('CREATED', 'SENDING', 'ACCEPTED', 'UNKNOWN')"
 
     async def record(self, tag, account_id, symbol, purpose, payload, parent, request,
@@ -540,8 +561,14 @@ class IntentStore:
             check_transition(tag, old, status)
         await s.execute(text(
             "UPDATE order_intents SET status = :s, order_id = COALESCE(:o, order_id), "
-            "message = COALESCE(:m, message), updated_at = NOW() WHERE tag = :t"),
+            "message = COALESCE(:m, message), updated_at = NOW(), "
+            # The send attempt, on the database's clock (see send_clock).
+            "sent_after = CASE WHEN :s = 'SENDING' AND sent_after IS NULL "
+            "THEN NOW() - created_at ELSE sent_after END WHERE tag = :t"),
             {"t": tag, "s": status, "o": order_id or None, "m": message or None})
+        if status in (ACCEPTED, REJECTED, FILLED, CANCELLED, RESOLVED) and not (
+                old == ACCEPTED and status == ACCEPTED):
+            _journal_event(_CLEAR, tag)      # (see journal_in_doubt)
 
     async def attempted(self, tag) -> None:
         """It is about to be handed to FYERS. Raises if it ever was before."""
@@ -581,7 +608,7 @@ class IntentStore:
         async with get_async_session() as s:
             rows = (await s.execute(text(
                 "SELECT account_id, order_id FROM order_intents WHERE purpose = 'STOP_LOSS' "
-                "AND status = 'ACCEPTED' AND NOT cancel_unconfirmed AND order_id = ANY(:ids)"),
+                f"AND status = 'ACCEPTED' AND NOT {IN_DOUBT_SQL} AND order_id = ANY(:ids)"),
                 {"ids": sorted({o for _, o in pairs})})).all()
         return {(str(a), str(o)) for a, o in rows} & pairs
 
@@ -643,14 +670,38 @@ class IntentStore:
         """A cancel FYERS hasn't confirmed (True), or FYERS has shown the order
         again (False). With ``session``, as part of the caller's transaction."""
         sql = text("UPDATE order_intents SET cancel_unconfirmed = :d, updated_at = NOW() "
-                   "WHERE account_id = :a AND order_id = :o AND status = 'ACCEPTED'")
+                   "WHERE account_id = :a AND order_id = :o AND status = 'ACCEPTED' "
+                   "RETURNING tag")
         params = {"a": str(account_id), "o": str(order_id), "d": doubt}
+
+        def note_in_journal(rows) -> None:
+            for (tag,) in rows:
+                _journal_event(_DOUBT if doubt else _CLEAR, tag)
+
         if session is not None:
-            await session.execute(sql, params)
+            note_in_journal((await session.execute(sql, params)).all())
             return
         async with self._session() as s:
-            await s.execute(sql, params)
+            note_in_journal((await s.execute(sql, params)).all())
             await s.commit()
+
+    async def send_clock(self, tags) -> tuple[dict[str, float | None], datetime]:
+        """Seconds since each order entered SENDING, and the database's own now.
+
+        Both from the database's clock (NOW()): the app's clock, wrong or moved,
+        can't shorten them. None: the send moment wasn't recorded.
+        """
+        async with get_async_session() as s:
+            rows = (await s.execute(text(
+                "SELECT tag, EXTRACT(EPOCH FROM (NOW() - (created_at + sent_after)))::float "
+                "AS elapsed, NOW() AS db_now FROM order_intents WHERE tag = ANY(:tags)"),
+                {"tags": list(tags)})).all()
+            now = rows[0].db_now if rows else (await s.execute(text("SELECT NOW()"))).scalar()
+        return {r.tag: r.elapsed for r in rows}, now
+
+    async def in_doubt(self, account_id, symbol) -> list[Intent]:
+        """Today's orders in this symbol that are in doubt (see in_doubt())."""
+        return await self._select(IN_DOUBT_SQL, account_id, symbol)
 
     async def quarantined(self, account_id=None, symbol=None) -> list[Intent]:
         return await self._select("quarantined", account_id, symbol)
@@ -854,8 +905,18 @@ def _journal_file() -> Path:
 #
 # One line per entry, each with its own checksum:
 #     BEGIN <time> <sum>          the first line of every journal
-#     SEND <tag> <time> <sum>     written, and fsynced with its directory,
-#                                 before that order goes to FYERS
+#     SEND <tag> <time> <account> <symbol> <sum>
+#                                 written, and fsynced with its directory,
+#                                 before that order goes to FYERS. (Older
+#                                 journals have no account or symbol: such a
+#                                 SEND can't be told from one in any symbol.)
+#     CLEAR <tag> <time> <sum>    the answer about that order is known (it was
+#                                 accepted or refused, ended, resolved...)
+#     DOUBT <tag> <time> <sum>    it is in doubt again (a cancel of it was never
+#                                 confirmed)
+#                                 A SEND stays "in doubt" until its CLEAR: that
+#                                 is what in_doubt falls back on when the
+#                                 database can't be read (see symbol_in_doubt).
 #     MARK <time> <sum>           after a damaged last line (see below)
 #     CANCEL <order id> <time> <sum>
 #     MODIFY <order id> <trigger> <time> <sum>
@@ -875,6 +936,7 @@ def _journal_file() -> Path:
 
 _BEGIN, _SEND_ENTRY, _MARK = "BEGIN", "SEND", "MARK"
 _CANCEL, _MODIFY = "CANCEL", "MODIFY"
+_CLEAR, _DOUBT = "CLEAR", "DOUBT"
 
 
 def _checksum(body: str) -> str:
@@ -895,11 +957,18 @@ class JournalContents(frozenset):
     # intact entry after the last damaged line. None: nothing is.
     trusted_from: datetime | None = None
     end: int = 0            # bytes up to the end of the last whole line
+    # (kind, tag, account, symbol, time, line number) for each SEND / CLEAR /
+    # DOUBT; the numbers of the lines that are damaged; and how many lines.
+    events: tuple = ()
+    damaged_lines: tuple = ()
+    lines: int = 0
 
-    def __new__(cls, tags=(), begun=None, damaged=False, end=0, trusted_from=None):
+    def __new__(cls, tags=(), begun=None, damaged=False, end=0, trusted_from=None,
+                events=(), damaged_lines=(), lines=0):
         self = super().__new__(cls, tags)
         self.begun, self.damaged, self.end = begun, damaged, end
         self.trusted_from = trusted_from
+        self.events, self.damaged_lines, self.lines = tuple(events), tuple(damaged_lines), lines
         return self
 
     def vouches_for(self, created_at: datetime) -> bool:
@@ -910,6 +979,7 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
     tags: set[str] = set()
     begun, damaged, end = None, False, start
     trusted, after_damage = None, False
+    events, damaged_lines, lineno = [], [], 0
     pos = start
     while pos < len(data):
         newline = data.find(b"\n", pos)
@@ -919,6 +989,7 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
             end = pos
         if not raw:
             continue
+        lineno += 1
         try:
             fields = raw.decode("ascii").split(" ")
             body = " ".join(fields[:-1])
@@ -928,9 +999,14 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
                 at = datetime.fromisoformat(fields[1])
                 if start == 0 and begun is None and not tags and not damaged:
                     begun = trusted = at
-            elif fields[0] == _SEND_ENTRY and len(fields) == 4:
+            elif fields[0] == _SEND_ENTRY and len(fields) in (4, 6):
                 at = datetime.fromisoformat(fields[2])
                 tags.add(fields[1])
+                events.append((_SEND_ENTRY, fields[1], *(fields[3:5] if len(fields) == 6
+                                                         else (None, None)), at, lineno))
+            elif fields[0] in (_CLEAR, _DOUBT) and len(fields) == 4:
+                at = datetime.fromisoformat(fields[2])
+                events.append((fields[0], fields[1], None, None, at, lineno))
             elif fields[0] == _MARK and len(fields) == 3:
                 at = datetime.fromisoformat(fields[1])
             elif fields[0] == _CANCEL and len(fields) == 4:
@@ -945,9 +1021,10 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
                 trusted, after_damage = at, False
         except ValueError:      # (UnicodeDecodeError is one)
             damaged, after_damage, trusted = True, True, None
+            damaged_lines.append(lineno)
     if begun is None and not damaged:
         trusted = None          # no BEGIN: not a journal from its start
-    return JournalContents(tags, begun, damaged, end, trusted)
+    return JournalContents(tags, begun, damaged, end, trusted, events, damaged_lines, lineno)
 
 
 def _journaled() -> JournalContents:
@@ -1016,10 +1093,73 @@ def _ensure_journal() -> None:
             _append(fd, path, _entry(_MARK, datetime.now(timezone.utc).isoformat()))
 
 
+# tag -> (account id, symbol), set by send() just before it journals the order
+# (_journal(tag) keeps its one argument).
+_scope: dict[str, tuple[str, str]] = {}
+
+
 def _journal(tag: str) -> None:
     """On record, durably, that this order is about to be sent."""
+    where = _scope.pop(tag, None)
     with _locked_journal() as (fd, path):
-        _append(fd, path, _entry(_SEND_ENTRY, tag, datetime.now(timezone.utc).isoformat()))
+        _append(fd, path, _entry(_SEND_ENTRY, tag, datetime.now(timezone.utc).isoformat(),
+                                 *(where or ())))
+
+
+def _journal_event(kind: str, tag: str) -> None:
+    """CLEAR or DOUBT for an order. Best effort: a CLEAR that isn't written
+    leaves the journal saying "in doubt", which is the safe side; a DOUBT that
+    isn't written is logged loudly."""
+    if not _journal_file().exists():
+        return          # (no journal yet: nothing sent, nothing to clear)
+    try:
+        with _locked_journal() as (fd, path):
+            _append(fd, path, _entry(kind, tag, datetime.now(timezone.utc).isoformat()))
+    except OSError as exc:
+        logger.error("Order journal: could not record %s for %s: %s", kind, tag, exc)
+
+
+def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) -> str | None:
+    """What the journal says when the database can't be read: None only if it
+    POSITIVELY shows no order in doubt for this account and symbol; else why not.
+
+    In doubt, by the journal: SENT (for this account and symbol, or a SEND too
+    old to say) and not CLEARed since, or DOUBTed since its CLEAR. Today's only.
+    Nothing is shown if the journal is missing, unreadable or has no BEGIN, or
+    has a damaged line at or before this symbol's latest entry (or, with none,
+    anywhere), or its last line is damaged: a damaged line may have been a SEND
+    of this very symbol.
+    """
+    try:
+        journal = _journaled()
+    except OSError as exc:
+        return f"the order journal can't be read ({exc})"
+    if journal.begun is None:
+        return "the order journal is missing, or doesn't begin properly"
+    midnight = _midnight()
+    mine = {}           # tag -> pending, for the SENDs that may be this symbol's
+    latest = 0
+    for kind, tag, acct, sym, at, line in journal.events:
+        if kind == _SEND_ENTRY:
+            if at < midnight:
+                continue
+            if sym is not None and (sym != symbol or acct != str(account_id)):
+                continue
+            mine[tag] = True
+            latest = max(latest, line)
+        elif tag in mine:
+            mine[tag] = kind == _DOUBT
+            latest = max(latest, line)
+    first_damage = journal.damaged_lines[0] if journal.damaged_lines else None
+    if journal.damaged_lines and (journal.lines in journal.damaged_lines
+                                  or latest == 0 or first_damage <= latest):
+        return ("the order journal is damaged where it can't be told apart from an "
+                f"order in {symbol}")
+    pending = [tag for tag, doubt in mine.items() if doubt and tag != exclude_tag]
+    if pending:
+        return (f"the order journal shows order {pending[0]} in {symbol} as sent and "
+                f"never answered or settled")
+    return None
 
 
 def _checkpoint_file() -> Path:
@@ -1173,6 +1313,30 @@ async def note(tag: str, status: str, order_id=None, message=None) -> None:
 _ready: set[str] = set()
 
 
+async def symbol_in_doubt(account_id, symbol: str,
+                           exclude_tag: str | None = None) -> tuple[str | None, bool]:
+    """(why, from_journal): why an order may not be sent in this symbol because
+    another one there is in doubt; None only if that is POSITIVELY known not to be.
+
+    From the database. If it can't be read: from the journal (the same
+    append-only evidence recovery uses), which must positively show nothing in
+    doubt for this account and symbol (see journal_in_doubt). Never "go ahead"
+    on a guess.
+    """
+    try:
+        doubts = [i for i in await store.in_doubt(account_id, symbol) if i.tag != exclude_tag]
+    except Exception as exc:
+        logger.error("Could not read %s's orders in doubt from the database: %s", symbol, exc)
+        shown = journal_in_doubt(account_id, symbol, exclude_tag)
+        return (None if shown is None else
+                f"the database can't be read, and {shown}: nothing is sent in {symbol}. "
+                f"Stop-losses at the broker stay in place"), True
+    if doubts:
+        return (f"order {doubts[0].tag} ({doubts[0].purpose}) in {symbol} is in doubt: FYERS "
+                f"hasn't shown what became of it. Resolve it first"), False
+    return None, False
+
+
 def new_orders_blocked(account_id) -> str | None:
     """Why no new position may be opened in this account, if it may not.
 
@@ -1221,7 +1385,17 @@ async def send(
             await withdraw(tag)
             return await refuse(why)
 
+    # Nothing is sent beside an order that is in doubt (an UNKNOWN one, or one
+    # whose cancel FYERS never confirmed): it may be working, and may fill.
+    why, from_journal = await symbol_in_doubt(account_id, symbol, tag)
+    if why is None and from_journal and purpose == ENTRY:
+        why = "the database can't be read, and no new position is opened without it"
+    if why is not None:
+        await withdraw(tag)
+        return await refuse(why)
+
     tag = tag or new_tag()
+    _scope[tag] = (account_id, symbol)
     if not prepared:
         try:
             _ensure_journal()
@@ -1288,6 +1462,7 @@ async def send(
                 f"and {symbol} takes no new trades until this is settled. Tag {tag}.")
             return OrderResponse(status="unknown", message=why, unknown=True)
 
+    _journal_event(_CLEAR, tag)         # the answer is known, whatever it is
     if response.success:
         await note(tag, ACCEPTED, response.order_id)
     else:
@@ -1454,10 +1629,12 @@ async def modify_stop(client, account_id, order_id, stop_price: float) -> StopCh
                           message=f"not sent: {why}", trigger=trigger)
 
     intent = await store.by_order_id(account_id, order_id)
-    if intent is None or intent.purpose != STOP_LOSS or intent.status != ACCEPTED:
+    if intent is None or intent.purpose != STOP_LOSS or intent.status != ACCEPTED \
+            or in_doubt(intent):
         return refuse("it isn't one of our stop-losses"
                       if intent is None or intent.purpose != STOP_LOSS
-                      else f"it is {intent.status}")
+                      else "it is in doubt: FYERS hasn't shown what became of it"
+                      if in_doubt(intent) else f"it is {intent.status}")
     stop_price = float(stop_price)
     shown = _shown_trigger(client, order_id)
     if shown == ABSENT:

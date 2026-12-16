@@ -22,6 +22,7 @@ from backend.services.account_auth_manager import get_account_auth_manager
 from backend.services.order_recovery import (
     broker_positions, fyers_snapshot, live_stop_ids, log_decision, no_stop_text,
     resolve_by_user, unprotected_positions, manual_stops, never_arrived_problems,
+    wait_left_seconds,
     LOST_ORDER_WARNING, lost_order_phrase,
 )
 
@@ -66,7 +67,7 @@ async def list_unresolved(username: str = Depends(get_current_user)):
         # Until the window is over, it is still being looked for.
         "needs_you": i.age >= window,
     } for i in await orders.store.unfinished()
-        if (i.status != orders.ACCEPTED or i.in_doubt) and not orders.being_placed(i.tag)
+        if (i.status != orders.ACCEPTED or orders.in_doubt(i)) and not orders.being_placed(i.tag)
         and not orders.being_placed(i.parent_tag)]}
 
 
@@ -92,8 +93,7 @@ async def resolve(tag: str, body: ResolveRequest, username: str = Depends(requir
     if body.confirm != CONFIRM_PHRASE:
         raise HTTPException(status_code=400, detail=f"Requires confirm='{CONFIRM_PHRASE}'")
     intent = await orders.store.get(tag)
-    if intent is None or intent.status not in (
-            orders.CREATED, orders.SENDING, orders.UNKNOWN):
+    if intent is None or not orders.awaiting_resolve(intent):
         raise HTTPException(status_code=404, detail="That order is not waiting to be resolved")
     if intent.age < get_settings().order_reconcile_seconds:
         raise HTTPException(status_code=409, detail="Still looking for it; try again in a minute")
@@ -157,6 +157,7 @@ async def manual_preview(position_id: int, username: str = Depends(require_admin
     plan = _plan(position, client)
     quarantined = await orders.store.quarantined(position.account_id, position.symbol)
     live = (await live_stop_ids([position]))[position.id]
+    left = await wait_left_seconds([i for i in quarantined if not i.order_id])
     return {
         "position_id": position.id, "symbol": position.symbol,
         "direction": position.direction, "has_stop_loss": live is not None,
@@ -167,8 +168,7 @@ async def manual_preview(position_id: int, username: str = Depends(require_admin
         # An order resolved as never arrived, with no FYERS id and not in its book:
         # a stop-loss (never a close) may go beside it, on five conditions.
         "lost_orders": [{"tag": i.tag, "purpose": i.purpose, "sent_at": i.created_at.isoformat(),
-                         "wait_minutes_left": max(0.0, round(
-                             (get_settings().never_arrived_wait_minutes * 60 - i.age) / 60, 1))}
+                         "wait_minutes_left": round(left[i.tag] / 60, 1)}
                         for i in quarantined if not i.order_id],
         "lost_order_warning": LOST_ORDER_WARNING,
         "lost_order_confirm": lost_order_phrase(position.symbol),
@@ -200,7 +200,8 @@ async def _manual(position_id: int, body: ManualOrder, username: str, action: st
         account_id, symbol = position.account_id, position.symbol
         busy = [i for i in await orders.store.unfinished(account_id, symbol)
                 if i.purpose != orders.ENTRY and not (
-                    i.status == orders.ACCEPTED and i.order_id == position.sl_order_id)]
+                    i.status == orders.ACCEPTED and i.order_id == position.sl_order_id
+                    and not orders.in_doubt(i))]
         if busy:
             raise HTTPException(status_code=409, detail=(
                 f"{len(busy)} exit order(s) for {short(symbol)} aren't finished: resolve them"))
@@ -255,7 +256,7 @@ async def _manual(position_id: int, body: ManualOrder, username: str, action: st
                     f"FYERS shows order {q.tag}, resolved as not filled, filled "
                     f"{ended['filled']}: check the position in FYERS first"))
         if lost:
-            problem = never_arrived_problems(client, position, lost, body.lost_order_confirm)
+            problem = await never_arrived_problems(client, position, lost, body.lost_order_confirm)
             if problem:
                 raise HTTPException(status_code=409, detail=problem)
         for q in quarantined:

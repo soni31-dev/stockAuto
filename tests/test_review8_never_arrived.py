@@ -18,6 +18,11 @@ A stop-loss the user placed by hand in the FYERS app is detected, clears the
 banner, and is never modified or cancelled by this app.
 """
 
+from datetime import timedelta
+
+import re
+import secrets
+
 import pytest
 from sqlalchemy import text
 
@@ -123,7 +128,7 @@ class TestNeverArrivedStop:
         sent = len(broker.sent)
         r = await place_stop(client)
         assert r.status_code == 409
-        assert "wait 3 more minutes" in r.json()["detail"]
+        assert re.search("wait [34] more minutes", r.json()["detail"])
         assert len(broker.sent) == sent and broker.working_stops == []
         assert [(q, w) for _, q, w in await lost_tags()] == [(True, False)]
 
@@ -466,11 +471,15 @@ class TestStopPlacedByHand:
 # --- The conditions, one by one, as the function itself judges them ------------------
 
 
-class TestNeverArrivedProblems:
-    """order_recovery.never_arrived_problems with its own fresh FYERS read: the
-    route checks some of this first, so each is also tested here directly."""
+class _Setup:
+    """A lost order as a real row (its wait comes from the database's clock),
+    and order_recovery.never_arrived_problems with its own fresh FYERS read."""
 
-    def setup(self, **kw):
+    @pytest.fixture(autouse=True)
+    def _db(self, world):
+        yield
+
+    async def setup(self, **kw):
         from types import SimpleNamespace
         broker = FakeBroker()
         broker.net[SYMBOL] = kw.get("net", 10)
@@ -478,52 +487,181 @@ class TestNeverArrivedProblems:
         broker.positions_up = kw.get("positions_up", True)
         position = SimpleNamespace(symbol=SYMBOL, direction=kw.get("direction", "LONG"),
                                    quantity=10)
-        lost = [SimpleNamespace(tag="SAx", purpose="CLOSE", age=kw.get("age", 600))]
+        tag = "SA" + secrets.token_hex(12)
+        await orders.store.record(tag, ACCOUNT_ID, SYMBOL, orders.CLOSE, {}, None, None)
+        await orders.store.attempted(tag)
+        async with get_async_session() as session:
+            await session.execute(text(
+                "UPDATE order_intents SET created_at = NOW() - make_interval(secs => :s) "
+                "WHERE tag = :t"), {"s": kw.get("age", 600), "t": tag})
+            await session.commit()
+        lost = [await orders.store.get(tag)]
         return broker, position, lost
 
-    def problem(self, broker, position, lost, typed=PHRASE):
-        return order_recovery.never_arrived_problems(client_for(broker), position, lost, typed)
+    async def problem(self, broker, position, lost, typed=PHRASE):
+        return await order_recovery.never_arrived_problems(
+            client_for(broker), position, lost, typed)
 
-    def test_all_five_hold(self):
-        broker, position, lost = self.setup()
-        assert self.problem(broker, position, lost) is None
 
-    def test_the_wait(self):
-        broker, position, lost = self.setup(age=299)
-        assert "wait 1 more minute" in self.problem(broker, position, lost)
+class TestNeverArrivedProblems(_Setup):
+    """Each condition directly: the route checks some of them first."""
+
+    async def test_all_five_hold(self):
+        broker, position, lost = await self.setup()
+        assert await self.problem(broker, position, lost) is None
+
+    async def test_the_wait(self):
+        broker, position, lost = await self.setup(age=240)
+        assert "wait 1 more minute" in await self.problem(broker, position, lost)
 
     @pytest.mark.parametrize("net", [9, 11, 0, -10])
-    def test_the_whole_position_must_be_held(self, net):
-        broker, position, lost = self.setup(net=net)
-        assert "not the full LONG 10" in self.problem(broker, position, lost)
+    async def test_the_whole_position_must_be_held(self, net):
+        broker, position, lost = await self.setup(net=net)
+        assert "not the full LONG 10" in await self.problem(broker, position, lost)
 
-    def test_a_short_must_be_held_short(self):
-        broker, position, lost = self.setup(net=-10, direction="SHORT")
-        assert self.problem(broker, position, lost) is None
-        broker, position, lost = self.setup(net=10, direction="SHORT")
-        assert "not the full SHORT" in self.problem(broker, position, lost)
+    async def test_a_short_must_be_held_short(self):
+        broker, position, lost = await self.setup(net=-10, direction="SHORT")
+        assert await self.problem(broker, position, lost) is None
+        await orders.store.mark(lost[0].tag, orders.REJECTED)    # frees the close slot
+        broker, position, lost = await self.setup(net=10, direction="SHORT")
+        assert "not the full SHORT" in await self.problem(broker, position, lost)
 
-    def test_positions_must_be_readable(self):
-        broker, position, lost = self.setup(positions_up=False)
-        assert "positions can't be read" in self.problem(broker, position, lost)
+    async def test_positions_must_be_readable(self):
+        broker, position, lost = await self.setup(positions_up=False)
+        assert "positions can't be read" in await self.problem(broker, position, lost)
 
-    def test_the_order_book_must_be_readable(self):
-        broker, position, lost = self.setup(book_up=False)
-        assert "order book can't be read" in self.problem(broker, position, lost)
+    async def test_the_order_book_must_be_readable(self):
+        broker, position, lost = await self.setup(book_up=False)
+        assert "order book can't be read" in await self.problem(broker, position, lost)
 
-    def test_no_working_order_of_any_kind(self):
-        broker, position, lost = self.setup()
+    async def test_no_working_order_of_any_kind(self):
+        broker, position, lost = await self.setup()
         broker._accept({"symbol": SYMBOL, "qty": 1, "side": 1, "type": 1, "stopPrice": 0})
-        assert "working order" in self.problem(broker, position, lost)
+        assert "working order" in await self.problem(broker, position, lost)
 
-    def test_a_working_order_in_another_symbol_does_not_matter(self):
-        broker, position, lost = self.setup()
+    async def test_a_working_order_in_another_symbol_does_not_matter(self):
+        broker, position, lost = await self.setup()
         broker._accept({"symbol": "NSE:OTHER-EQ", "qty": 1, "side": 1, "type": 1, "stopPrice": 0})
-        assert self.problem(broker, position, lost) is None
+        assert await self.problem(broker, position, lost) is None
 
-    def test_the_second_confirmation(self):
-        broker, position, lost = self.setup()
-        assert "both could fill" in self.problem(broker, position, lost, None)
+    async def test_the_second_confirmation(self):
+        broker, position, lost = await self.setup()
+        assert "both could fill" in await self.problem(broker, position, lost, None)
+
+
+# --- The wait: the database's clock, from the send attempt ---------------------------
+
+
+class TestTheWaitIsTheDatabasesFromTheSend(_Setup):
+    """REVIEW_9: the app's clock can't move it; creating an order long before
+    sending it can't shorten it; a restart can't reset it."""
+
+    async def test_the_app_clock_jumped_forward_is_refused_and_alerted(
+            self, every_alert, monkeypatch):
+        broker, position, lost = await self.setup(age=10)
+        real = order_recovery.datetime
+
+        class Ahead(real):
+            @classmethod
+            def now(cls, tz=None):
+                return real.now(tz) + timedelta(minutes=10)
+        monkeypatch.setattr(order_recovery, "datetime", Ahead)
+        monkeypatch.setattr(orders, "datetime", Ahead)
+        before = len(every_alert)
+        reason = await self.problem(broker, position, lost)
+        assert "differ" in reason
+        assert len(every_alert) == before + 1 and "CRITICAL" in every_alert[-1]
+
+    async def test_the_app_clock_jumped_backward_is_refused_and_alerted(
+            self, every_alert, monkeypatch):
+        broker, position, lost = await self.setup(age=600)    # the wait is over
+        real = order_recovery.datetime
+
+        class Behind(real):
+            @classmethod
+            def now(cls, tz=None):
+                return real.now(tz) - timedelta(minutes=10)
+        monkeypatch.setattr(order_recovery, "datetime", Behind)
+        reason = await self.problem(broker, position, lost)
+        assert "differ" in reason and len(every_alert) >= 1
+
+    async def test_a_small_skew_is_tolerated(self, monkeypatch):
+        broker, position, lost = await self.setup(age=600)
+        real = order_recovery.datetime
+
+        class Slightly(real):
+            @classmethod
+            def now(cls, tz=None):
+                return real.now(tz) + timedelta(seconds=3)
+        monkeypatch.setattr(order_recovery, "datetime", Slightly)
+        assert await self.problem(broker, position, lost) is None
+
+    async def test_a_jumped_app_clock_never_shortens_the_wait(self, monkeypatch):
+        """Even with the skew check out of the picture, elapsed time is the
+        database's: only the database's NOW() decides."""
+        broker, position, lost = await self.setup(age=10)
+        real = order_recovery.datetime
+
+        class Ahead(real):
+            @classmethod
+            def now(cls, tz=None):
+                return real.now(tz) + timedelta(minutes=10)
+        monkeypatch.setattr(order_recovery, "datetime", Ahead)
+        monkeypatch.setattr(order_recovery, "CLOCK_SKEW_SECONDS", 10 ** 6)
+        monkeypatch.setattr(orders, "datetime", Ahead)
+        assert "wait" in await self.problem(broker, position, lost)
+        assert (await order_recovery.wait_left_seconds(lost))[lost[0].tag] > 250
+
+    async def test_an_old_created_at_with_a_recent_send_still_waits(self):
+        from types import SimpleNamespace
+        tag = "SA" + "cd34" * 6
+        await orders.store.record(tag, ACCOUNT_ID, SYMBOL, orders.CLOSE, {}, None, None)
+        async with get_async_session() as session:
+            await session.execute(text(
+                "UPDATE order_intents SET created_at = NOW() - INTERVAL '30 minutes' "
+                "WHERE tag = :t"), {"t": tag})
+            await session.commit()
+        await orders.store.attempted(tag)      # sent now, recorded half an hour ago
+        lost = [await orders.store.get(tag)]
+        broker = FakeBroker()
+        broker.net[SYMBOL] = 10
+        position = SimpleNamespace(symbol=SYMBOL, direction="LONG", quantity=10)
+        assert "wait 5 more minutes" in await self.problem(broker, position, lost)
+
+    async def test_the_send_moment_is_set_once_by_the_database(self):
+        tag = "SA" + "ef56" * 6
+        await orders.store.record(tag, ACCOUNT_ID, SYMBOL, orders.CLOSE, {}, None, None)
+        async with get_async_session() as session:
+            [before] = (await session.execute(text(
+                "SELECT sent_after FROM order_intents WHERE tag = :t"), {"t": tag})).first()
+        assert before is None                  # recorded, not yet sent
+        await orders.store.attempted(tag)
+        await orders.store.mark(tag, orders.UNKNOWN)
+        async with get_async_session() as session:
+            [first] = (await session.execute(text(
+                "SELECT sent_after FROM order_intents WHERE tag = :t"), {"t": tag})).first()
+        assert first is not None
+        await orders.store.mark(tag, orders.RESOLVED)
+        async with get_async_session() as session:
+            [later] = (await session.execute(text(
+                "SELECT sent_after FROM order_intents WHERE tag = :t"), {"t": tag})).first()
+        assert later == first                  # later statuses never move it
+
+    async def test_a_send_moment_that_was_never_recorded_is_refused(self):
+        broker, position, lost = await self.setup()
+        async with get_async_session() as session:
+            await session.execute(text(
+                "UPDATE order_intents SET sent_after = NULL WHERE tag = :t"),
+                {"t": lost[0].tag})
+            await session.commit()
+        assert "isn't recorded" in await self.problem(broker, position, lost)
+
+    async def test_the_wait_survives_a_restart(self, monkeypatch):
+        """Nothing about it is in memory: a fresh process reads the same row."""
+        broker, position, lost = await self.setup(age=120)
+        assert re.search("wait [34] more minutes", await self.problem(broker, position, lost))
+        monkeypatch.setattr(orders, "store", type(orders.store)())   # a new process
+        assert re.search("wait [34] more minutes", await self.problem(broker, position, lost))
 
 
 # --- The live test order tightens its stop -------------------------------------------

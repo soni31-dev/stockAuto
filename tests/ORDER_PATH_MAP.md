@@ -207,3 +207,38 @@ second stop, and no stop put back after a rejection.
 `orders.modify_stop` and confirms FYERS shows the new trigger
 (`live_test_order._cycle`); if that fails the original stop is kept, the failure
 is reported, and the cycle goes on.
+
+## 8. The wait, and "in doubt" (REVIEW_9)
+
+**The never-arrived wait** runs from the moment the order entered SENDING, on the
+database's clock: `_mark` writes `sent_after = NOW() - created_at` in the same
+statement that writes SENDING (migration 058; set once), and
+`IntentStore.send_clock` reads `NOW() - (created_at + sent_after)` back from the
+database. The app's clock plays no part, nor does the gap between recording an
+order and sending it, nor a restart. If the app's clock and the database's differ
+by more than `CLOCK_SKEW_SECONDS` (5), `never_arrived_problems` refuses and
+alerts CRITICAL; an order whose send moment isn't recorded is refused too.
+
+**One test of "in doubt":** `orders.in_doubt(order)` (UNKNOWN, or ACCEPTED with
+an unconfirmed cancel), `orders.awaiting_resolve(order)` (CREATED/SENDING or in
+doubt) and `orders.IN_DOUBT_SQL` for queries. Used by: the banner
+(`unprotected_positions`), Resolve (route and `resolve_by_user`), the unresolved
+list, `live_stops` (the live stop status and the dashboard), `orders.send`
+(nothing goes beside an in-doubt order in the symbol), `orders.modify_stop`,
+`_is_linked`, `settle_position_exits`, the manual stop/close route's busy check
+and the recovery pass. `tests/test_in_doubt_guard.py` fails if any code outside
+`orders.py` compares with UNKNOWN, reads `cancel_unconfirmed` or names either in
+SQL.
+
+**When the database can't be read** the "in doubt" question falls back on the
+journal (`orders.symbol_in_doubt` -> `journal_in_doubt`), never on a guess. The
+journal now records, per order, `SEND <tag> <time> <account> <symbol>`, `CLEAR`
+(the answer is known: accepted, refused, ended, resolved) and `DOUBT` (a cancel
+was never confirmed). A SEND with no later CLEAR (or a DOUBT after it) is in
+doubt. Only if the journal POSITIVELY shows nothing in doubt for that account and
+symbol (today's orders) may a stop-loss or close go. A missing journal, one with
+no BEGIN, an unreadable one, or one damaged at or before the symbol's latest
+entry (or with no entry for it at all, or with a torn last line) sends NOTHING,
+with a CRITICAL alert; no stop at the broker is touched. A new ENTRY is never
+sent while the database can't be read. Older journals' SEND lines (no account or
+symbol) count for every symbol. `tests/test_in_doubt_journal.py`.

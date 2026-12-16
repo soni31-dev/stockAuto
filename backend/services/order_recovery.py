@@ -21,6 +21,7 @@ import logging
 import math
 import re
 from dataclasses import fields
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 
@@ -200,7 +201,7 @@ async def unprotected_positions() -> list[dict]:
     for p in (p for p in rows if stops[p.id] is None and manual.get(p.id) is None):
         # Waiting for the user's Resolve. (A quarantined one was resolved.)
         waiting = [i for i in await orders.store.unfinished(p.account_id, p.symbol)
-                   if i.status in (orders.CREATED, orders.SENDING, orders.UNKNOWN)]
+                   if orders.awaiting_resolve(i)]
         out.append({"position_id": p.id, "account_id": str(p.account_id), "symbol": p.symbol,
                     "direction": p.direction, "quantity": p.quantity,
                     "unresolved_order": bool(waiting)})
@@ -268,7 +269,7 @@ async def _still_unfinished(intent) -> bool:
 def _is_linked(intent, position) -> bool:
     """A working stop-loss its position knows about: all is well."""
     return (intent.purpose == orders.STOP_LOSS and intent.status == orders.ACCEPTED
-            and not intent.cancel_unconfirmed
+            and not orders.in_doubt(intent)
             and position is not None and position.sl_order_id == intent.order_id)
 
 
@@ -422,7 +423,7 @@ async def settle_exit(client, intent, position, session) -> bool:
         if position is not None:
             position.sl_order_id = found["id"]
         await mark(orders.ACCEPTED)
-        if intent.cancel_unconfirmed:
+        if orders.in_doubt(intent):
             # Its cancel didn't take: FYERS shows it working, as a stop-loss.
             await orders.store.cancel_unconfirmed(intent.account_id, found["id"], False,
                                                   session)
@@ -452,7 +453,8 @@ async def settle_position_exits(client, position, session) -> bool:
     for intent in await orders.store.unfinished(position.account_id, position.symbol):
         # (The standing exit order is accounted for by the close itself.)
         if intent.purpose != orders.ENTRY and not (
-                intent.status == orders.ACCEPTED and intent.order_id == position.sl_order_id):
+                intent.status == orders.ACCEPTED and intent.order_id == position.sl_order_id
+                and not orders.in_doubt(intent)):
             settled = await settle_exit(client, intent, position, session) and settled
     return settled
 
@@ -628,12 +630,28 @@ def lost_order_phrase(symbol: str) -> str:
     return f"BOTH COULD FILL {symbol.replace('NSE:', '').replace('-EQ', '')}"
 
 
-def never_arrived_problems(client, position, lost: list, typed: str | None) -> str | None:
+# The app's clock and the database's may differ by this much, no more: past it
+# the never-arrived wait can't be trusted, so no stop-loss goes beside a lost order.
+CLOCK_SKEW_SECONDS = 5.0
+
+
+async def wait_left_seconds(lost: list) -> dict[str, float]:
+    """Seconds still to wait before each of these orders may be treated as never
+    arrived: from when it entered SENDING, by the database's clock alone."""
+    wait = get_settings().never_arrived_wait_minutes * 60
+    elapsed, _ = await orders.store.send_clock([q.tag for q in lost])
+    return {q.tag: wait if elapsed.get(q.tag) is None else max(0.0, wait - elapsed[q.tag])
+            for q in lost}
+
+
+async def never_arrived_problems(client, position, lost: list, typed: str | None) -> str | None:
     """Why a stop-loss may NOT be placed on the user's word that ``lost`` orders
     never arrived; None if all five conditions hold.
 
     1. the user resolved each as "never arrived" (that is what ``lost`` are);
-    2. NEVER_ARRIVED_WAIT_MINUTES have passed since each was sent;
+    2. NEVER_ARRIVED_WAIT_MINUTES have passed since each entered SENDING, by the
+       database's clock (never the app's), which must agree with the app's to
+       within CLOCK_SKEW_SECONDS;
     3. FYERS now positively shows the whole position held and no working order
        of any kind in the symbol;
     4. the user typed the second confirmation, warning included;
@@ -641,10 +659,27 @@ def never_arrived_problems(client, position, lost: list, typed: str | None) -> s
     """
     short = position.symbol.replace("NSE:", "").replace("-EQ", "")
     wait = get_settings().never_arrived_wait_minutes * 60
+    try:
+        elapsed, db_now = await orders.store.send_clock([q.tag for q in lost])
+    except Exception as exc:
+        return f"the database can't say how long ago it was sent ({exc})"
+    skew = abs((datetime.now(timezone.utc) - db_now).total_seconds())
+    if skew > CLOCK_SKEW_SECONDS:
+        await send_critical_alert(
+            "clock-skew:never-arrived",
+            f"CRITICAL: the app's clock and the database's differ by {skew:.0f} s. The wait "
+            f"before a stop-loss may go beside an order resolved as never arrived can't be "
+            f"trusted, so none is placed ({position.symbol}). Fix the server's clock.")
+        return (f"the app's clock and the database's differ by {skew:.0f} s (more than "
+                f"{CLOCK_SKEW_SECONDS:.0f}): the wait can't be trusted. Fix the server's clock")
     for q in lost:
-        if q.age < wait:
-            more = max(1, math.ceil((wait - q.age) / 60))
-            return (f"order {q.tag} ({q.purpose}) was sent only {int(q.age // 60)} min ago: "
+        seen = elapsed.get(q.tag)
+        if seen is None:
+            return (f"when order {q.tag} was sent isn't recorded: it can't be treated "
+                    f"as never arrived")
+        if seen < wait:
+            more = max(1, math.ceil((wait - seen) / 60))
+            return (f"order {q.tag} ({q.purpose}) was sent only {int(seen // 60)} min ago: "
                     f"wait {more} more minute{'s' if more != 1 else ''} before it can be "
                     f"treated as never arrived")
     try:
@@ -751,8 +786,7 @@ async def resolve_by_user(intent, filled: bool, username: str, fyers_shown: dict
     message = f"resolved by {username}: {choice}"
     async with _position_lock, get_async_session() as session:
         current = await orders.store.get(intent.tag)
-        if current is None or not (current.status in (orders.CREATED, orders.SENDING)
-                                   or current.in_doubt):
+        if current is None or not orders.awaiting_resolve(current):
             raise LookupError("That order is not waiting to be resolved")
         await orders.store.resolve(
             intent.tag, not filled and intent.purpose != orders.ENTRY, message, session)
