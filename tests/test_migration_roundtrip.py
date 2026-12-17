@@ -268,7 +268,7 @@ def test_without_yes_it_only_says_what_it_would_do(upgraded):
 
 
 def test_a_failing_downgrade_changes_nothing(upgraded):
-    psql("ALTER TABLE order_intents RENAME TO hidden")
+    psql("ALTER TABLE audit_log RENAME TO hidden")      # (the newest step, 059, needs it)
     state = snapshot()
     assert downgrade("049", "--yes").returncode != 0
     assert snapshot() == state

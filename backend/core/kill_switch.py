@@ -168,30 +168,43 @@ def get_kill_switch_manager() -> KillSwitchManager:
     return _kill_switch_instance
 
 
-async def audit_kill_switch_event(result: KillSwitchResult) -> None:
-    """Log a kill switch event to the audit trail.
+async def audit_kill_switch_event(result: KillSwitchResult) -> bool:
+    """Log a kill switch event to the audit trail. True if it was written.
 
-    Never crashes — audit failure is logged as a warning.
+    Never crashes, and never undoes the switch: it is already set in memory
+    and in system_config before this runs. If the record can't be written, a
+    critical alert says so.
     """
+    is_global = result.scope == "global"
+    description = (
+        f"Kill switch {result.action} for "
+        f"{'ALL accounts' if is_global else f'account {result.account_id}'}"
+    )
     try:
         from backend.utils.audit import audit_trade_decision
 
-        event_type = (
-            "KILL_SWITCH_ACTIVATED" if result.action == "stop"
-            else "KILL_SWITCH_RESUMED"
-        )
-        description = (
-            f"Kill switch {result.action} for "
-            f"{'ALL accounts' if result.scope == 'global' else f'account {result.account_id}'}"
-        )
-        await audit_trade_decision(
-            event_type=event_type,
+        written = await audit_trade_decision(
+            event_type=("KILL_SWITCH_ACTIVATED" if result.action == "stop"
+                        else "KILL_SWITCH_RESUMED"),
             event_description=description,
             decision_reasoning=f"scope={result.scope}, stopped_accounts={result.stopped_accounts}",
-            account_id=result.account_id,
+            account_id=None if is_global else result.account_id,
+            scope="ALL" if is_global else "ACCOUNT",
         )
     except Exception as e:
         logger.warning("Failed to audit kill switch event: %s", e)
+        written = False
+    if not written:
+        try:
+            from backend.services.critical_alert import send_critical_alert
+
+            await send_critical_alert(
+                "kill-switch-audit",
+                f"{description}: the switch IS set, but its audit record could not be "
+                f"written. Check the database.")
+        except Exception as e:
+            logger.error("Kill switch audit failed and the alert failed too: %s", e)
+    return bool(written)
 
 
 def _get_notification_manager():

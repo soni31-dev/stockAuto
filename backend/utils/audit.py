@@ -25,12 +25,14 @@ async def audit_trade_decision(
     symbol: Optional[str] = None,
     timeframe: Optional[str] = None,
     account_id: Optional[str] = None,
-) -> None:
+    scope: str = "ACCOUNT",
+) -> bool:
     """
     Insert an audit trail record for a trading decision.
 
     On failure, logs a WARNING but does not raise - the trading system
-    must never crash due to audit write failure.
+    must never crash due to audit write failure. Returns whether it was
+    written, so a caller that must not lose the record can say so.
     """
     try:
         async with get_async_session() as session:
@@ -45,8 +47,11 @@ async def audit_trade_decision(
                 symbol=symbol,
                 timeframe=timeframe,
                 account_id=account_id,
+                scope=scope,
             )
             session.add(audit_entry)
             await session.commit()
+        return True
     except Exception as e:
         logger.warning("Failed to write audit trail record: %s", e)
+        return False

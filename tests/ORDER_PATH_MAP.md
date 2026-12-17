@@ -242,3 +242,55 @@ entry (or with no entry for it at all, or with a torn last line) sends NOTHING,
 with a CRITICAL alert; no stop at the broker is touched. A new ENTRY is never
 sent while the database can't be read. Older journals' SEND lines (no account or
 symbol) count for every symbol. `tests/test_in_doubt_journal.py`.
+
+## 9. REVIEW_10: no clock in the journal fallback; the kill switch's audit; what is real protection
+
+**The journal fallback reads no clock.** `journal_in_doubt` used to ignore SENDs
+dated before today's midnight by the app's clock; a clock set back made a live
+SEND look like yesterday's and a second stop went out. Now: "later than" is the
+line order; "today" is the journal file in use (it is archived by
+`rotate_journal`, under a date-and-time name that is never reused, only once
+every order in it is finished, so each day starts a new file); and a line dated
+earlier than the line above it is damage (checksummed lines are appended under
+one lock, so time can't go backwards unless the clock did), which the fallback
+refuses on exactly as it does for a bad checksum. The date-based exclusion is
+gone, so there is nothing for the DB's trading date to name: a day order that
+was never answered stays in doubt in the journal until the journal says
+otherwise. Tests: `tests/test_in_doubt_journal.py::TestAClockThatJumps`
+(back a day, back across midnight, forward a day, across a restart) and
+`TestTheJournalAlone::test_the_wall_clock_is_never_read`.
+
+**The kill switch's audit record** (migration 059). `audit_log.scope` is `ALL` or
+`ACCOUNT`; a global event leaves `account_id` NULL. The switch is set in memory
+(and persisted) before any audit, so a failed audit write can't unset it; it now
+sends a critical alert (`kill-switch-audit`) and `audit_kill_switch_event` returns
+False. `tests/test_kill_switch_audit.py`.
+
+**What protects, and what only helps.**
+- The static guards (`test_order_path_guard.py`, `test_in_doubt_guard.py`) read
+  source. They are **best effort**: Codex's REVIEW_10 spelled around the in-doubt
+  guard 10 ways out of 22 (computed attribute names, aliased imports,
+  `operator.eq`, `match`, split SQL strings). They catch the plain, accidental
+  spelling, which is what a careless edit produces. They are not the protection
+  and are not extended to chase every spelling.
+- **The run-time SDK seal is the protection** for order endpoints: nothing
+  outside `orders.py` can build or subclass the SDK, reach an order method, or
+  POST to a FYERS order URL unless `send`/`cancel`/`modify_stop` hold the gate.
+  `tests/test_runtime_seal_probes.py` tries 22 ways at run time, with the network
+  trapped at name lookup and connect (requests, Session.send, HTTPAdapter.send,
+  urllib3, urllib, http.client, httpx, aiohttp's public and private calls, the SDK
+  built, subclassed, reloaded, re-imported, built without `__init__`, class swapped,
+  the gate opened by hand). **The first run found 6 holes** (everything under
+  `requests.Session.request`: Session.send, HTTPAdapter.send, urllib3, urllib,
+  http.client, httpx); they are closed by `_seal_http_below` (http.client's
+  `putrequest`, urllib3's `HTTPConnectionPool.urlopen`, httpx's `send`), and
+  `verify_sealed` checks them at startup.
+- **What no run-time seal can stop** (all of it is code someone writes, and the
+  source guard forbids it outside orders.py): a raw `socket`, `ctypes`, a
+  subprocess running curl, or digging the gate or the saved originals out of
+  closures, frames or the garbage collector.
+- **"In doubt" has no SDK seal to stand behind it**; its run-time backstop is that
+  `orders.send` and `orders.modify_stop` decide for themselves (the database, or
+  the journal when it is down) whatever the caller thought, so a caller that
+  spelled "in doubt" its own way and got it wrong still can't put a second order
+  beside one (`test_in_doubt_everywhere.py`, `test_in_doubt_journal.py`).

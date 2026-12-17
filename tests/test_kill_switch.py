@@ -274,7 +274,8 @@ class TestAuditKillSwitchEvent:
 
     @pytest.mark.asyncio
     async def test_global_stop_logged_with_all(self):
-        """Global stop should log account_id as 'ALL'."""
+        """A global stop is logged with scope ALL and no one account (REVIEW_10:
+        "ALL" in the UUID account_id column made the audit write fail)."""
         result = KillSwitchResult(
             account_id="ALL",
             action="stop",
@@ -286,7 +287,7 @@ class TestAuditKillSwitchEvent:
         with patch("backend.utils.audit.audit_trade_decision", new_callable=AsyncMock) as mock_audit:
             await audit_kill_switch_event(result)
             call_kwargs = mock_audit.call_args[1]
-            assert call_kwargs["account_id"] == "ALL"
+            assert call_kwargs["account_id"] is None and call_kwargs["scope"] == "ALL"
 
     @pytest.mark.asyncio
     async def test_no_crash_on_audit_failure(self):

@@ -8,7 +8,7 @@ journal, and on nothing else (REVIEW_9 decision).
   * a new ENTRY is never sent while the database is down.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -161,6 +161,8 @@ class TestTheJournalAlone:
         monkeypatch.setattr(get_settings(), "order_journal_file", str(self.path))
         with orders._locked_journal() as (fd, path):
             orders._append(fd, path)                 # BEGIN
+        global NOW
+        NOW = datetime.now(timezone.utc).isoformat()     # (after the BEGIN)
 
     def add(self, *entries):
         with orders._locked_journal() as (fd, path):
@@ -197,9 +199,33 @@ class TestTheJournalAlone:
         self.add(("SEND", "SAold", NOW))
         assert orders.journal_in_doubt(ACCOUNT_ID, SYMBOL)
 
-    def test_yesterdays_orders_are_not_in_doubt_today(self):
-        self.add(("SEND", "SAa", "2020-01-01T10:00:00+00:00", ACCOUNT_ID, SYMBOL))
-        assert orders.journal_in_doubt(ACCOUNT_ID, SYMBOL) is None
+    def test_a_send_dated_before_the_line_above_it_is_damage(self):
+        # the clock was set back: no time on that line can be trusted
+        self.add(("SEND", "SAa", "2020-01-01T10:00:00+00:00", ACCOUNT_ID, SYMBOL),
+                 ("CLEAR", "SAa", NOW))
+        assert "damaged" in orders.journal_in_doubt(ACCOUNT_ID, SYMBOL)
+        assert orders._journaled().damaged_lines == (2,)
+
+    def test_a_later_date_changes_nothing_the_journal_is_the_day(self):
+        # no clock is read: an order dated days ahead in this journal still counts
+        later = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        self.add(("SEND", "SAa", later, ACCOUNT_ID, SYMBOL))
+        assert "never answered" in orders.journal_in_doubt(ACCOUNT_ID, SYMBOL)
+
+    def test_the_wall_clock_is_never_read(self, monkeypatch):
+        self.add(("SEND", "SAa", NOW, ACCOUNT_ID, SYMBOL))
+
+        class Broken(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                raise AssertionError("the journal fallback read the clock")
+        monkeypatch.setattr(orders, "datetime", Broken)
+        assert "never answered" in orders.journal_in_doubt(ACCOUNT_ID, SYMBOL)
+
+    def test_a_restart_changes_nothing(self):
+        self.add(("SEND", "SAa", NOW, ACCOUNT_ID, SYMBOL))
+        orders._scope.clear()           # what a new process starts with
+        assert "never answered" in orders.journal_in_doubt(ACCOUNT_ID, SYMBOL)
 
     def test_damage_after_the_symbols_last_entry_and_not_last_is_not_its_business(self):
         self.add(("SEND", "SAa", NOW, ACCOUNT_ID, SYMBOL), ("CLEAR", "SAa", NOW))
@@ -261,3 +287,102 @@ class TestTheJournalIsKept:
         assert orders.journal_in_doubt(ACCOUNT_ID, SYMBOL)
         await orders.store.cancel_unconfirmed(ACCOUNT_ID, stop["id"], False)
         assert orders.journal_in_doubt(ACCOUNT_ID, SYMBOL) is None
+
+    async def test_a_lost_answer_is_cleared_when_the_order_is_settled(self, world):
+        payload = {"symbol": "NSE:SETTLE-EQ", "qty": 1, "type": 3, "side": -1,
+                   "stopPrice": 98.0, "productType": "INTRADAY"}
+        broker = FakeBroker("lost_after")
+        tag = await orders.prepare(ACCOUNT_ID, payload, orders.STOP_LOSS)
+        broker.book_up = False
+        first = await orders.send(client_for(broker), ACCOUNT_ID, payload, orders.STOP_LOSS,
+                                  tag=tag, prepared=True)
+        assert first.unknown
+        assert orders.journal_in_doubt(ACCOUNT_ID, "NSE:SETTLE-EQ")
+        await orders.store.mark(tag, orders.ACCEPTED)
+        assert orders.journal_in_doubt(ACCOUNT_ID, "NSE:SETTLE-EQ") is None
+
+
+class TestAClockThatJumps:
+    """The app clock is set back or forward while a send is in doubt."""
+
+    async def _lost_send(self, monkeypatch, jump):
+        payload = {"symbol": "NSE:JUMP-EQ", "qty": 1, "type": 3, "side": -1,
+                   "stopPrice": 98.0, "productType": "INTRADAY"}
+        broker = FakeBroker("lost_after")
+        client = client_for(broker)
+        tag = await orders.prepare(ACCOUNT_ID, payload, orders.STOP_LOSS)
+        broker.book_up = False
+        real = orders.datetime
+
+        class Jumped(real):
+            @classmethod
+            def now(cls, tz=None):
+                return real.now(tz) + jump
+
+        monkeypatch.setattr(orders, "datetime", Jumped)
+        first = await orders.send(client, ACCOUNT_ID, payload, orders.STOP_LOSS, tag=tag,
+                                  prepared=True)
+        monkeypatch.setattr(orders, "datetime", real)
+        assert first.unknown and len(broker.working_stops) == 1
+        second_tag = await orders.prepare(ACCOUNT_ID, payload, orders.STOP_LOSS)
+        DatabaseDown(monkeypatch)
+        second = await orders.send(client, ACCOUNT_ID, payload, orders.STOP_LOSS,
+                                   tag=second_tag, prepared=True)
+        return broker, second
+
+    async def test_clock_set_back_a_day(self, world, monkeypatch):
+        broker, second = await self._lost_send(monkeypatch, timedelta(days=-1))
+        assert not second.success and len(broker.working_stops) == 1
+
+    async def test_clock_set_back_across_midnight(self, world, monkeypatch):
+        broker, second = await self._lost_send(monkeypatch, timedelta(hours=-6))
+        assert not second.success and len(broker.working_stops) == 1
+
+    async def test_clock_set_forward_a_day(self, world, monkeypatch):
+        broker, second = await self._lost_send(monkeypatch, timedelta(days=1))
+        assert not second.success and len(broker.working_stops) == 1
+
+    async def test_across_a_restart(self, world, monkeypatch):
+        payload = {"symbol": "NSE:JUMP-EQ", "qty": 1, "type": 3, "side": -1,
+                   "stopPrice": 98.0, "productType": "INTRADAY"}
+        broker = FakeBroker("lost_after")
+        client = client_for(broker)
+        tag = await orders.prepare(ACCOUNT_ID, payload, orders.STOP_LOSS)
+        broker.book_up = False
+        first = await orders.send(client, ACCOUNT_ID, payload, orders.STOP_LOSS, tag=tag,
+                                  prepared=True)
+        assert first.unknown
+        orders._scope.clear()
+        orders._sent.clear()            # a new process knows nothing in memory
+        second_tag = await orders.prepare(ACCOUNT_ID, payload, orders.STOP_LOSS)
+        DatabaseDown(monkeypatch)
+        second = await orders.send(client, ACCOUNT_ID, payload, orders.STOP_LOSS,
+                                   tag=second_tag, prepared=True)
+        assert not second.success and len(broker.working_stops) == 1
+
+
+class TestArchiveNamesAreNeverReused:
+    """A clock set back must not make one archive replace another."""
+
+    async def test_two_archives_in_the_same_second(self, world, monkeypatch):
+        from tests.test_review6 import put_status
+        real = orders.datetime
+
+        class Frozen(real):
+            @classmethod
+            def now(cls, tz=None):
+                return real(2030, 1, 1, 12, 0, 0, tzinfo=tz)
+
+        old = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        kept = []
+        for tag in ("T1", "T2"):
+            await put_status(tag, orders.FILLED)
+            orders._journal_file().write_bytes(orders._entry("BEGIN", old)
+                                               + orders._entry("SEND", tag, old))
+            kept.append(orders._journal_file().read_bytes())
+            monkeypatch.setattr(orders, "datetime", Frozen)
+            assert await orders.rotate_journal()
+            monkeypatch.setattr(orders, "datetime", real)
+        archived = sorted(f.read_bytes() for f in
+                          (orders._journal_file().parent / "archive").iterdir())
+        assert archived == sorted(kept)

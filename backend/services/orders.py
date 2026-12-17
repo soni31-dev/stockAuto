@@ -277,6 +277,64 @@ def _seal_http() -> None:
     aiohttp.ClientSession._request = _request
 
 
+def _seal_http_below() -> None:
+    """The layers under requests: http.client (urllib), urllib3's connection
+    pools (requests' own adapters, Session.send, PoolManager) and httpx. Found by tests/test_runtime_seal_probes.py:
+    sealing only Session.request left Session.send, HTTPAdapter.send, urllib3,
+    urllib and httpx open."""
+    import http.client
+    original = http.client.HTTPConnection.putrequest
+    if not getattr(original, "_fyers_sealed", False):
+        def putrequest(self, method, url, *args, **kwargs):
+            full = url if "://" in str(url) else (
+                f"{'https' if isinstance(self, http.client.HTTPSConnection) else 'http'}"
+                f"://{self.host}{url}")
+            if _is_fyers_order_call(method, full) and not gate_is_open():
+                raise OrderPathViolation(
+                    f"{method} {full}: FYERS order calls go through orders.py")
+            return original(self, method, url, *args, **kwargs)
+        putrequest._fyers_sealed = True
+        http.client.HTTPConnection.putrequest = putrequest
+    try:
+        import urllib3.connectionpool as pool
+    except ImportError:
+        pool = None
+    if pool is not None and not getattr(pool.HTTPConnectionPool.urlopen, "_fyers_sealed",
+                                        False):
+        original_urlopen = pool.HTTPConnectionPool.urlopen
+
+        def urlopen(self, method, url, *args, **kwargs):
+            full = url if "://" in str(url) else f"{self.scheme}://{self.host}{url}"
+            if _is_fyers_order_call(method, full) and not gate_is_open():
+                raise OrderPathViolation(
+                    f"{method} {full}: FYERS order calls go through orders.py")
+            return original_urlopen(self, method, url, *args, **kwargs)
+        urlopen._fyers_sealed = True
+        pool.HTTPConnectionPool.urlopen = urlopen
+    try:
+        import httpx
+    except ImportError:
+        return
+    for cls in (httpx.Client, httpx.AsyncClient):
+        send = cls.send
+        if getattr(send, "_fyers_sealed", False):
+            continue
+        if asyncio.iscoroutinefunction(send):
+            async def guarded(self, request, *args, _send=send, **kwargs):
+                if _is_fyers_order_call(request.method, request.url) and not gate_is_open():
+                    raise OrderPathViolation(
+                        f"{request.method} {request.url}: FYERS order calls go through orders.py")
+                return await _send(self, request, *args, **kwargs)
+        else:
+            def guarded(self, request, *args, _send=send, **kwargs):
+                if _is_fyers_order_call(request.method, request.url) and not gate_is_open():
+                    raise OrderPathViolation(
+                        f"{request.method} {request.url}: FYERS order calls go through orders.py")
+                return _send(self, request, *args, **kwargs)
+        guarded._fyers_sealed = True
+        cls.send = guarded
+
+
 def _seal_sdk_class(module) -> None:
     """The SDK's FyersModel: built only by connect_sdk, never subclassed."""
     cls = getattr(module, "FyersModel", None)
@@ -335,6 +393,7 @@ class _SealingLoader(importlib.abc.Loader):
 
 def _seal() -> None:
     _seal_http()
+    _seal_http_below()
     if not any(isinstance(f, _SealOnImport) for f in sys.meta_path):
         sys.meta_path.insert(0, _SealOnImport())
     if _SDK_MODULE in sys.modules:
@@ -353,6 +412,9 @@ def verify_sealed() -> None:
     problems = []
     if not getattr(requests.Session.request, "_fyers_sealed", False):
         problems.append("requests is not sealed")
+    import http.client
+    if not getattr(http.client.HTTPConnection.putrequest, "_fyers_sealed", False):
+        problems.append("http.client is not sealed")
     module = sys.modules.get(_SDK_MODULE)
     if module is not None:
         import gc
@@ -980,6 +1042,7 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
     begun, damaged, end = None, False, start
     trusted, after_damage = None, False
     events, damaged_lines, lineno = [], [], 0
+    previous = None         # the time on the line before
     pos = start
     while pos < len(data):
         newline = data.find(b"\n", pos)
@@ -1017,6 +1080,16 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
                 at = datetime.fromisoformat(fields[-2])
             else:
                 raise ValueError("unknown entry")
+            if previous is not None and at < previous:
+                # Lines are appended in order, each timestamped under the lock: one
+                # earlier than the line before means the clock was set back, and
+                # nothing about its time can be trusted. Damage, like a bad checksum
+                # (its event, if any, still counts).
+                previous = at
+                damaged, after_damage, trusted = True, True, None
+                damaged_lines.append(lineno)
+                continue
+            previous = at
             if after_damage:
                 trusted, after_damage = at, False
         except ValueError:      # (UnicodeDecodeError is one)
@@ -1069,7 +1142,17 @@ def _append(fd: int, path: Path, *entries: bytes) -> None:
     out = b""
     size = os.fstat(fd).st_size
     if size == 0:
-        out += _entry(_BEGIN, datetime.now(timezone.utc).isoformat())
+        # (never later than the entry that follows it: those were stamped first)
+        begun = datetime.now(timezone.utc)
+        for entry in entries:
+            for field in entry.decode("ascii", "replace").split(" "):
+                try:
+                    begun = min(begun, datetime.fromisoformat(field))
+                    break
+                except ValueError:
+                    continue
+            break
+        out += _entry(_BEGIN, begun.isoformat())
     elif os.pread(fd, 1, size - 1) != b"\n":
         out += b"\n"           # a torn line stays torn; it doesn't swallow this one
     out += b"".join(entries)
@@ -1124,7 +1207,11 @@ def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) ->
     POSITIVELY shows no order in doubt for this account and symbol; else why not.
 
     In doubt, by the journal: SENT (for this account and symbol, or a SEND too
-    old to say) and not CLEARed since, or DOUBTed since its CLEAR. Today's only.
+    old to say) and not CLEARed since, or DOUBTed since its CLEAR. "Since" and
+    "today" are the journal's own: line order, and the one journal file in use
+    (it is archived, by rotate_journal, only once nothing in it is unfinished).
+    No clock is read: a clock that jumps can't hide an order. A line dated
+    before the line above it is damage (see _parse_journal).
     Nothing is shown if the journal is missing, unreadable or has no BEGIN, or
     has a damaged line at or before this symbol's latest entry (or, with none,
     anywhere), or its last line is damaged: a damaged line may have been a SEND
@@ -1136,13 +1223,10 @@ def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) ->
         return f"the order journal can't be read ({exc})"
     if journal.begun is None:
         return "the order journal is missing, or doesn't begin properly"
-    midnight = _midnight()
     mine = {}           # tag -> pending, for the SENDs that may be this symbol's
     latest = 0
     for kind, tag, acct, sym, at, line in journal.events:
         if kind == _SEND_ENTRY:
-            if at < midnight:
-                continue
             if sym is not None and (sym != symbol or acct != str(account_id)):
                 continue
             mine[tag] = True
@@ -1258,8 +1342,16 @@ async def rotate_journal() -> bool:
     archive = path.parent / "archive"
     archive.mkdir(exist_ok=True)
     with _locked_journal() as (fd, path):
-        target = archive / f"{path.stem}.{datetime.now(IST):%Y%m%d-%H%M%S}{path.suffix}"
-        os.rename(path, target)         # never replaces: the name is new
+        stamp = f"{contents.begun.astimezone(IST).date():%Y%m%d}" if contents.begun \
+            else f"{datetime.now(IST):%Y%m%d}"
+        target = archive / f"{path.stem}.{stamp}-{datetime.now(IST):%H%M%S}{path.suffix}"
+        for n in range(1, 1000):        # (a clock set back must not reuse a name)
+            if not target.exists():
+                break
+            target = archive / (f"{path.stem}.{stamp}-{datetime.now(IST):%H%M%S}"
+                                f"-{n}{path.suffix}")
+        os.link(path, target)           # fails, rather than replaces, if the name is taken
+        os.unlink(path)
         _fsync_dir(archive)
         _fsync_dir(path.parent)
     _ensure_journal()
