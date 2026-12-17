@@ -467,6 +467,7 @@ class TestLiveTestOrder:
         assert r.status_code == 200 and result["passed"], result
         assert [s["step"] for s in result["steps"]] == [
             "buy 1 at market", "buy filled", "stop-loss placed", "stop-loss working",
+            "stop-loss tightened by one tick",
             "stop-loss cancelled", "sell 1 at market", "sell filled", "FYERS shows it flat"]
         buy, stop, sell = broker.orders
         assert (buy["side"], buy["qty"], buy["type"]) == (1, 1, 2)
