@@ -11,6 +11,8 @@ endpoints some other way fails here. The call map is tests/ORDER_PATH_MAP.md.
 
 import ast
 import re
+
+import pytest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "backend"
@@ -337,3 +339,71 @@ def test_send_keeps_its_guards():
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == name]
         text = ast.get_source_segment(source, fn)
         assert text.index("_journal_call(") < text.index("client."), name
+
+
+# The run-time seal wraps these libraries' request methods. App code outside
+# orders.py may not import the low-level ones, reach into their internals, or
+# assign to anything of theirs (which is how a seal would be undone).
+SEALED_LIBRARIES = {"http", "urllib3", "httpx", "httpcore", "requests", "aiohttp"}
+BANNED_IMPORTS = ("http.client", "urllib3", "httpcore", "socket", "subprocess")
+
+
+def _library_violations(source: str) -> list[str]:
+    tree = ast.parse(source)
+    found, names = [], set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [(a.name, a.asname or a.name.split(".")[0]) for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            modules = [(f"{node.module}.{a.name}", a.asname or a.name) for a in node.names]
+        else:
+            continue
+        for module, bound in modules:
+            if any(module == b or module.startswith(b + ".") for b in BANNED_IMPORTS):
+                found.append(f"{node.lineno}: imports {module}")
+            if module.split(".")[0] in SEALED_LIBRARIES:
+                names.add(bound)
+                if any(part.startswith("_") for part in module.split(".")):
+                    found.append(f"{node.lineno}: imports the internal {module}")
+
+    def root(node):
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            node = node.value
+        return node.id if isinstance(node, ast.Name) else None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and root(node) in names:
+            if node.attr.startswith("_"):
+                found.append(f"{node.lineno}: touches the internal .{node.attr}")
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                found.append(f"{node.lineno}: assigns to .{node.attr}")
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ("setattr", "delattr") and node.args
+                and root(node.args[0]) in names):
+            found.append(f"{node.lineno}: {node.func.id} on a sealed library")
+    return found
+
+
+def test_app_code_keeps_its_hands_off_the_sealed_libraries():
+    stray = [f"backend/{name}:{v}" for name, source in _sources()
+             if name != "services/orders.py" for v in _library_violations(source)]
+    assert stray == [], "\n".join(stray)
+
+
+@pytest.mark.parametrize("source", [
+    "import http.client", "from http import client", "import urllib3",
+    "from urllib3 import PoolManager", "import httpcore", "import socket",
+    "import subprocess", "from subprocess import run",
+    "import httpx\nhttpx._client.Client.send", "from httpx._client import Client",
+    "import requests\nrequests.Session.request = None",
+    "import aiohttp as a\na.ClientSession._request",
+    "import httpx\nsetattr(httpx.Client, 'send', None)",
+    "import requests\ndel requests.Session.request",
+])
+def test_the_library_guard_catches(source):
+    assert _library_violations(source)
+
+
+def test_the_library_guard_allows_ordinary_use():
+    assert _library_violations(
+        "import requests\nimport httpx\nrequests.post('u')\nhttpx.get('u')") == []

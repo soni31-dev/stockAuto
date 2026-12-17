@@ -99,6 +99,7 @@ class TradingOrchestrator:
         self._run_stock_selection_fn = None
         self._run_regime_check_fn = None
         self._run_fii_dii_fn = None
+        self._rotate_journal_fn = None
         self._run_symbol_master_fn = None
         self._run_loss_monitor_fn = None
 
@@ -149,6 +150,17 @@ class TradingOrchestrator:
     def set_run_regime_check(self, fn):
         """Set the async callback for market regime classification."""
         self._run_regime_check_fn = fn
+
+    def set_rotate_journal(self, fn):
+        """The order journal is archived only by this job, after market close."""
+        self._rotate_journal_fn = fn
+
+    async def rotate_journal(self) -> None:
+        if self._rotate_journal_fn:
+            try:
+                await self._rotate_journal_fn()
+            except Exception as exc:
+                logger.error("Order journal not archived: %s", exc)
 
     def set_run_fii_dii(self, fn):
         """Set the async callback for FII/DII data scraping."""
@@ -237,6 +249,14 @@ class TradingOrchestrator:
             self._on_trading_days(self.run_live_scan), "cron",
             minute="*/5", second=5, hour="9-15", id="live_scan",
             max_instances=1, coalesce=True, misfire_grace_time=60,
+        )
+
+        # 4:00 PM IST, after the close: archive a finished order journal. The only
+        # place it is rotated: never in trading hours.
+        self._scheduler.add_job(
+            self.rotate_journal, "cron",
+            hour=16, minute=0, id="journal_rotation",
+            max_instances=1, coalesce=True, misfire_grace_time=3600,
         )
 
         # 7:00 PM IST: FII/DII data scrape

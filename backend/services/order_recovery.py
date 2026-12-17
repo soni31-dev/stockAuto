@@ -93,10 +93,6 @@ async def resolve_orders(clients: dict, context: str) -> None:
             await orders.learn(intent, orders.RESOLVED, message="expired with its trading day")
         if intent.quarantined:
             await orders.store.release(intent.tag, "expired with its trading day")
-    try:
-        await orders.rotate_journal()
-    except Exception as exc:
-        logger.error("Order journal not archived: %s", exc)
     intents = await orders.store.unfinished()
     # Exits first: whether an entry still needs protecting depends on them.
     for intent in sorted(intents, key=lambda i: i.purpose == orders.ENTRY):

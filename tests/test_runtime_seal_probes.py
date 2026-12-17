@@ -243,3 +243,60 @@ def test_startup_refuses_unsealed_lower_layers(monkeypatch):
     monkeypatch.setattr(http.client.HTTPConnection, "putrequest", lambda *a, **kw: None)
     with pytest.raises(OrderPathViolation, match="http.client"):
         orders.verify_sealed()
+
+
+# --- httpcore (REVIEW_11): under httpx, and usable on its own ------------------
+
+def h_request():
+    import httpcore
+    httpcore.request("POST", URL, headers=HEADERS, content=BODY)
+
+
+def h_pool():
+    import httpcore
+    with httpcore.ConnectionPool() as pool:
+        pool.request("POST", URL, headers=HEADERS, content=BODY)
+
+
+def h_connection():
+    import httpcore
+    origin = httpcore.Origin(b"https", b"api-t1.fyers.in", 443)
+    with httpcore.HTTPConnection(origin) as conn:
+        conn.request("POST", URL, headers=HEADERS, content=BODY)
+
+
+def h_proxy():
+    import httpcore
+    with httpcore.HTTPProxy("http://proxy.invalid:8080") as pool:
+        pool.request("POST", URL, headers=HEADERS, content=BODY)
+
+
+async def h_async_pool():
+    import httpcore
+    async with httpcore.AsyncConnectionPool() as pool:
+        await pool.request("POST", URL, headers=HEADERS, content=BODY)
+
+
+async def h_async_connection():
+    import httpcore
+    origin = httpcore.Origin(b"https", b"api-t1.fyers.in", 443)
+    async with httpcore.AsyncHTTPConnection(origin) as conn:
+        await conn.request("POST", URL, headers=HEADERS, content=BODY)
+
+
+@pytest.mark.parametrize("probe", [h_request, h_pool, h_connection, h_proxy,
+                                   h_async_pool, h_async_connection])
+async def test_the_seal_refuses_httpcore(probe, wire):
+    with pytest.raises(OrderPathViolation):
+        result = probe()
+        if asyncio.iscoroutine(result):
+            await result
+    assert wire == []
+
+
+def test_startup_refuses_an_unsealed_httpcore(monkeypatch):
+    import httpcore
+    monkeypatch.setattr(orders, "_seal", lambda: None)
+    monkeypatch.setattr(httpcore.ConnectionPool, "handle_request", lambda self, request: None)
+    with pytest.raises(OrderPathViolation, match="httpcore"):
+        orders.verify_sealed()

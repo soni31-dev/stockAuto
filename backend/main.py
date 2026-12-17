@@ -149,6 +149,8 @@ async def lifespan(app: FastAPI):
             orchestrator.set_run_stock_selection(_execute_stock_selection)
             orchestrator.set_run_regime_check(_execute_regime_check)
             orchestrator.set_run_fii_dii(_execute_fii_dii_scrape)
+            from backend.services.orders import rotate_journal
+            orchestrator.set_rotate_journal(rotate_journal)
 
             from backend.services.loss_limit import check_loss_limits
             orchestrator.set_run_loss_monitor(check_loss_limits)

@@ -38,6 +38,7 @@ import importlib.abc
 import json
 import logging
 import os
+import re
 import sys
 import time as clock
 import uuid
@@ -277,6 +278,84 @@ def _seal_http() -> None:
     aiohttp.ClientSession._request = _request
 
 
+def _refuse_httpcore(request) -> None:
+    url = request.url
+    full = (url.scheme + b"://" + url.host + url.target).decode("ascii", "replace") \
+        if b"://" not in url.target else url.target.decode("ascii", "replace")
+    method = request.method.decode("ascii", "replace")
+    if _is_fyers_order_call(method, full) and not gate_is_open():
+        raise OrderPathViolation(f"{method} {full}: FYERS order calls go through orders.py")
+
+
+def _httpcore_guard(send):
+    if getattr(send, "_fyers_sealed", False):
+        return send
+    if asyncio.iscoroutinefunction(send):
+        async def guarded(self, request, *args, **kwargs):
+            _refuse_httpcore(request)
+            return await send(self, request, *args, **kwargs)
+    else:
+        def guarded(self, request, *args, **kwargs):
+            _refuse_httpcore(request)
+            return send(self, request, *args, **kwargs)
+    guarded._fyers_sealed = True
+    return guarded
+
+
+def _seal_httpcore() -> None:
+    """Every httpcore class that takes a request (the pools include the proxy
+    ones). Written out name by name: the source guard allows no computed names."""
+    try:
+        import httpcore
+    except ImportError:
+        return
+    httpcore.ConnectionPool.handle_request = _httpcore_guard(
+        httpcore.ConnectionPool.handle_request)
+    httpcore.AsyncConnectionPool.handle_async_request = _httpcore_guard(
+        httpcore.AsyncConnectionPool.handle_async_request)
+    httpcore.HTTPConnection.handle_request = _httpcore_guard(
+        httpcore.HTTPConnection.handle_request)
+    httpcore.AsyncHTTPConnection.handle_async_request = _httpcore_guard(
+        httpcore.AsyncHTTPConnection.handle_async_request)
+    httpcore.HTTP11Connection.handle_request = _httpcore_guard(
+        httpcore.HTTP11Connection.handle_request)
+    httpcore.AsyncHTTP11Connection.handle_async_request = _httpcore_guard(
+        httpcore.AsyncHTTP11Connection.handle_async_request)
+    if hasattr(httpcore.HTTP2Connection, "handle_request"):
+        httpcore.HTTP2Connection.handle_request = _httpcore_guard(
+            httpcore.HTTP2Connection.handle_request)
+    if hasattr(httpcore.AsyncHTTP2Connection, "handle_async_request"):
+        httpcore.AsyncHTTP2Connection.handle_async_request = _httpcore_guard(
+            httpcore.AsyncHTTP2Connection.handle_async_request)
+
+
+def _httpcore_unsealed() -> list[str]:
+    try:
+        import httpcore
+    except ImportError:
+        return []
+    return [name for name, missing in (
+        ("ConnectionPool",
+         not getattr(httpcore.ConnectionPool.handle_request, "_fyers_sealed", False)),
+        ("AsyncConnectionPool",
+         not getattr(httpcore.AsyncConnectionPool.handle_async_request, "_fyers_sealed", False)),
+        ("HTTPConnection",
+         not getattr(httpcore.HTTPConnection.handle_request, "_fyers_sealed", False)),
+        ("AsyncHTTPConnection",
+         not getattr(httpcore.AsyncHTTPConnection.handle_async_request, "_fyers_sealed", False)),
+        ("HTTP11Connection",
+         not getattr(httpcore.HTTP11Connection.handle_request, "_fyers_sealed", False)),
+        ("AsyncHTTP11Connection",
+         not getattr(httpcore.AsyncHTTP11Connection.handle_async_request, "_fyers_sealed", False)),
+        ("HTTP2Connection",
+         (hasattr(httpcore.HTTP2Connection, "handle_request")
+                      and not getattr(httpcore.HTTP2Connection.handle_request, "_fyers_sealed", False))),
+        ("AsyncHTTP2Connection",
+         (hasattr(httpcore.AsyncHTTP2Connection, "handle_async_request")
+                      and not getattr(httpcore.AsyncHTTP2Connection.handle_async_request, "_fyers_sealed", False))),
+    ) if missing]
+
+
 def _seal_http_below() -> None:
     """The layers under requests: http.client (urllib), urllib3's connection
     pools (requests' own adapters, Session.send, PoolManager) and httpx. Found by tests/test_runtime_seal_probes.py:
@@ -311,6 +390,7 @@ def _seal_http_below() -> None:
             return original_urlopen(self, method, url, *args, **kwargs)
         urlopen._fyers_sealed = True
         pool.HTTPConnectionPool.urlopen = urlopen
+    _seal_httpcore()
     try:
         import httpx
     except ImportError:
@@ -415,6 +495,8 @@ def verify_sealed() -> None:
     import http.client
     if not getattr(http.client.HTTPConnection.putrequest, "_fyers_sealed", False):
         problems.append("http.client is not sealed")
+    if _httpcore_unsealed():
+        problems.append(f"httpcore is not sealed: {_httpcore_unsealed()}")
     module = sys.modules.get(_SDK_MODULE)
     if module is not None:
         import gc
@@ -1138,21 +1220,24 @@ def _locked_journal():
             os.close(fd)        # (also releases the lock)
 
 
+def _begin_entry(following: bytes) -> bytes:
+    """A journal's first line: never dated later than the line that follows it
+    (that one was stamped first)."""
+    begun = datetime.now(timezone.utc)
+    for field in following.split(b"\n", 1)[0].decode("ascii", "replace").split(" "):
+        try:
+            begun = min(begun, datetime.fromisoformat(field))
+            break
+        except (ValueError, TypeError):
+            continue
+    return _entry(_BEGIN, begun.isoformat())
+
+
 def _append(fd: int, path: Path, *entries: bytes) -> None:
     out = b""
     size = os.fstat(fd).st_size
     if size == 0:
-        # (never later than the entry that follows it: those were stamped first)
-        begun = datetime.now(timezone.utc)
-        for entry in entries:
-            for field in entry.decode("ascii", "replace").split(" "):
-                try:
-                    begun = min(begun, datetime.fromisoformat(field))
-                    break
-                except ValueError:
-                    continue
-            break
-        out += _entry(_BEGIN, begun.isoformat())
+        out += _begin_entry(entries[0] if entries else b"")
     elif os.pread(fd, 1, size - 1) != b"\n":
         out += b"\n"           # a torn line stays torn; it doesn't swallow this one
     out += b"".join(entries)
@@ -1208,24 +1293,35 @@ def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) ->
 
     In doubt, by the journal: SENT (for this account and symbol, or a SEND too
     old to say) and not CLEARed since, or DOUBTed since its CLEAR. "Since" and
-    "today" are the journal's own: line order, and the one journal file in use
-    (it is archived, by rotate_journal, only once nothing in it is unfinished).
+    "today" are the journal's own, in line order: the archives of the latest
+    rotation day (see _day_archives), then the journal file in use.
     No clock is read: a clock that jumps can't hide an order. A line dated
     before the line above it is damage (see _parse_journal).
     Nothing is shown if the journal is missing, unreadable or has no BEGIN, or
     has a damaged line at or before this symbol's latest entry (or, with none,
     anywhere), or its last line is damaged: a damaged line may have been a SEND
-    of this very symbol.
+    of this very symbol. The same goes for each of those archives: one that
+    can't be read, doesn't begin properly or ends damaged shows nothing.
     """
     try:
-        journal = _journaled()
+        active = _journaled()
+        archived = [_parse_journal(p.read_bytes()) for p in _day_archives()]
     except OSError as exc:
         return f"the order journal can't be read ({exc})"
-    if journal.begun is None:
+    if active.begun is None:
         return "the order journal is missing, or doesn't begin properly"
+    events, damaged_lines, lines = [], [], 0
+    for journal in (*archived, active):
+        if journal.begun is None:
+            return "an archived order journal doesn't begin properly"
+        if journal is not active and journal.lines in journal.damaged_lines:
+            return "an archived order journal ends in a damaged line"
+        events += [(*event[:-1], event[-1] + lines) for event in journal.events]
+        damaged_lines += [number + lines for number in journal.damaged_lines]
+        lines += journal.lines
     mine = {}           # tag -> pending, for the SENDs that may be this symbol's
     latest = 0
-    for kind, tag, acct, sym, at, line in journal.events:
+    for kind, tag, acct, sym, at, line in events:
         if kind == _SEND_ENTRY:
             if sym is not None and (sym != symbol or acct != str(account_id)):
                 continue
@@ -1234,9 +1330,8 @@ def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) ->
         elif tag in mine:
             mine[tag] = kind == _DOUBT
             latest = max(latest, line)
-    first_damage = journal.damaged_lines[0] if journal.damaged_lines else None
-    if journal.damaged_lines and (journal.lines in journal.damaged_lines
-                                  or latest == 0 or first_damage <= latest):
+    if damaged_lines and (lines in damaged_lines
+                          or latest == 0 or damaged_lines[0] <= latest):
         return ("the order journal is damaged where it can't be told apart from an "
                 f"order in {symbol}")
     pending = [tag for tag, doubt in mine.items() if doubt and tag != exclude_tag]
@@ -1317,44 +1412,85 @@ async def replay_journal() -> None:
             logger.warning("Order journal checkpoint not saved: %s", exc)
 
 
+def _archives() -> list[tuple[int, str, Path]]:
+    """(sequence, rotation date, file) of every archived journal, in order."""
+    path = _journal_file()
+    pattern = re.compile(rf"{re.escape(path.stem)}\.(\d{{8}})\.r(\d+){re.escape(path.suffix)}")
+    try:
+        names = os.listdir(path.parent / "archive")
+    except FileNotFoundError:
+        return []
+    found = []
+    for name in names:
+        match = pattern.fullmatch(name)
+        if match:
+            found.append((int(match[2]), match[1], path.parent / "archive" / name))
+    return sorted(found)
+
+
+def _day_archives() -> list[Path]:
+    """The archives the fallback reads: all from the latest rotation's day,
+    which holds everything of the current trading day that has been archived.
+    The day is read from the names, not from a clock. Raises OSError."""
+    found = _archives()
+    if not found:
+        return []
+    active = os.stat(_journal_file()).st_ino if _journal_file().exists() else None
+    return [file for _, day, file in found
+            if day == found[-1][1]
+            and os.stat(file).st_ino != active]     # (a rotation cut short: read once)
+
+
 async def rotate_journal() -> bool:
     """Archive the journal once every order in it is finished. Never deletes it.
 
-    Only when no order at all is unfinished, so that the new journal, which
-    vouches only for orders created after it, leaves nothing out.
+    Run by the scheduler after market close only (16:00 IST), and only if the
+    database can be asked and shows every order in it final. Today's journal
+    stays. The swap holds the lock that journal writes take, so nothing is
+    written into a file while it is being archived; a line written after the
+    database was asked is carried into the new journal as well. (The lock is not
+    held while asking: a send in this process would block the event loop on it.)
     """
     path = _journal_file()
     try:
-        contents = _journaled()
+        snapshot = path.read_bytes()
     except OSError:
         return False
+    contents = _parse_journal(snapshot)
     if contents.begun is None and not contents and not contents.damaged:
         return False        # nothing there
     if contents.begun is not None and contents.begun.astimezone(IST).date() >= \
             datetime.now(IST).date():
         return False        # today's
-    if await store.any_unfinished():
-        return False
-    for tag in contents:
-        intent = await store.get(tag)
-        if intent is not None and intent.status in ACTIVE:
+    try:
+        if await store.any_unfinished():
             return False
+        for tag in contents:
+            intent = await store.get(tag)
+            if intent is not None and intent.status in ACTIVE:
+                return False
+    except Exception as exc:
+        logger.warning("Order journal not rotated: the database can't be asked: %s", exc)
+        return False
     archive = path.parent / "archive"
     archive.mkdir(exist_ok=True)
     with _locked_journal() as (fd, path):
-        stamp = f"{contents.begun.astimezone(IST).date():%Y%m%d}" if contents.begun \
-            else f"{datetime.now(IST):%Y%m%d}"
-        target = archive / f"{path.stem}.{stamp}-{datetime.now(IST):%H%M%S}{path.suffix}"
-        for n in range(1, 1000):        # (a clock set back must not reuse a name)
-            if not target.exists():
-                break
-            target = archive / (f"{path.stem}.{stamp}-{datetime.now(IST):%H%M%S}"
-                                f"-{n}{path.suffix}")
+        data = path.read_bytes()
+        if not data.startswith(snapshot):
+            return False    # another process rotated it meanwhile
+        late = data[len(snapshot):].lstrip(b"\n")
+        number = max((n for n, _, _ in _archives()), default=0) + 1
+        target = archive / f"{path.stem}.{datetime.now(IST):%Y%m%d}.r{number:05d}{path.suffix}"
         os.link(path, target)           # fails, rather than replaces, if the name is taken
-        os.unlink(path)
         _fsync_dir(archive)
+        # The new journal is complete before it takes the old one's place.
+        fresh = path.with_name(path.name + ".new")
+        with fresh.open("wb") as f:
+            f.write(_begin_entry(late) + late)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(fresh, path)
         _fsync_dir(path.parent)
-    _ensure_journal()
     logger.info("Order journal archived to %s", target)
     return True
 

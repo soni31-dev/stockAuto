@@ -294,3 +294,36 @@ False. `tests/test_kill_switch_audit.py`.
   the journal when it is down) whatever the caller thought, so a caller that
   spelled "in doubt" its own way and got it wrong still can't put a second order
   beside one (`test_in_doubt_everywhere.py`, `test_in_doubt_journal.py`).
+
+## 10. REVIEW_11: rotation, httpcore, and where the seal stops
+
+**Rotation** (this replaces what section 9 says about it). The journal is
+archived only by the scheduler's `journal_rotation` job at 16:00 IST, after the
+close (order recovery no longer does it, so never in trading hours), and only if
+the database can be asked, no order at all is unfinished, every order named in
+the file is final, and the file is not today's (so a day's journal is archived at
+the next day's job). The swap holds the same `flock` journal writes take: a SEND
+waits and lands in the new journal. The lock is **not** held while the database
+is asked (a send in the same process would block the event loop on it); anything
+written in that gap is carried into the new journal as well as staying in the
+archive. The new journal is written complete and then renamed over the old one,
+so there is no moment without one. The database-down fallback reads, in order,
+every archive of the latest rotation day (`<name>.<date>.r<sequence>`, the day
+read from the names, not a clock) and then the active journal; an archive that
+can't be read, doesn't begin properly or ends damaged refuses.
+`tests/test_journal_rotation.py`, `tests/test_review11_regressions.py`.
+
+**httpcore** (under httpx, and usable alone) is sealed on every class that takes
+a request, and `verify_sealed` checks it at startup.
+
+**Out of scope for the run-time seal: deliberate defeat.** Keeping a reference to
+a method from before the seal and putting it back (for example
+`http.client.HTTPConnection.putrequest`), or any monkeypatch that undoes the
+seal, is in the same class as digging through closures or the garbage collector.
+No seal inside one Python process can stop code written to defeat it, and
+`verify_sealed` checks at startup, not on each request. The seal is there to stop
+mistakes. What holds app code to this is the source guard
+(`test_order_path_guard.py`): outside `orders.py` it may not import
+`http.client`, `urllib3`, `httpcore`, `socket` or `subprocess`, reach into the
+internals of `http`, `urllib3`, `httpx`, `httpcore`, `requests` or `aiohttp`, or
+assign to anything of theirs. Like every source guard it is best effort.
