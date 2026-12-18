@@ -959,8 +959,127 @@ def new_tag() -> str:
     return "SA" + uuid.uuid4().hex[:24]
 
 
+# --- Symbol holds (migration 061) ---------------------------------------------------
+#
+# A working stop-loss LARGER than the position FYERS shows held would, if it triggered,
+# open the opposite position. stop_watchdog cancels it (confirmed at FYERS) and holds
+# the symbol. The hold is a database row: it is in force after a restart, before any
+# order path runs, and every gate below reads it from the database. It lapses with the
+# trading day and is released only on FYERS' word (stop_watchdog).
+
+OVERSIZED, NO_STOP, REVERSED = "OVERSIZED", "NO_STOP", "REVERSED"
+
+
+@dataclass(frozen=True)
+class Hold:
+    account_id: str
+    symbol: str
+    state: str                  # OVERSIZED: cancel not confirmed; NO_STOP: cancelled; REVERSED
+    stop_order_id: str | None
+    stop_quantity: int | None
+    held_quantity: int | None   # what FYERS showed held when last read
+    why: str
+
+
+_HOLD_COLUMNS = "account_id, symbol, state, stop_order_id, stop_quantity, held_quantity, why"
+# The last answer for each symbol, used ONLY when the database can't be read.
+_hold_seen: dict[tuple[str, str], Hold | None] = {}
+
+
+def _as_hold(row) -> Hold:
+    return Hold(str(row[0]), row[1], row[2], row[3], row[4], row[5], row[6])
+
+
+async def get_hold(account_id, symbol: str) -> Hold | None:
+    """Today's hold on this symbol, if any. Raises if the database can't be read."""
+    async with get_async_session() as s:
+        row = (await s.execute(text(
+            f"SELECT {_HOLD_COLUMNS} FROM symbol_holds WHERE account_id = :a AND symbol = :s "
+            f"AND created_at >= :midnight"),
+            {"a": str(account_id), "s": symbol, "midnight": _midnight()})).first()
+    hold = _as_hold(row) if row else None
+    _hold_seen[(str(account_id), symbol)] = hold
+    return hold
+
+
+async def known_hold(account_id, symbol: str) -> Hold | None:
+    """The hold on this symbol: from the database, or if that can't be read, what was
+    last known (nothing, in a process that never read it)."""
+    try:
+        return await get_hold(account_id, symbol)
+    except Exception as exc:
+        logger.error("Could not read %s's hold from the database: %s", symbol, exc)
+        return _hold_seen.get((str(account_id), symbol))
+
+
+async def holds_for(account_id) -> list[Hold]:
+    async with get_async_session() as s:
+        rows = (await s.execute(text(
+            f"SELECT {_HOLD_COLUMNS} FROM symbol_holds WHERE account_id = :a "
+            f"AND created_at >= :midnight ORDER BY symbol"),
+            {"a": str(account_id), "midnight": _midnight()})).all()
+    return [_as_hold(r) for r in rows]
+
+
+async def set_hold(account_id, symbol: str, state: str, why: str, *, stop_order_id=None,
+                   stop_quantity: int | None = None, held_quantity: int | None = None,
+                   session=None) -> None:
+    """Hold the symbol, or change the hold's state. What is not given is kept."""
+    sql = text(
+        "INSERT INTO symbol_holds (account_id, symbol, state, stop_order_id, stop_quantity, "
+        "held_quantity, why) VALUES (:a, :s, :st, :o, :q, :h, :w) "
+        "ON CONFLICT (account_id, symbol) DO UPDATE SET state = EXCLUDED.state, "
+        "stop_order_id = COALESCE(EXCLUDED.stop_order_id, symbol_holds.stop_order_id), "
+        "stop_quantity = COALESCE(EXCLUDED.stop_quantity, symbol_holds.stop_quantity), "
+        "held_quantity = COALESCE(EXCLUDED.held_quantity, symbol_holds.held_quantity), "
+        "why = EXCLUDED.why, updated_at = NOW()")
+    params = {"a": str(account_id), "s": symbol, "st": state,
+              "o": None if stop_order_id is None else str(stop_order_id),
+              "q": stop_quantity, "h": held_quantity, "w": why}
+    if session is not None:
+        await session.execute(sql, params)
+    else:
+        async with get_async_session() as s:
+            await s.execute(sql, params)
+            await s.commit()
+    _hold_seen.pop((str(account_id), symbol), None)
+
+
+async def release_hold(account_id, symbol: str) -> None:
+    async with get_async_session() as s:
+        await s.execute(text("DELETE FROM symbol_holds WHERE account_id = :a AND symbol = :s"),
+                        {"a": str(account_id), "s": symbol})
+        await s.commit()
+    _hold_seen[(str(account_id), symbol)] = None
+
+
+async def expire_holds() -> None:
+    """A hold lapses with its trading day (positions and day orders don't outlive it)."""
+    async with get_async_session() as s:
+        await s.execute(text("DELETE FROM symbol_holds WHERE created_at < :midnight"),
+                        {"midnight": _midnight()})
+        await s.commit()
+
+
+def hold_blocks(hold: Hold, purpose: str | None, quantity: int | None = None) -> str | None:
+    """Why this order may not be sent in the held symbol; None if it may.
+
+    Entries and closes: never. A stop-loss: only once the oversized one is confirmed
+    cancelled (NO_STOP), and no larger than what FYERS showed held. After a fill
+    during the cancel (REVERSED) nothing at all. Cancels aren't orders here: they are
+    never gated, and they can't open a position.
+    """
+    if (purpose == STOP_LOSS and hold.state == NO_STOP and quantity is not None
+            and hold.held_quantity is not None and 0 < int(quantity) <= hold.held_quantity):
+        return None
+    return (f"{hold.symbol} is on hold ({hold.state}): {hold.why}. Nothing is sent in it "
+            f"until it is settled with FYERS")
+
+
 async def is_blocked(account_id, symbol: str) -> bool:
-    """Is some order for this symbol in an unresolved state? Fails closed."""
+    """Is some order for this symbol in an unresolved state, or the symbol held? Fails closed."""
+    if await known_hold(account_id, symbol) is not None:
+        return True
     try:
         return bool(await store.unresolved(account_id, symbol))
     except Exception as exc:
@@ -1541,8 +1660,9 @@ async def note(tag: str, status: str, order_id=None, message=None) -> None:
 _ready: set[str] = set()
 
 
-async def symbol_in_doubt(account_id, symbol: str,
-                           exclude_tag: str | None = None) -> tuple[str | None, bool]:
+async def symbol_in_doubt(account_id, symbol: str, exclude_tag: str | None = None,
+                           purpose: str | None = None,
+                           quantity: int | None = None) -> tuple[str | None, bool]:
     """(why, from_journal): why an order may not be sent in this symbol because
     another one there is in doubt; None only if that is POSITIVELY known not to be.
 
@@ -1551,6 +1671,11 @@ async def symbol_in_doubt(account_id, symbol: str,
     doubt for this account and symbol (see journal_in_doubt). Never "go ahead"
     on a guess.
     """
+    hold = await known_hold(account_id, symbol)
+    if hold is not None:
+        why = hold_blocks(hold, purpose, quantity)
+        if why is not None:
+            return why, False
     try:
         doubts = [i for i in await store.in_doubt(account_id, symbol) if i.tag != exclude_tag]
     except Exception as exc:
@@ -1615,7 +1740,8 @@ async def send(
 
     # Nothing is sent beside an order that is in doubt (an UNKNOWN one, or one
     # whose cancel FYERS never confirmed): it may be working, and may fill.
-    why, from_journal = await symbol_in_doubt(account_id, symbol, tag)
+    why, from_journal = await symbol_in_doubt(
+        account_id, symbol, tag, purpose, payload.get("qty"))
     if why is None and from_journal and purpose == ENTRY:
         why = "the database can't be read, and no new position is opened without it"
     if why is not None:
@@ -1768,6 +1894,123 @@ def _shown_trigger(client, order_id) -> float | str | None:
 
 
 shown_trigger = _shown_trigger     # for the live test order: read-only
+
+
+SL_MARKET, SL_LIMIT = 3, 4         # FYERS order types: stop (SL-M), stop-limit (SL-L)
+
+
+@dataclass(frozen=True)
+class StopRow:
+    """A stop-loss order as FYERS' order book shows it. We send SL-M with no
+    limit; FYERS may hold it as a stop-limit with a limit below the trigger."""
+    id: str
+    status: int | None
+    type: int
+    side: int
+    quantity: int
+    filled: int
+    trigger: float
+    limit: float
+
+    @property
+    def working(self) -> bool:
+        return self.status in ORDER_LIVE and self.filled < self.quantity
+
+    def describe(self) -> str:
+        if self.type == SL_LIMIT:
+            return f"stop-limit, limit ₹{self.limit:g}"
+        return "SL-M" if self.type == SL_MARKET else f"type {self.type}"
+
+
+def stop_row(client, order_id) -> StopRow | str:
+    """This stop-loss's order-book row, ABSENT (FYERS doesn't list it) or
+    UNREADABLE. Read only; a row with a missing field is UNREADABLE, never a guess."""
+    try:
+        book = client._fyers_model.orderbook()
+        if not isinstance(book, dict) or book.get("s") != "ok":
+            return UNREADABLE
+        for o in book.get("orderBook") or []:
+            if str(o.get("id")) == str(order_id):
+                return _stop_row(o)
+        return ABSENT
+    except Exception as exc:
+        logger.warning("Order book unreadable (stop-loss %s): %s", order_id, exc)
+        return UNREADABLE
+
+
+def _stop_row(o: dict) -> StopRow:
+    return StopRow(
+        id=str(o["id"]), status=o.get("status"), type=int(o["type"]), side=int(o["side"]),
+        quantity=int(o["qty"]), filled=int(o.get("filledQty") or 0),
+        trigger=float(o.get("stopPrice") or 0), limit=float(o.get("limitPrice") or 0))
+
+
+def working_stops_in(client, symbol: str) -> list[StopRow] | None:
+    """Every working stop order (SL-M or stop-limit) the order book shows in this symbol,
+    ours or not; None if it can't be read. Read only."""
+    try:
+        book = client._fyers_model.orderbook()
+        if not isinstance(book, dict) or book.get("s") != "ok":
+            return None
+        return [row for row in (_stop_row(o) for o in book.get("orderBook") or []
+                                if o.get("symbol") == symbol and o.get("type") in (3, 4))
+                if row.working]
+    except Exception as exc:
+        logger.warning("Order book unreadable (stops in %s): %s", symbol, exc)
+        return None
+
+
+def traded_quantities(client, order_ids) -> dict[str, int] | None:
+    """Shares FYERS' trade book shows filled under each of these order numbers; None if
+    the trade book can't be read. Read only."""
+    wanted = {str(i) for i in order_ids}
+    try:
+        trades = client._fyers_model.tradebook()
+        if not isinstance(trades, dict) or trades.get("s") != "ok":
+            return None
+        found = {i: 0 for i in wanted}
+        for t in trades.get("tradeBook") or []:
+            number = str(t.get("orderNumber"))
+            if number in wanted:
+                found[number] += int(t.get("tradedQty") or 0)
+        return found
+    except Exception as exc:
+        logger.warning("Trade book unreadable: %s", exc)
+        return None
+
+
+def stop_protects(row: StopRow, trigger: float, quantity: int, side: int) -> tuple[bool, str]:
+    """Is this order a working stop-loss that does its job? Yes if FYERS shows SL-M, or
+    a stop-limit with the same trigger and quantity whose limit is on the protective
+    side (a sell: limit at or below the trigger; a buy: at or above). ``side`` is the
+    stop order's own side (-1 sell, 1 buy)."""
+    if not row.working:
+        return False, f"FYERS shows it not working (status {row.status}, filled {row.filled})"
+    if row.side != side:
+        return False, f"FYERS shows side {row.side}, not {side}"
+    if row.quantity != quantity:
+        return False, f"FYERS shows quantity {row.quantity}, not {quantity}"
+    if abs(row.trigger - trigger) >= 0.005:
+        return False, f"FYERS shows trigger {row.trigger:g}, not {trigger:g}"
+    if row.type == SL_MARKET:
+        return True, "SL-M"
+    if row.type != SL_LIMIT:
+        return False, f"FYERS shows order type {row.type}"
+    if row.limit <= 0:
+        return False, "FYERS shows a stop-limit with no limit price"
+    protective = row.limit <= trigger if side < 0 else row.limit >= trigger
+    if not protective:
+        return False, (f"the stop-limit's limit {row.limit:g} is on the wrong side of "
+                       f"its trigger {trigger:g}")
+    return True, f"stop-limit, limit ₹{row.limit:g}"
+
+
+def limit_breached(row: StopRow, price: float) -> bool:
+    """Has the market gone through this unfilled stop-limit's LIMIT price (a sell
+    stop: below it; a buy stop: above it)? An SL-M has no limit to go through."""
+    if row.type != SL_LIMIT or row.limit <= 0:
+        return False
+    return price < row.limit if row.side < 0 else price > row.limit
 
 
 def order_by_id(client, order_id, quantity: int | None = None) -> dict | str:

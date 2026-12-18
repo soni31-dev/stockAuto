@@ -147,6 +147,12 @@ async def _check(account_id: str, mode: str, manager) -> None:
             if _too_long(since[symbol]):
                 await _drop_symbol(account_id, mode, symbol, close)
 
+    # Live stop-losses as FYERS shows them, on the prices fetched just now.
+    if mode == LIVE:
+        from backend.services.stop_watchdog import check_stops
+        # Stopped for the day or flat: only the symbol holds are looked after.
+        await check_stops(account_id, manager, marks, act=bool(not reason and is_open))
+
 
 def _too_long(since: datetime) -> bool:
     return (_now() - since).total_seconds() >= get_settings().quote_outage_squareoff_seconds

@@ -171,7 +171,7 @@ function PositionRow({ position: p, flash, isExpanded, onToggle, confidenceData 
         <PnlCell value={p.unrealized_pnl} flash={flash} />
         <PnlCell value={p.realized_pnl} flash={null} />
         <td className="px-3 py-2 text-right">
-          <LiveStopLoss planned={p.sl_price} live={p.stop_loss_live} orderId={p.stop_loss_order_id} manual={p.stop_loss_manual} />
+          <LiveStopLoss planned={p.sl_price} live={p.stop_loss_live} orderId={p.stop_loss_order_id} manual={p.stop_loss_manual} type={p.stop_loss_type} limit={p.stop_loss_limit} />
         </td>
         <td className="px-3 py-2 text-right">{p.confidence_score !== null ? `${p.confidence_score.toFixed(1)}%` : '-'}</td>
         <td className="px-3 py-2 text-center">{p.timeframe}</td>

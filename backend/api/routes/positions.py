@@ -4,6 +4,7 @@ import asyncio
 import logging
 from types import SimpleNamespace
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -49,6 +50,10 @@ class PositionResponse(BaseModel):
     # sl_price above is only the planned price.
     stop_loss_live: bool = False
     stop_loss_order_id: str | None = None
+    # What FYERS last showed for it (the safety monitor reads it every 20 s):
+    # 3 = SL-M, 4 = stop-limit with this limit. None until first read.
+    stop_loss_type: int | None = None
+    stop_loss_limit: float | None = None
     # A stop-loss the user placed by hand in the FYERS app: working, not ours,
     # never touched by this app (see order_recovery.manual_stops).
     stop_loss_manual: bool = False
@@ -112,6 +117,11 @@ async def _manual_stops(positions, stops) -> dict[int, str | None]:
         return {}
 
 
+def _number(value, kind):
+    """The value as int/float if the row holds a number (NULL until the stop is first read)."""
+    return kind(value) if isinstance(value, (int, float, Decimal)) else None
+
+
 def _position_to_dict(p: Position, live_stop: str | None = None) -> dict:
     """Convert a Position ORM object to a dict for JSON serialization."""
     return {
@@ -131,6 +141,8 @@ def _position_to_dict(p: Position, live_stop: str | None = None) -> dict:
         "account_id": str(p.account_id),
         "stop_loss_live": live_stop is not None,
         "stop_loss_order_id": live_stop,
+        "stop_loss_type": _number(getattr(p, "sl_order_type", None), int),
+        "stop_loss_limit": _number(getattr(p, "sl_limit_price", None), float),
     }
 
 

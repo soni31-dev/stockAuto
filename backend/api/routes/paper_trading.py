@@ -1117,6 +1117,12 @@ async def _close_live(
 
     flat = f"{reason}|BROKER_ALREADY_FLAT"
 
+    # A held symbol (its stop-loss didn't match the position): nothing is touched. Closing
+    # would cancel the stop first, and its replacement is held back too.
+    hold = await orders.known_hold(account_id, symbol)
+    if hold is not None:
+        return await refuse(orders.hold_blocks(hold, orders.CLOSE))
+
     # 0. An earlier close or stop-loss may have been sent without an answer.
     settled = await settle_position_exits(fyers_client, position, db_session)
     try:

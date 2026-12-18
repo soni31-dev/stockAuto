@@ -66,6 +66,26 @@ async def reconcile_account(client, account_id: str) -> bool:
     return True
 
 
+# What of a FYERS position row is logged: numbers and names only.
+POSITION_LOG_FIELDS = ("symbol", "netQty", "qty", "buyQty", "sellQty", "side", "productType")
+
+
+def position_row(client, symbol: str) -> dict | None:
+    """FYERS' raw positions row for ``symbol`` (its logged fields only); {} if FYERS
+    lists none (flat); None if it can't be read."""
+    try:
+        resp = client._fyers_model.positions()
+        if not isinstance(resp, dict) or resp.get("s") != "ok":
+            return None
+        for p in resp.get("netPositions") or []:
+            if p.get("symbol") == symbol:
+                return {k: p[k] for k in POSITION_LOG_FIELDS if k in p}
+        return {}
+    except Exception as exc:
+        logger.warning("Broker positions unreadable: %s", exc)
+        return None
+
+
 def broker_positions(client) -> dict[str, int] | None:
     """Net quantity by symbol; None if it can't be read."""
     try:
@@ -201,14 +221,55 @@ async def unprotected_positions() -> list[dict]:
         out.append({"position_id": p.id, "account_id": str(p.account_id), "symbol": p.symbol,
                     "direction": p.direction, "quantity": p.quantity,
                     "unresolved_order": bool(waiting)})
+    # A working stop-loss that doesn't cover all of the position (stop_watchdog).
+    from backend.services.stop_watchdog import uncovered_quantity
+    try:
+        holds = {(h.account_id, h.symbol): h for a in {str(p.account_id) for p in rows}
+                 for h in await orders.holds_for(a)}
+    except Exception as exc:
+        logger.error("Holds unreadable for the no-stop-loss list: %s", exc)
+        holds = {}
+    listed = {e["position_id"] for e in out}
+    for p in rows:
+        if p.id in listed:
+            continue
+        hold = holds.get((str(p.account_id), p.symbol))
+        shares = uncovered_quantity(p.id)
+        base = {"position_id": p.id, "account_id": str(p.account_id), "symbol": p.symbol,
+                "direction": p.direction, "quantity": p.quantity}
+        if hold is not None and hold.state == orders.REVERSED:
+            out.append({**base, "unresolved_order": True, "reversed": True})
+        elif hold is not None:
+            out.append({**base, "unresolved_order": True, "stop_too_large": True})
+        elif shares:
+            out.append({**base, "unresolved_order": False, "uncovered_quantity": shares})
+    # A position with no stop-loss left after the oversized one was cancelled is listed
+    # above like any other with none; its hold only limits what may be placed.
+    for e in out:
+        h = holds.get((e["account_id"], e["symbol"]))
+        if h is not None and h.state == orders.NO_STOP:
+            e["held_quantity"] = h.held_quantity
+        elif h is not None and h.state == orders.REVERSED:
+            e["reversed"] = True
     return out
 
 
 UNPROTECTED_REPEAT_SECONDS = 5 * 60
 
 
-def no_stop_text(symbol: str, unresolved_order: bool) -> str:
+def no_stop_text(symbol: str, unresolved_order: bool, uncovered_quantity: int | None = None,
+                 stop_too_large: bool = False, reversed_hold: bool = False) -> str:
     short = symbol.replace("NSE:", "").replace("-EQ", "")
+    if reversed_hold:
+        return (f"🚨 {short}: its oversized stop-loss FILLED while it was being cancelled, so "
+                f"the position may now be REVERSED. CHECK FYERS NOW. No orders are sent in "
+                f"{short}.")
+    if uncovered_quantity:
+        return (f"⚠ {short}: {uncovered_quantity} shares have NO STOP-LOSS (its stop-loss "
+                f"covers less than the position). Check FYERS.")
+    if stop_too_large:
+        return (f"⚠ {short}: its stop-loss is LARGER than the position, so it could open the "
+                f"opposite position. No orders are sent in {short} until you fix it in FYERS.")
     if unresolved_order:
         return (f"⚠ {short} has NO STOP-LOSS — unresolved order. "
                 f"Check FYERS and press Resolve.")
@@ -231,7 +292,7 @@ async def alert_unprotected(context: str) -> None:
         _unprotected_alerted[p["position_id"]] = now
         await send_critical_alert(
             f"no-stop-loss:{p['position_id']}:{now}",     # a new key: never held back
-            f"{no_stop_text(p['symbol'], p['unresolved_order'])} "
+            f"{no_stop_text(p['symbol'], p['unresolved_order'], p.get('uncovered_quantity'), p.get('stop_too_large', False), p.get('reversed', False))} "
             f"(account {p['account_id']}, {p['direction']} {p['quantity']})")
     for gone in set(_unprotected_alerted) - {p["position_id"] for p in current}:
         del _unprotected_alerted[gone]      # protected again, or closed

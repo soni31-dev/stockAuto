@@ -23,7 +23,11 @@ for f in $applied; do
 done
 [ "${2:-}" = "--yes" ] || { echo "Add --yes to do it."; exit 0; }
 
+# All in ONE transaction (-1): if any step fails, none is undone. Each file wraps
+# itself in BEGIN/COMMIT, which would end the transaction early, so those lines go.
+{ for f in $applied; do
+    grep -vE '^(BEGIN|COMMIT);[[:space:]]*$' "database/schemas/migrations/down/$f"
+done; } | $PSQL -X -q -1 -v ON_ERROR_STOP=1
 for f in $applied; do
-    $PSQL -X -q -v ON_ERROR_STOP=1 < "database/schemas/migrations/down/$f"
     echo "undone:    $f"
 done

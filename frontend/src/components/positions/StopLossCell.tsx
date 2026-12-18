@@ -11,11 +11,15 @@ export function LiveStopLoss({
   live,
   orderId,
   manual = false,
+  type = null,
+  limit = null,
 }: {
   planned: number | null
   live: boolean
   orderId: string | null
   manual?: boolean
+  type?: number | null
+  limit?: number | null
 }) {
   return (
     <span className="flex flex-col items-end gap-0.5" data-testid="stop-loss">
@@ -23,7 +27,13 @@ export function LiveStopLoss({
       {manual && !live ? (
         <span className="text-xs text-profit">✅ SL live at FYERS (placed manually)</span>
       ) : live ? (
-        <span className="text-xs text-profit">✅ SL live at FYERS (order id {orderId})</span>
+        <span className="text-xs text-profit">
+          ✅ SL live at FYERS (
+          {type === 4 && limit
+            ? `stop-limit, limit ₹${formatPrice(limit)}`
+            : `order id ${orderId}`}
+          )
+        </span>
       ) : (
         <span className="text-xs font-bold text-loss">❌ NO LIVE STOP-LOSS</span>
       )}

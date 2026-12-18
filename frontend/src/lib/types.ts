@@ -69,6 +69,9 @@ export interface Position {
   // or UNKNOWN. sl_price is only the planned price.
   stop_loss_live: boolean
   stop_loss_order_id: string | null
+  // What FYERS last showed for it: 3 = SL-M, 4 = stop-limit with this limit.
+  stop_loss_type?: number | null
+  stop_loss_limit?: number | null
   // A stop-loss you placed yourself in the FYERS app: working, and never
   // modified or cancelled by this app.
   stop_loss_manual?: boolean
@@ -430,6 +433,14 @@ export interface UnprotectedPosition {
   quantity: number
   unresolved_order: boolean
   warning: string
+  // Its stop-loss covers less than the position: this many shares have none.
+  uncovered_quantity?: number
+  // Its stop-loss is larger than the position: nothing is sent in the symbol.
+  stop_too_large?: boolean
+  // Its oversized stop-loss was cancelled: a new one may cover this many shares.
+  held_quantity?: number
+  // That stop-loss filled during the cancel: the position may be reversed.
+  reversed?: boolean
 }
 
 /** What FYERS showed for a stock. Information only: its books can lag. */

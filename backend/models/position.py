@@ -1,6 +1,7 @@
 """Position ORM model for tracking open positions with SL orders."""
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, event, func
+from sqlalchemy import (
+    Boolean, DateTime, ForeignKey, Integer, Numeric, SmallInteger, String, event, func)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -25,6 +26,9 @@ class Position(Base):
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     sl_price: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False)
     sl_order_id: Mapped[str | None] = mapped_column(String(100), default=None)
+    # The stop-loss as FYERS last showed it (migration 060): 3 = SL-M, 4 = stop-limit.
+    sl_order_type: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    sl_limit_price: Mapped[float | None] = mapped_column(Numeric(12, 4), default=None)
     status: Mapped[str] = mapped_column(String(20), default="OPEN")
     opened_at = mapped_column(
         DateTime(timezone=True), server_default=func.now()

@@ -74,8 +74,11 @@ async def list_unresolved(username: str = Depends(get_current_user)):
 @router.get("/unprotected")
 async def list_unprotected(username: str = Depends(get_current_user)):
     """Open live positions with no stop-loss at the broker: the red banner."""
-    return {"positions": [{**p, "warning": no_stop_text(p["symbol"], p["unresolved_order"])}
-                          for p in await unprotected_positions()]}
+    return {"positions": [
+        {**p, "warning": no_stop_text(p["symbol"], p["unresolved_order"],
+                                      p.get("uncovered_quantity"), p.get("stop_too_large", False),
+                                      p.get("reversed", False))}
+        for p in await unprotected_positions()]}
 
 
 @router.get("/{tag}/fyers")
@@ -129,8 +132,10 @@ async def _live_position(position_id: int) -> Position:
     return position
 
 
-def _plan(position: Position, client) -> dict:
-    """Re-read FYERS' positions: what a manual order would be for."""
+def _plan(position: Position, client, sized_from_fyers: bool = False) -> dict:
+    """Re-read FYERS' positions: what a manual order would be for. ``sized_from_fyers``:
+    a stop-loss for a position whose oversized stop was cancelled (symbol hold NO_STOP):
+    it is sized from what FYERS holds, whatever our records say."""
     held = broker_positions(client) if client is not None else None
     sign = 1 if position.direction == "LONG" else -1
     net = None if held is None else held.get(position.symbol)
@@ -143,7 +148,7 @@ def _plan(position: Position, client) -> dict:
         problem = "FYERS doesn't list this position"
     elif net * sign <= 0:
         problem = f"FYERS shows {net}, not a {position.direction} position"
-    elif abs(net) != position.quantity:
+    elif abs(net) != position.quantity and not sized_from_fyers:
         problem = (f"FYERS has {abs(net)}, our records {position.quantity}: "
                    f"fix it in FYERS first")
     return {"fyers_quantity": net, "quantity": abs(net) if net else 0, "problem": problem}
@@ -154,7 +159,8 @@ async def manual_preview(position_id: int, username: str = Depends(require_admin
     """Step 1: what a manual close or stop-loss would send, from FYERS now."""
     position = await _live_position(position_id)
     client = _client(position.account_id)
-    plan = _plan(position, client)
+    hold = await orders.known_hold(position.account_id, position.symbol)
+    plan = _plan(position, client, hold is not None and hold.state == orders.NO_STOP)
     quarantined = await orders.store.quarantined(position.account_id, position.symbol)
     live = (await live_stop_ids([position]))[position.id]
     left = await wait_left_seconds([i for i in quarantined if not i.order_id])
@@ -191,7 +197,9 @@ async def _manual(position_id: int, body: ManualOrder, username: str, action: st
             raise HTTPException(status_code=400,
                                 detail=f"Requires confirm='{word} {short(position.symbol)}'")
         client = _client(position.account_id)
-        plan = _plan(position, client)       # read again, now
+        hold = await orders.known_hold(position.account_id, position.symbol)
+        plan = _plan(position, client,        # read again, now
+                     word == "STOP" and hold is not None and hold.state == orders.NO_STOP)
         if plan["problem"]:
             raise HTTPException(status_code=409, detail=plan["problem"])
         if plan["quantity"] != body.quantity:

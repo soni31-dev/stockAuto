@@ -51,12 +51,15 @@ export default function NoStopLossBanner() {
           {/* While an order is unresolved, Resolve comes first: nothing else can be sent. */}
           {!p.unresolved_order && (
             <span className="flex gap-2">
-              <button
-                className="rounded bg-white/15 hover:bg-white/25 px-2 py-1"
-                onClick={() => setManual({ id: p.position_id, action: 'stop' })}
-              >
-                Place stop-loss…
-              </button>
+              {/* A stop-loss for the whole position beside a partial one would be too big. */}
+              {!p.uncovered_quantity && (
+                <button
+                  className="rounded bg-white/15 hover:bg-white/25 px-2 py-1"
+                  onClick={() => setManual({ id: p.position_id, action: 'stop' })}
+                >
+                  Place stop-loss…
+                </button>
+              )}
               <button
                 className="rounded bg-white/15 hover:bg-white/25 px-2 py-1"
                 onClick={() => setManual({ id: p.position_id, action: 'close' })}

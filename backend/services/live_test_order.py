@@ -30,7 +30,7 @@ from backend.models.position import Position
 from backend.services import orders
 from backend.services.critical_alert import send_critical_alert
 from backend.services.order_recovery import (
-    broker_positions, log_decision, restore_stop_after_rejection)
+    broker_positions, log_decision, position_row, restore_stop_after_rejection)
 
 logger = logging.getLogger(__name__)
 
@@ -148,10 +148,23 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
                 trigger=sl_payload["stopPrice"], message=resp.message):
         return bought, price, None
     found = await _wait_for(client, sl_tag, lambda f: f["status"] in orders.ORDER_LIVE)
-    if not step("stop-loss working", isinstance(found, dict)
-                and found["status"] in orders.ORDER_LIVE,
-                found=found if isinstance(found, dict) else str(found)):
-        return bought, price, None
+    live = isinstance(found, dict) and found["status"] in orders.ORDER_LIVE
+    # FYERS may hold our SL-M as a stop-limit with a limit below the trigger. That is
+    # a working stop-loss as long as it has the same trigger and quantity and its
+    # limit is on the protective side; FYERS' actual type and limit are recorded.
+    shown_stop = orders.stop_row(client, found["id"]) if live else None
+    protects, how = (orders.stop_protects(shown_stop, sl_payload["stopPrice"], 1,
+                                          sl_payload["side"])
+                     if isinstance(shown_stop, orders.StopRow)
+                     else (False, "FYERS' order book doesn't show it"))
+    if not step("stop-loss working", live and protects,
+                found=found if isinstance(found, dict) else str(found),
+                fyers_shows=(shown_stop.describe() if isinstance(shown_stop, orders.StopRow)
+                             else None),
+                fyers_type=shown_stop.type if isinstance(shown_stop, orders.StopRow) else None,
+                fyers_limit=shown_stop.limit if isinstance(shown_stop, orders.StopRow) else None,
+                message=how):
+        return bought, price, (found["id"] if live else None)
     sl_id = found["id"]
 
     # Tighten it by one tick, through the only code that may (orders.modify_stop),
@@ -175,6 +188,10 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
                   f"the change failed ({change.message}); the original stop-loss "
                   f"({trigger}) is kept" if not change.success else
                   f"FYERS shows {shown!r}, not {tighter_by_a_tick}"))
+    after = orders.stop_row(client, sl_id)       # FYERS recomputes the limit on a move
+    if isinstance(after, orders.StopRow):
+        logger.warning("LIVE TEST ORDER %s stop-loss after the move: FYERS shows %s, "
+                       "trigger %g", symbol, after.describe(), after.trigger)
     if tightened:
         trigger = tighter_by_a_tick
     elif change.unknown and isinstance(shown, float):
@@ -221,6 +238,44 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
         return bought, price, None
     await orders.note(close_tag, orders.FILLED, found["id"])
 
-    net = (broker_positions(client) or {}).get(symbol)
-    step("FYERS shows it flat", net == 0, fyers_quantity=net)
+    await _check_flat(client, symbol, step, bought, found["id"])
     return None, price, None        # sold: nothing left to manage
+
+
+async def _check_flat(client, symbol: str, step, bought_id: str, sold_id: str) -> None:
+    """FYERS' positions can trail its order book by a moment: ask again, for up to
+    POLLS tries. Flat is positive evidence only: the symbol's row shows net 0, or FYERS
+    lists NO row for it and its trade book shows this order's buy and its sell filled
+    for the same quantity. A row still showing shares is never flat, and neither is a
+    missing row with nothing to show for it; either fails, with the raw data."""
+    row, fills = None, None
+    for _ in range(POLLS):
+        row = position_row(client, symbol)
+        if row == {}:       # FYERS lists no position for the symbol
+            fills = orders.traded_quantities(client, [bought_id, sold_id])
+            if fills and fills[str(bought_id)] > 0 \
+                    and fills[str(bought_id)] == fills[str(sold_id)]:
+                step("FYERS shows it flat", True, fyers_quantity=None, fyers_row=row,
+                     trade_book=fills, message=(
+                         f"FYERS lists no position, and its trade book shows "
+                         f"{fills[str(bought_id)]} bought and sold"))
+                return
+        elif row and _row_net(row) == 0:
+            step("FYERS shows it flat", True, fyers_quantity=0, fyers_row=row)
+            return
+        await asyncio.sleep(POLL_SECONDS)
+    held = _row_net(row) if row else None
+    step("FYERS shows it flat", False, fyers_quantity=held, fyers_row=row, trade_book=fills,
+         message=("FYERS' positions can't be read" if row is None else
+                  "FYERS lists no position, and its trade book doesn't show the buy and the "
+                  "sell filled for the same quantity" if row == {} else
+                  "FYERS' position has no quantity" if held is None else
+                  f"FYERS still shows {held}"))
+
+
+def _row_net(row: dict) -> int | None:
+    """The signed quantity of a FYERS positions row; None if it has neither field."""
+    for field in ("netQty", "qty"):
+        if row.get(field) is not None:
+            return int(row[field])
+    return None
