@@ -89,6 +89,9 @@ class _FakeFyers:
     def __init__(self, entry_resp, sl_resp=None):
         self._responses = [entry_resp, sl_resp]
         self._calls = []
+        self._fyers_model = MagicMock()
+        self._fyers_model.positions.return_value = {
+            "s": "ok", "netPositions": [{"symbol": _req("LONG").symbol, "netQty": 10**6}]}
 
     async def place_order(self, payload):
         self._calls.append(payload)
@@ -171,7 +174,7 @@ async def test_entry_exception_returned_as_failure():
 
     res = await execute_live_trade(fy, _req("LONG"), db)
     assert res.success is False
-    assert res.error_code == "ENTRY_EXCEPTION"
+    assert res.error_code == "ENTRY_UNKNOWN"   # it may have reached FYERS
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from backend.api.auth import verify_token
+from backend.core.config import get_settings
 from backend.database import get_async_session
 
 logger = logging.getLogger(__name__)
@@ -43,3 +44,11 @@ async def get_current_user(
             detail="Invalid token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+async def require_admin(username: str = Depends(get_current_user)) -> str:
+    """Only the configured admin user may call the route (403 otherwise)."""
+    if username != get_settings().admin_username:
+        logger.warning("Admin-only action refused for user %s", username)
+        raise HTTPException(status_code=403, detail="Admin permission required")
+    return username

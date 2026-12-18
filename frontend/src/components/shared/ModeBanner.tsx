@@ -1,12 +1,17 @@
 import { useEffect, useState } from 'react'
+import { toast } from 'sonner'
 import api from '@/lib/api'
-import type { ConfigParameter } from '@/lib/types'
+import { usePolling } from '@/hooks/usePolling'
+import { getErrorDetail, isRateLimited } from '@/lib/utils'
+import type { ConfigParameter, TradingSettingsAccount, TradingSettingsResponse } from '@/lib/types'
+
+interface LiveReadiness {
+  allow_live_trading: boolean
+  telegram_configured: boolean
+}
 
 interface ModeStatus {
   live_trading_enabled: boolean
-  live_max_position_value: number
-  live_daily_loss_cap: number
-  live_min_confidence: number
   live_entry_start: string
   live_entry_end: string
   scan_universe_mode: string
@@ -17,6 +22,35 @@ export default function ModeBanner() {
   const [toggling, setToggling] = useState(false)
   const [togglingUniverse, setTogglingUniverse] = useState(false)
   const [showConfirm, setShowConfirm] = useState(false)
+  const [accounts, setAccounts] = useState<TradingSettingsAccount[]>([])
+  const [readiness, setReadiness] = useState<LiveReadiness | null>(null)
+  const [testing, setTesting] = useState(false)
+
+  // The limits each account would trade live with, and what else live needs.
+  useEffect(() => {
+    if (!showConfirm) return
+    api
+      .get<TradingSettingsResponse>('/api/v1/trading-settings')
+      .then((res) => setAccounts(res.data.accounts))
+      .catch(() => setAccounts([]))
+    api
+      .get<LiveReadiness>('/api/v1/paper-trading/live-readiness')
+      .then((res) => setReadiness(res.data))
+      .catch(() => setReadiness(null))
+  }, [showConfirm])
+
+  const sendTestAlert = async () => {
+    setTesting(true)
+    try {
+      const res = await api.post<{ delivered: boolean }>('/api/v1/system/alerts/test')
+      if (res.data.delivered) toast.success('Test alert sent: check Telegram')
+      else toast.error('Test alert NOT delivered: check the Telegram bot token and chat id')
+    } catch (e) {
+      toast.error(`Test alert not sent: ${getErrorDetail(e) ?? 'request failed'}`)
+    } finally {
+      setTesting(false)
+    }
+  }
 
   const fetchStatus = async () => {
     try {
@@ -32,32 +66,29 @@ export default function ModeBanner() {
         paperParams.find((p: ConfigParameter) => p.parameter_name === name)?.parameter_value
       setStatus({
         live_trading_enabled: getLive('live_trading_enabled') === 'true',
-        live_max_position_value: parseFloat(getLive('live_max_position_value') ?? '0'),
-        live_daily_loss_cap: parseFloat(getLive('live_daily_loss_cap') ?? '0'),
-        live_min_confidence: parseInt(getLive('live_min_confidence') ?? '65'),
         live_entry_start: getLive('live_entry_start') ?? '09:30',
         live_entry_end: getLive('live_entry_end') ?? '14:45',
         scan_universe_mode: getPaper('scan_universe_mode') ?? '80',
       })
-    } catch {
-      setStatus(null)
+    } catch (err) {
+      if (!isRateLimited(err)) setStatus(null)
     }
   }
 
   useEffect(() => {
     fetchStatus()
-    const id = setInterval(fetchStatus, 30000)
-    return () => clearInterval(id)
   }, [])
+  usePolling(fetchStatus, 30_000)
 
   const handleToggleLive = async () => {
     setToggling(true)
     setShowConfirm(false)
     try {
-      await api.post('/api/v1/paper-trading/toggle-live')
+      await api.post('/api/v1/paper-trading/toggle-live',
+        status?.live_trading_enabled ? {} : { confirm: 'ENABLE LIVE TRADING' })
       await fetchStatus()
     } catch (e) {
-      console.error('Toggle failed', e)
+      toast.error(`Trading mode not changed: ${getErrorDetail(e) ?? 'request failed'}`)
     } finally {
       setToggling(false)
     }
@@ -69,7 +100,7 @@ export default function ModeBanner() {
       await api.post('/api/v1/paper-trading/toggle-universe')
       await fetchStatus()
     } catch (e) {
-      console.error('Universe toggle failed', e)
+      toast.error(`Scan universe not changed: ${getErrorDetail(e) ?? 'request failed'}`)
     } finally {
       setTogglingUniverse(false)
     }
@@ -90,10 +121,33 @@ export default function ModeBanner() {
               Real money is at risk. Confirm only if the system has been validated.
             </p>
             <div className="text-xs text-gray-400 mb-4 space-y-1">
-              <div>Max per trade: ₹{(status?.live_max_position_value ?? 0).toLocaleString('en-IN')}</div>
-              <div>Daily loss cap: ₹{(status?.live_daily_loss_cap ?? 0).toLocaleString('en-IN')}</div>
-              <div>Min confidence: {status?.live_min_confidence}%</div>
+              {accounts.map((a) => (
+                <div key={a.account_id}>
+                  <strong>{a.account_name}</strong>:{' '}
+                  {a.live
+                    ? `₹${a.live.total_capital.toLocaleString('en-IN')} capital, max ₹${a.live.max_capital_per_trade.toLocaleString('en-IN')}/trade, loss limit ₹${a.live.daily_loss_limit.toLocaleString('en-IN')}/day`
+                    : 'no live settings, so it will not trade'}
+                </div>
+              ))}
               <div>Trading window: {status?.live_entry_start}–{status?.live_entry_end} IST</div>
+            </div>
+            <div className="text-xs mb-4 space-y-1 border-t border-gray-700 pt-3">
+              <div className={readiness?.allow_live_trading ? 'text-green-400' : 'text-red-400'}>
+                Server master switch ALLOW_LIVE_TRADING:{' '}
+                <strong>{readiness ? (readiness.allow_live_trading ? 'ON' : 'OFF') : '?'}</strong>
+                {readiness && !readiness.allow_live_trading && ' (set it in the server .env first)'}
+              </div>
+              <div className={readiness?.telegram_configured ? 'text-gray-300' : 'text-red-400'}>
+                Telegram: {readiness?.telegram_configured ? 'configured' : 'NOT configured'}.
+                Going live first sends a Telegram message, and is refused if it can't.
+              </div>
+              <button
+                onClick={sendTestAlert}
+                disabled={testing}
+                className="px-3 py-1 rounded-md bg-gray-700 text-gray-100 hover:bg-gray-600 disabled:opacity-40"
+              >
+                {testing ? 'Sending…' : 'Send test alert'}
+              </button>
             </div>
             <div className="flex gap-3">
               <button
@@ -104,7 +158,8 @@ export default function ModeBanner() {
               </button>
               <button
                 onClick={handleToggleLive}
-                className="flex-1 px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 text-sm font-bold"
+                disabled={readiness !== null && !readiness.allow_live_trading}
+                className="flex-1 px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 text-sm font-bold disabled:opacity-40"
               >
                 Yes, Go LIVE
               </button>
@@ -172,9 +227,6 @@ export default function ModeBanner() {
               <span className="font-bold text-red-200">REAL MONEY</span>
               {status && (
                 <span className="text-xs text-red-200/80 hidden md:inline">
-                  | Max ₹{status.live_max_position_value.toLocaleString('en-IN')}/trade
-                  | Loss cap ₹{status.live_daily_loss_cap.toLocaleString('en-IN')}
-                  | Min conf {status.live_min_confidence}%
                   | {status.live_entry_start}–{status.live_entry_end} IST
                 </span>
               )}

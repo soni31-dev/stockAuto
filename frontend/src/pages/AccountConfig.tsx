@@ -1,14 +1,25 @@
 import { useEffect, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
+import { toast } from 'sonner'
 import api from '@/lib/api'
+import { getErrorDetail } from '@/lib/utils'
 
 interface ConfigParam {
   parameter_name: string
-  parameter_value: string
-  global_value: string
+  effective_value: string
+  source: string // "account_override" | "system_default"
   data_type: string
-  is_override: boolean
+  default_value: string | null
 }
+
+// Set on the Trading Settings page instead.
+const IN_TRADING_SETTINGS = new Set([
+  'capital_amount', 'risk_per_trade_pct', 'daily_loss_limit_pct',
+  'max_symbol_allocation_pct', 'max_open_positions',
+])
+
+const visible = (params: ConfigParam[] = []) =>
+  params.filter((p) => !IN_TRADING_SETTINGS.has(p.parameter_name))
 
 export default function AccountConfig() {
   const { accountId } = useParams<{ accountId: string }>()
@@ -25,8 +36,8 @@ export default function AccountConfig() {
       api.get(`/api/v1/accounts/${accountId}/config`),
     ]).then(([acctRes, cfgRes]) => {
       setAccountName(acctRes.data.account_name || '')
-      setParams(cfgRes.data.parameters || [])
-    }).catch(console.error).finally(() => setLoading(false))
+      setParams(visible(cfgRes.data.parameters))
+    }).catch((err) => toast.error(getErrorDetail(err) ?? 'Failed to load the config')).finally(() => setLoading(false))
   }, [accountId])
 
   const handleChange = (name: string, value: string) => {
@@ -36,12 +47,16 @@ export default function AccountConfig() {
   const save = async () => {
     setSaving(true)
     try {
-      await api.patch(`/api/v1/accounts/${accountId}/config`, { parameters: changes })
+      // The API takes one parameter per request.
+      for (const [parameter_name, parameter_value] of Object.entries(changes)) {
+        await api.patch(`/api/v1/accounts/${accountId}/config`, { parameter_name, parameter_value })
+      }
       const res = await api.get(`/api/v1/accounts/${accountId}/config`)
-      setParams(res.data.parameters || [])
+      setParams(visible(res.data.parameters))
       setChanges({})
+      toast.success('Overrides saved')
     } catch (err) {
-      console.error('Failed to save config', err)
+      toast.error(`Not saved: ${getErrorDetail(err) ?? 'request failed'}`)
     } finally {
       setSaving(false)
     }
@@ -58,7 +73,8 @@ export default function AccountConfig() {
       </div>
 
       <p className="text-sm text-muted-foreground">
-        Override global configuration for this account. Empty values use the global default.
+        Override global configuration for this account. Capital and risk limits are on the{' '}
+        <Link to="/trading-settings" className="underline">Trading Settings</Link> page.
       </p>
 
       <div className="border border-border rounded-lg overflow-hidden">
@@ -74,13 +90,14 @@ export default function AccountConfig() {
             {params.map((p) => (
               <tr key={p.parameter_name} className="border-b border-border">
                 <td className="px-4 py-2 font-medium">{p.parameter_name.replace(/_/g, ' ')}</td>
-                <td className="px-4 py-2 text-muted-foreground">{p.global_value}</td>
+                <td className="px-4 py-2 text-muted-foreground">{p.default_value ?? '—'}</td>
                 <td className="px-4 py-2">
                   <input
                     type="text"
                     className="w-full px-2 py-1 bg-background border border-border rounded text-sm"
-                    defaultValue={p.is_override ? p.parameter_value : ''}
-                    placeholder={p.global_value}
+                    aria-label={p.parameter_name}
+                    defaultValue={p.source === 'account_override' ? p.effective_value : ''}
+                    placeholder={p.effective_value ?? ''}
                     onChange={(e) => handleChange(p.parameter_name, e.target.value)}
                   />
                 </td>

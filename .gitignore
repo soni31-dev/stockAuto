@@ -5,6 +5,7 @@ config/.env
 .env
 *.env
 !.env.template
+!config/.env.test
 
 # Python
 __pycache__/

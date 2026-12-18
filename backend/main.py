@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from backend.api.auth import verify_token
 from backend.api.middleware.rate_limit import RateLimitMiddleware
-from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, paper_trading, positions, system, trades, watchlist
+from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, orders, paper_trading, positions, system, trades, trading_settings, watchlist
 from backend.api.routes.positions import ws_router as positions_ws_router
 from backend.api.routes.system import trading_router
 from backend.database import close_engine, get_async_session
@@ -25,10 +25,16 @@ async def lifespan(app: FastAPI):
     setup_logging()
     logger.info("stock_Automation API starting up")
 
+    # Fatal, unlike the steps below: nothing but backend/services/orders.py may
+    # build the FYERS SDK or reach its order endpoints. Raises if that's not so.
+    from backend.services.orders import verify_sealed
+    verify_sealed()
+
     # Auto-connect all active accounts with TOTP on startup
     # Use a lock file to ensure only one worker runs this
     import os
     import fcntl
+    lock_fd = None
     lock_path = "/tmp/stock_automation_startup.lock"
     try:
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY)
@@ -88,6 +94,10 @@ async def lifespan(app: FastAPI):
                         fyers_clients=fyers_clients,
                     )
                 logger.info("Crash recovery completed for %d accounts", len(fyers_clients))
+            # Open positions on accounts that failed to connect are not
+            # reconciled above — say so instead of skipping them silently.
+            from backend.api.routes.paper_trading import _alert_unmanaged_live_positions
+            await _alert_unmanaged_live_positions("Startup recovery")
         except Exception as e:
             logger.warning("Crash recovery failed (non-fatal): %s", e)
 
@@ -139,6 +149,16 @@ async def lifespan(app: FastAPI):
             orchestrator.set_run_stock_selection(_execute_stock_selection)
             orchestrator.set_run_regime_check(_execute_regime_check)
             orchestrator.set_run_fii_dii(_execute_fii_dii_scrape)
+            from backend.services.orders import rotate_journal
+            orchestrator.set_rotate_journal(rotate_journal)
+
+            from backend.services.loss_limit import check_loss_limits
+            orchestrator.set_run_loss_monitor(check_loss_limits)
+
+            # Tick sizes: now (in the background) and every morning
+            from backend.services.symbol_master import load_symbol_master
+            orchestrator.set_run_symbol_master(load_symbol_master)
+            app.state.symbol_master_task = _asyncio.create_task(load_symbol_master())
 
             # Wire daily re-authentication
             async def _daily_reauth():
@@ -185,31 +205,9 @@ async def lifespan(app: FastAPI):
                 except RuntimeError:
                     pass  # no event loop — skip
 
-            async def _ks_exit_positions():
-                """Emergency-close all live positions via FYERS."""
-                from backend.api.routes.paper_trading import (
-                    _get_all_fyers_clients, _close_live_position,
-                )
-                clients = _get_all_fyers_clients()
-                if not clients:
-                    return
-                _db = get_async_session()
-                async with _db as _s:
-                    from sqlalchemy import select as _sel
-                    from backend.models.position import Position
-                    result = await _s.execute(
-                        _sel(Position).where(Position.status == "OPEN")
-                    )
-                    for pos in result.scalars().all():
-                        client = clients.get(str(pos.account_id)) or next(iter(clients.values()), None)
-                        if client:
-                            try:
-                                await _close_live_position(client, pos, "KILL_SWITCH", float(pos.entry_price), _s)
-                            except Exception as exc:
-                                logger.error("Kill switch exit failed for %s: %s", pos.symbol, exc)
-
             kill_switch.set_db_persist(_ks_persist)
-            kill_switch.set_exit_positions(lambda: _asyncio.get_event_loop().create_task(_ks_exit_positions()))
+            # (No exit callback: the kill switch stops new orders only. Closing
+            # open positions is the user's decision.)
 
             # Only start scheduler if kill switch is not active
             if not kill_switch._global_stop:
@@ -224,8 +222,23 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("Trading orchestrator startup failed: %s", e)
 
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+        # Say so whenever the service (re)starts: it may have been mid-order.
+        try:
+            from backend.core.config import get_settings as _gs
+            from backend.services.critical_alert import send_critical_alert
+            from backend.services.orders import _ensure_journal
+            _ensure_journal()
+            await send_critical_alert(
+                "service-restart",
+                f"stock_Automation (re)started. ALLOW_LIVE_TRADING="
+                f"{'on' if _gs().allow_live_trading else 'off'}. Check the dashboard for "
+                f"unconfirmed orders and positions without a stop-loss.")
+        except Exception as e:
+            logger.warning("Startup alert failed: %s", e)
+
+        # The lock is kept until shutdown, not released here: releasing it let a
+        # second worker that starts later also launch a scheduler, and every
+        # job (including order placement) would run twice.
     except BlockingIOError:
         logger.info("Startup auto-connect: skipping (another worker handling it)")
     except Exception as e:
@@ -243,6 +256,8 @@ async def lifespan(app: FastAPI):
             logger.warning("Orchestrator shutdown error: %s", e)
 
     await close_engine()
+    if lock_fd is not None:
+        os.close(lock_fd)  # also releases the flock
 
 
 app = FastAPI(title="stock_Automation API", version="1.0.2", lifespan=lifespan)
@@ -270,6 +285,8 @@ app.include_router(orb_ranges.router, prefix="/api/v1")
 app.include_router(backtest.router, prefix="/api/v1")
 app.include_router(audit.router, prefix="/api/v1")
 app.include_router(paper_trading.router, prefix="/api/v1")
+app.include_router(trading_settings.router, prefix="/api/v1")
+app.include_router(orders.router, prefix="/api/v1")
 app.include_router(deployment.router, prefix="/api/v1")
 app.include_router(watchlist.router, prefix="/api/v1")
 app.include_router(trading_router, prefix="/api/v1")

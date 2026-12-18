@@ -32,15 +32,20 @@ pytest --cov=backend --cov-report=html  # With coverage
 ```
 
 - `asyncio_mode = auto` in `pytest.ini` — async tests need no `@pytest.mark.asyncio` (older tests still carry it; harmless). Keep pytest settings inside the `[pytest]` section — they were once below `[coverage:*]` and silently ignored.
-- `requirements-dev.txt` pins pytest 9.0.2 / pytest-asyncio 1.3.0; newer FastAPI returns 401 (not 403) for missing auth, which is why some API tests fail locally.
-- Many tests hit a real PostgreSQL instance. `tests/conftest.py` loads `config/.env` if present, else falls back to `localhost:5432/stock_automation`. Tests marked `database` / `broker_api` will fail without those services.
+- The suite never reads `config/.env`: `tests/conftest.py` forces `config/.env.test` (dummy values, local `*_test` DB) and aborts if settings look like production. `database`-marked tests skip unless a local test DB exists; build one with `scripts/create_test_db.sh` and point at it with `TEST_DATABASE_URL`. New DB tests need `@pytest.mark.database`.
 - Markers: `unit`, `integration`, `e2e`, `slow`, `database`, `redis`, `broker_api`.
+- One test run per test database at a time: a run with database tests (and the smoke server) holds an advisory lock on it and a second one stops with a message. Give parallel runs their own `TEST_DATABASE_URL`.
 
 ### E2E (Playwright)
 ```bash
 cd frontend && npx playwright test e2e/full-system.spec.ts
 ```
 ⚠️ `frontend/playwright.config.ts` sets `baseURL` to the **production** host (`stockauto.duckdns.org`), not localhost. Override with `--config` or `PLAYWRIGHT_BASE_URL` before running against a dev server.
+
+For local browser checks use the smoke suite instead. It builds the dashboard and runs it against the real API on a test database with FYERS mocked, fails on any console error or failed request, and writes `tests/screenshots/`:
+```bash
+cd frontend && TEST_DATABASE_URL=postgresql://user@127.0.0.1:5432/x_test E2E_PYTHON=../venv/bin/python npm run test:smoke
+```
 
 ### Python Linting
 ```bash
@@ -73,7 +78,7 @@ So when tracing "what happens on a scan," start at `_execute_paper_scan` in the 
 
 Daily schedule (IST): 9:10 stock selection → 9:15 WS subscribe → 9:15–9:45 ORB capture → regime check every 15 min → full scan on each candle close → continuous exit monitoring → 15:00 new-entry cutoff (hardcoded in `_execute_paper_scan`, independent of the configurable time filter) → 15:20 auto square-off → 19:00 FII/DII scrape.
 
-Per-candidate path: pattern detection → regime filter → 6-dimension scoring → risk check → (live only) preflight → order.
+Per-candidate path: pattern detection → regime filter → 6-dimension scoring → `plan_trade` (size + after-charges filter, per account) → (live only) preflight → order.
 
 ### Confidence scoring
 `core/dimension_integration_engine.py` is the **sole trade-gating engine**: a 100-point score from Order Flow (30%), EMA (20%), RSI (15%), MACD (15%), S/R+VWAP (10%), FII/DII (10%). Weights are overridable from `system_config`. Gating: ≥70 HIGH, 60–69 MODERATE, <60 NO_TRADE. `core/confidence_engine.py` is a legacy shim that delegates here — do not add scoring logic to it. Individual dimension scorers live in `core/indicators/`.
@@ -83,7 +88,10 @@ Two parallel worlds share the same scan pipeline:
 - **Paper:** `models/paper_position.py` (`PaperPosition`), simulated fills, entry window 09:30–15:00.
 - **Live:** `models/position.py` (`Position`), real FYERS orders. Every live trade must clear `core/live_preflight.py` (7 short-circuiting checks: `live_trading_enabled` flag, higher confidence floor, per-trade value cap, daily realised-loss cap, kill switch, broker auth, narrower 09:30–14:45 window) before reaching `core/live_executor.py`, which places a market entry + protective SL-MKT pair and writes the `Position` row. If the SL leg fails, the executor emergency-closes the entry.
 
-Live trading is off unless `live_trading_enabled=true` in `system_config` (toggled via the paper-trading route). `core/kill_switch.py` state is persisted to `system_config` so a halt survives restarts. `core/capital_deployment.py` ramps capital 20%→40%→70%→100% across phases, each requiring profitability plus manual dashboard approval.
+Live trading needs both `ALLOW_LIVE_TRADING=true` in the server's `.env` (the master switch, also checked in `orders.send` for every entry) and `live_trading_enabled=true` in `system_config` (admin toggle; turning it on first sends a Telegram message and is refused if that fails). `core/kill_switch.py` stops new entries for every account and never closes positions; its state is persisted to `system_config` so a halt survives restarts. Every order is appended to the order journal (`var/order_journal.txt`, append-only, archived to `var/archive/`, never deleted) before it is sent; Resolve is the user's decision only and never sends an order. Only `services/orders.py` creates or holds the FYERS SDK (`connect_sdk`); everything else gets a read-only client (`ReadOnlyFyers`: quotes, history, depth, books, positions, funds, profile), and `orders.send` / `cancel` / `modify_stop` are the only code that can reach an order endpoint (sealed at run time, checked at startup by `verify_sealed`; see `tests/ORDER_PATH_MAP.md`). An order that may still be working is replaced only once FYERS shows it cancelled, rejected or filled (`orders.cancel_and_confirm`; a cancel's "ok" proves nothing); a close FYERS rejects gets its stop back; stops only tighten (`orders.modify_stop`). An order resolved as "never arrived" can't be confirmed gone, so a stop-loss (never a close) may go beside it only after `NEVER_ARRIVED_WAIT_MINUTES` (default 5), a clean FYERS read (full position held, no working order in the symbol) and a second typed confirmation; the wait runs from the moment the order entered SENDING, on the database's clock (`sent_after`, migration 058; refused if the app's clock is more than 5 s off), and the lost order is then watched for good (`order_recovery._watch_lost`). Whether an order is in doubt (UNKNOWN, or cancel not confirmed) is decided only by `orders.in_doubt` / `IN_DOUBT_SQL`; a guard test fails if other code spells it out. If the database can't be read, `orders.symbol_in_doubt` asks the journal (`SEND`/`CLEAR`/`DOUBT` per order): a stop or close goes only if the journal positively shows nothing in doubt for that account and symbol; a missing, unreadable or damaged journal sends nothing; entries are never sent. The journal is rotated only by the 16:00 IST job (never in trading hours, only with every order final), and the fallback reads the latest rotation day's archives plus the active file. The journal is read with no clock: order is the line order, and a line dated earlier than the one above it is damage. The kill switch's audit row (`audit_log.scope` ALL/ACCOUNT, migration 059) is written with no account for a global event; a failed write alerts and never unsets the switch. The static guards are best effort; the run-time SDK seal (`tests/test_runtime_seal_probes.py`) is the protection. A stop-loss the user placed by hand in FYERS is detected (`manual_stops`), clears the banner and is never modified or cancelled by the app. `core/capital_deployment.py` ramps capital 20%→40%→70%→100% across phases, each requiring profitability plus manual dashboard approval.
+
+### Money and risk limits
+`trading_settings` (one PAPER and one LIVE row per account, edited on the Trading Settings page) is the only source of capital, sizing, loss-limit, reward and confidence limits. Don't add constants or `system_config` rows for these. `core/trade_gate.py:plan_trade` sizes and accepts/rejects every entry on its after-charges outcome; `services/loss_limit.py` (every 20 s) squares off and stops an account for the day. Missing or invalid settings mean no new trades, with an alert, while open positions stay managed. `pnl` is gross; `charges`/`net_pnl` are filled automatically when a position closes — reports use net. Anything that closes positions must hold `_position_lock`.
 
 ### Configuration hierarchy
 Two levels, resolved by `services/config_resolver.py`:

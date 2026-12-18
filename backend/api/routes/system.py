@@ -4,23 +4,29 @@ Story 4.8: Emergency Kill Switch (Dashboard & Telegram)
 Story 14.4: Enhanced system status with daily P&L, open positions, alerts
 """
 
+import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.dependencies import get_current_user, get_db
+from backend.api.dependencies import get_current_user, get_db, require_admin
 from backend.core.kill_switch import (
     audit_kill_switch_event,
     get_kill_switch_manager,
     notify_kill_switch_event,
 )
+from backend.core.trade_gate import net_pnl
 from backend.models.audit_log import AuditLog
 from backend.models.position import Position
 from backend.services.order_ws_orchestrator import get_order_ws_orchestrator
+
+logger = logging.getLogger(__name__)
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 router = APIRouter(prefix="/system", tags=["system"])
 trading_router = APIRouter(prefix="/trading", tags=["trading"])
@@ -44,8 +50,8 @@ async def get_system_status(
     order_ws_health = orchestrator.get_all_health()
     ks_manager = get_kill_switch_manager()
 
-    # Daily P&L: sum of realized P&L from today's closed positions
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    # Daily P&L: live trades closed today (IST), after charges
+    today_start = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0)
     daily_pnl = 0.0
     try:
         pnl_result = await db.execute(
@@ -55,14 +61,13 @@ async def get_system_status(
                 Position.exit_price.isnot(None),
             )
         )
-        closed_today = pnl_result.scalars().all()
-        for p in closed_today:
-            if p.exit_price is not None:
-                mult = 1 if p.direction == "LONG" else -1
-                daily_pnl += float(p.exit_price - p.entry_price) * p.quantity * mult
-        daily_pnl = round(daily_pnl, 2)
-    except Exception:
-        pass
+        daily_pnl = round(float(sum(
+            float(p.net_pnl) if p.net_pnl is not None
+            else float(net_pnl(p.direction, p.entry_price, p.exit_price, p.quantity)[2])
+            for p in pnl_result.scalars().all()
+        )), 2)
+    except Exception as exc:
+        logger.warning("Daily P&L unavailable: %s", exc)
 
     # Open positions count
     open_count = 0
@@ -136,6 +141,16 @@ async def trading_resumeall(username: str = Depends(get_current_user)):
     await audit_kill_switch_event(result)
     await notify_kill_switch_event(result)
     return _result_to_dict(result)
+
+
+@router.post("/alerts/test")
+async def send_test_alert(username: str = Depends(require_admin)):
+    """Send a Telegram message now, and say whether it went."""
+    from backend.services.critical_alert import deliver
+    delivered = await deliver(f"Test alert from stock_Automation, sent by {username}. "
+                              f"If you can read this, alerts reach you.")
+    logger.warning("Test alert by %s: %s", username, "delivered" if delivered else "FAILED")
+    return {"delivered": delivered}
 
 
 @router.get("/alerts")

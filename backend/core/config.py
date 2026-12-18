@@ -4,12 +4,14 @@ Loads from config/.env file with type-safe validation.
 """
 
 import logging
+import os
 import secrets
+from decimal import Decimal
 from functools import lru_cache
 from typing import Optional
 from urllib.parse import quote_plus
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 logger = logging.getLogger(__name__)
@@ -57,12 +59,44 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     admin_password_hash: str = ""
 
+    # Trading costs: FYERS equity intraday. Fractions, not percentages
+    # (0.0003 = 0.03%). Used for net P&L.
+    charge_brokerage_flat: Decimal = Field(default=Decimal("20"), ge=0)   # Rs/order, or
+    charge_brokerage_pct: Decimal = Field(default=Decimal("0.0003"), ge=0)  # if lower
+    charge_stt_sell_pct: Decimal = Field(default=Decimal("0.00025"), ge=0)
+    charge_exchange_txn_pct: Decimal = Field(default=Decimal("0.0000297"), ge=0)
+    charge_sebi_pct: Decimal = Field(default=Decimal("0.000001"), ge=0)   # Rs 10/crore
+    charge_stamp_buy_pct: Decimal = Field(default=Decimal("0.00003"), ge=0)
+    charge_gst_pct: Decimal = Field(default=Decimal("0.18"), ge=0)  # on brokerage + txn
+    # Assumed paper-fill slippage per side; not a broker charge.
+    paper_slippage_pct: Decimal = Field(default=Decimal("0.0005"), ge=0)
+
+    # No live prices for this long with positions open: close them all.
+    quote_outage_squareoff_seconds: int = Field(default=120, ge=20)
+    # ...if at least this share of the watchlist has no price. Otherwise only
+    # the stocks without a price are closed.
+    quote_outage_feed_fraction: float = Field(default=0.5, gt=0, le=1)
+    # An order FYERS never confirmed: how long to look for it before asking.
+    order_reconcile_seconds: int = Field(default=60, ge=15)
+    # After cancelling an order that something is to replace (a stop-loss
+    # before a close): how long to wait for FYERS to show it ended.
+    order_cancel_confirm_seconds: float = Field(default=10.0, ge=0, le=60)
+    # An order the user resolved as "never arrived" may be replaced by a stop-loss
+    # only this long after it was sent (FYERS' books lag by seconds, not minutes).
+    never_arrived_wait_minutes: float = Field(default=5.0, ge=0, le=240)
+    # Every order is noted here before it is sent (see services/orders.py).
+    order_journal_file: str = "var/order_journal.txt"
+    # The server's master switch for live trading. Off, no new live position
+    # can be opened whatever the database or the dashboard says.
+    allow_live_trading: bool = False
+
     # System
     max_workers: int = 6
     ops_limit: int = 8  # SEBI <10 OPS, use 8 for safety
 
     model_config = {
-        "env_file": "config/.env",
+        # APP_ENV_FILE lets the test suite point this at config/.env.test.
+        "env_file": os.getenv("APP_ENV_FILE", "config/.env"),
         "env_file_encoding": "utf-8",
         "case_sensitive": False,
     }

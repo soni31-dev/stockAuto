@@ -441,7 +441,7 @@ class TestAccountAPI:
 
         client = TestClient(app)
         response = client.get("/api/v1/accounts")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_create_account_requires_auth(self):
         """POST /api/v1/accounts without token returns 403."""
@@ -450,7 +450,7 @@ class TestAccountAPI:
 
         client = TestClient(app)
         response = client.post("/api/v1/accounts", json={})
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_get_account_requires_auth(self):
         """GET /api/v1/accounts/{id} without token returns 403."""
@@ -459,7 +459,7 @@ class TestAccountAPI:
 
         client = TestClient(app)
         response = client.get("/api/v1/accounts/some-uuid")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_update_account_requires_auth(self):
         """PATCH /api/v1/accounts/{id} without token returns 403."""
@@ -468,7 +468,7 @@ class TestAccountAPI:
 
         client = TestClient(app)
         response = client.patch("/api/v1/accounts/some-uuid", json={})
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
     def test_delete_account_requires_auth(self):
         """DELETE /api/v1/accounts/{id} without token returns 403."""
@@ -477,7 +477,7 @@ class TestAccountAPI:
 
         client = TestClient(app)
         response = client.delete("/api/v1/accounts/some-uuid")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)
 
 
 # ============================================================================

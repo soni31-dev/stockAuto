@@ -39,7 +39,24 @@ class AccountAuthManager:
     async def authenticate_account(
         self, account_id: str, db: AsyncSession
     ) -> AuthResult:
-        """Authenticate a single account. Updates DB auth_status."""
+        """Authenticate a single account. Updates DB auth_status.
+
+        A failure is alerted: an account that can't log in can't protect or
+        close its positions.
+        """
+        result = await self._authenticate_account(account_id, db)
+        if not result.success:
+            from backend.services.critical_alert import send_critical_alert
+            await send_critical_alert(
+                f"auth-failed:{account_id}",
+                f"FYERS login FAILED for account {account_id}: "
+                f"{str(result.error_message)[:200]}. It can't place, protect or close "
+                f"orders until it logs in.")
+        return result
+
+    async def _authenticate_account(
+        self, account_id: str, db: AsyncSession
+    ) -> AuthResult:
         result = await db.execute(
             select(Account).where(Account.id == account_id)
         )
@@ -96,16 +113,10 @@ class AccountAuthManager:
                 if refresh_token:
                     manager._refresh_token = refresh_token
 
-                from fyers_apiv3 import fyersModel as fm
                 # FYERS SDK v3 expects "{app_id}:{access_token}".
                 # For implicit-flow JWTs (data.auth path), also try prefixed format.
                 fyers_token = f"{account.fyers_app_id}:{access_token}"
-                manager._fyers_model = fm.FyersModel(
-                    client_id=account.fyers_app_id,
-                    is_async=False,
-                    token=fyers_token,
-                    log_path="",
-                )
+                manager._connect(fyers_token)
                 # Validate the token against FYERS before reporting success.
                 # This check is authoritative: a token that FYERS rejects must
                 # never be recorded as "connected". Reporting success for a dead
@@ -121,12 +132,7 @@ class AccountAuthManager:
                             "FYERS token with prefix failed (%s), trying bare JWT",
                             _profile.get("message", "unknown")
                         )
-                        manager._fyers_model = fm.FyersModel(
-                            client_id=account.fyers_app_id,
-                            is_async=False,
-                            token=access_token,
-                            log_path="",
-                        )
+                        manager._connect(access_token)
                         _profile2 = manager._fyers_model.get_profile()
                         if _profile2.get("s") != "ok":
                             validation_error = str(
@@ -238,13 +244,7 @@ class AccountAuthManager:
                         manager._refresh_token = refresh_token
                         account.refresh_token_encrypted = cm.encrypt_credential(refresh_token)
 
-                    from fyers_apiv3 import fyersModel as fm
-                    manager._fyers_model = fm.FyersModel(
-                        client_id=account.fyers_app_id,
-                        is_async=False,
-                        token=access_token,
-                        log_path="",
-                    )
+                        manager._connect(access_token)
 
                     self._managers[account_id] = manager
                     account.auth_status = "connected"
@@ -308,13 +308,7 @@ class AccountAuthManager:
                         manager._refresh_token = refresh_token
                         account.refresh_token_encrypted = cm.encrypt_credential(refresh_token)
 
-                    from fyers_apiv3 import fyersModel as fm
-                    manager._fyers_model = fm.FyersModel(
-                        client_id=account.fyers_app_id,
-                        is_async=False,
-                        token=access_token,
-                        log_path="",
-                    )
+                        manager._connect(access_token)
 
                     self._managers[account_id] = manager
                     account.auth_status = "connected"

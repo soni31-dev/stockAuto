@@ -18,6 +18,9 @@ class AuditLog(Base):
         index=True,
         default=None,
     )
+    # "ACCOUNT", or "ALL" for an event (the global kill switch) with no one account
+    scope: Mapped[str] = mapped_column(String(10), nullable=False, default="ACCOUNT",
+                                       server_default="ACCOUNT")
     event_type: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     event_description: Mapped[str] = mapped_column(Text, nullable=False)
     decision_reasoning: Mapped[str | None] = mapped_column(Text, default=None)

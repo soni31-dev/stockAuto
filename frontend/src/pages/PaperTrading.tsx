@@ -1,17 +1,22 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import api from '@/lib/api'
-import { getErrorDetail } from '@/lib/utils'
+import { usePolling } from '@/hooks/usePolling'
+import { isRefreshPaused } from '@/lib/refreshPause'
+import { getErrorDetail, isRateLimited } from '@/lib/utils'
 import type { PaperScanResult } from '@/lib/types'
+import { PaperStopLoss } from '@/components/positions/StopLossCell'
 
 interface PaperPosition {
   id: string
   symbol: string
   direction: string
   entry_price: number
-  current_price: number
+  current_price: number | null // null: no live price
   exit_price?: number
   stop_loss: number
-  pnl: number
+  pnl: number | null // before charges; null: unknown, no live price
+  charges: number | null
+  net_pnl: number | null
   pnl_percent: number
   confidence_score: number
   pattern_name: string
@@ -29,7 +34,9 @@ interface PaperSummary {
   open_trades: number
   closed_trades: number
   win_rate: number
-  total_pnl: number
+  total_pnl: number // after charges
+  gross_pnl: number
+  total_charges: number
   winning_trades: number
   losing_trades: number
   avg_pnl?: number
@@ -55,17 +62,19 @@ interface DayRow {
   trades: number
   wins: number
   losses: number
-  day_pnl: number
+  gross_pnl: number
+  charges: number
+  day_pnl: number // after charges
   cumulative_pnl: number
-  pct_of_capital: number
+  pct_of_capital: number | null
 }
 
 interface ByDayResponse {
   days: DayRow[]
   count: number
   total_pnl: number
-  ending_balance: number
-  paper_capital: number
+  ending_balance: number | null
+  paper_capital: number | null
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -93,47 +102,66 @@ export default function PaperTrading() {
   const [byDay, setByDay] = useState<ByDayResponse | null>(null)
   const [fromDate, setFromDate] = useState<string>('')
   const [toDate, setToDate] = useState<string>('')
+  const [dataError, setDataError] = useState<string | null>(null)
+
+  // A slow answer for old dates must not overwrite the new ones.
+  const requestRef = useRef(0)
+
+  const fetchData = useCallback(async () => {
+    const request = ++requestRef.current
+    try {
+      // Build closed-trades URL with optional date filters
+      const closedParams = new URLSearchParams({ status: 'CLOSED', limit: '500' })
+      if (fromDate) closedParams.set('from_date', fromDate)
+      if (toDate) closedParams.set('to_date', toDate)
+
+      const dailyParams = new URLSearchParams()
+      if (fromDate) dailyParams.set('from_date', fromDate)
+      if (toDate) dailyParams.set('to_date', toDate)
+
+      // If the totals can't be loaded, say so but keep showing the positions.
+      let failure: string | null = null
+      const optional = <T,>(request: Promise<T>) =>
+        request.catch((err) => {
+          if (isRateLimited(err)) throw err
+          failure = getErrorDetail(err) ?? 'Failed to load paper trading summary'
+          return null
+        })
+
+      const [openRes, closedRes, sumRes, critRes, dailyRes] = await Promise.all([
+        api.get('/api/v1/paper-trading/positions?status=OPEN'),
+        api.get(`/api/v1/paper-trading/positions?${closedParams}`),
+        optional(api.get('/api/v1/paper-trading/summary')),
+        api.get('/api/v1/paper-trading/success-criteria'),
+        optional(api.get(`/api/v1/paper-trading/by-day?${dailyParams}`)),
+      ])
+      if (request !== requestRef.current) return
+      setOpenPositions(openRes.data.positions || [])
+      setClosedPositions(closedRes.data.positions || [])
+      setSummary(sumRes?.data ?? null)
+      setCriteriaData(critRes.data)
+      setByDay(dailyRes?.data ?? null)
+      setDataError(failure)
+    } catch (err) {
+      // Too many requests: keep what's shown; the banner says it's paused.
+      if (!isRateLimited(err)) console.error('Failed to fetch paper trading data', err)
+    } finally {
+      setLoading(false)
+    }
+  }, [fromDate, toDate])
 
   useEffect(() => {
-    const fetchData = async () => {
-      try {
-        // Build closed-trades URL with optional date filters
-        const closedParams = new URLSearchParams({ status: 'CLOSED', limit: '500' })
-        if (fromDate) closedParams.set('from_date', fromDate)
-        if (toDate) closedParams.set('to_date', toDate)
-
-        const dailyParams = new URLSearchParams()
-        if (fromDate) dailyParams.set('from_date', fromDate)
-        if (toDate) dailyParams.set('to_date', toDate)
-
-        const [openRes, closedRes, sumRes, critRes, dailyRes] = await Promise.all([
-          api.get('/api/v1/paper-trading/positions?status=OPEN'),
-          api.get(`/api/v1/paper-trading/positions?${closedParams}`),
-          api.get('/api/v1/paper-trading/summary'),
-          api.get('/api/v1/paper-trading/success-criteria'),
-          api.get(`/api/v1/paper-trading/by-day?${dailyParams}`),
-        ])
-        setOpenPositions(openRes.data.positions || [])
-        setClosedPositions(closedRes.data.positions || [])
-        setSummary(sumRes.data)
-        setCriteriaData(critRes.data)
-        setByDay(dailyRes.data)
-      } catch (err) {
-        console.error('Failed to fetch paper trading data', err)
-      } finally {
-        setLoading(false)
-      }
-    }
+    // Sets state only after the network answers.
     fetchData()
-    const interval = setInterval(fetchData, 5000)
-    return () => clearInterval(interval)
-  }, [fromDate, toDate])
+  }, [fetchData])
+  usePolling(fetchData, 15_000)
 
   const criteria = criteriaData?.criteria || []
   const allPassed = criteriaData?.all_met || false
 
   // Calculate capital invested
   const totalInvested = openPositions.reduce((sum, p) => sum + (p.entry_price || 0) * (p.quantity || 0), 0)
+  const pnlUnknown = openPositions.some((p) => p.pnl === null)
   const totalUnrealizedPnl = openPositions.reduce((sum, p) => sum + (p.pnl || 0), 0)
 
   const runScan = async () => {
@@ -142,6 +170,7 @@ export default function PaperTrading() {
     try {
       await api.post('/api/v1/paper-trading/run-scan')
       const poll = setInterval(async () => {
+        if (isRefreshPaused()) return
         try {
           const res = await api.get('/api/v1/paper-trading/scan-status')
           if (!res.data.running) {
@@ -149,11 +178,12 @@ export default function PaperTrading() {
             setScanResult(res.data.last_result)
             setScanning(false)
           }
-        } catch {
+        } catch (err) {
+          if (isRateLimited(err)) return // try again once refreshing resumes
           clearInterval(poll)
           setScanning(false)
         }
-      }, 2000)
+      }, 5000)
     } catch (err) {
       setScanning(false)
       setScanResult({ errors: [getErrorDetail(err) ?? 'Scan failed'] })
@@ -212,6 +242,12 @@ export default function PaperTrading() {
         </div>
       )}
 
+      {dataError && (
+        <div role="alert" className="border border-loss text-loss rounded-lg p-3 text-sm">
+          {dataError}
+        </div>
+      )}
+
       {/* Summary Cards - 2 rows */}
       {summary && (
         <div className="space-y-3">
@@ -222,7 +258,8 @@ export default function PaperTrading() {
             <SummaryCard label="Win Rate" value={`${(summary.win_rate ?? 0).toFixed(1)}%`}
               color={(summary.win_rate ?? 0) >= 55 ? 'text-profit' : 'text-loss'} />
             <SummaryCard label="W / L" value={`${summary.winning_trades ?? 0} / ${summary.losing_trades ?? 0}`} />
-            <SummaryCard label="Realized P&L" value={formatCurrency(summary.total_pnl ?? 0)}
+            <SummaryCard label="Realized P&L (net)" value={formatCurrency(summary.total_pnl ?? 0)}
+              subtitle={`${formatCurrency(summary.gross_pnl ?? 0)} gross − ${formatCurrency(summary.total_charges ?? 0)} charges`}
               color={(summary.total_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'} />
             <SummaryCard label="Avg P&L/Trade" value={formatCurrency(summary.avg_pnl ?? 0)}
               color={(summary.avg_pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'} />
@@ -230,10 +267,11 @@ export default function PaperTrading() {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <SummaryCard label="Capital Invested" value={formatCurrency(totalInvested)}
               subtitle={`across ${openPositions.length} positions`} />
-            <SummaryCard label="Unrealized P&L" value={formatCurrency(totalUnrealizedPnl)}
-              color={totalUnrealizedPnl >= 0 ? 'text-profit' : 'text-loss'} />
-            <SummaryCard label="Total P&L (R+U)" value={formatCurrency((summary.total_pnl ?? 0) + totalUnrealizedPnl)}
-              color={((summary.total_pnl ?? 0) + totalUnrealizedPnl) >= 0 ? 'text-profit' : 'text-loss'} />
+            <SummaryCard label="Unrealized P&L" value={pnlUnknown ? 'unknown' : formatCurrency(totalUnrealizedPnl)}
+              subtitle={pnlUnknown ? 'no live prices' : undefined}
+              color={pnlUnknown ? undefined : totalUnrealizedPnl >= 0 ? 'text-profit' : 'text-loss'} />
+            <SummaryCard label="Total P&L (R+U)" value={pnlUnknown ? 'unknown' : formatCurrency((summary.total_pnl ?? 0) + totalUnrealizedPnl)}
+              color={pnlUnknown ? undefined : ((summary.total_pnl ?? 0) + totalUnrealizedPnl) >= 0 ? 'text-profit' : 'text-loss'} />
             <SummaryCard label="Positions" value={`${openPositions.filter(p => p.direction === 'LONG').length}L / ${openPositions.filter(p => p.direction === 'SHORT').length}S`}
               subtitle="Long / Short split" />
           </div>
@@ -372,12 +410,12 @@ export default function PaperTrading() {
                       </td>
                       <td className="px-3 py-2 text-right">{p.quantity || 0}</td>
                       <td className="px-3 py-2 text-right">{p.entry_price?.toFixed(2)}</td>
-                      <td className="px-3 py-2 text-right">{p.current_price?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right">{p.current_price?.toFixed(2) ?? '—'}</td>
                       <td className="px-3 py-2 text-right text-muted-foreground">{formatCurrency(invested)}</td>
                       <td className={`px-3 py-2 text-right font-bold ${(p.pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
-                        {formatCurrency(p.pnl ?? 0)}
+                        {p.pnl === null ? 'unknown' : formatCurrency(p.pnl)}
                       </td>
-                      <td className="px-3 py-2 text-right">{p.stop_loss?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right"><PaperStopLoss planned={p.stop_loss} /></td>
                       <td className="px-3 py-2 text-xs">{p.pattern_name}</td>
                       <td className="px-3 py-2 text-right">{p.confidence_score}%</td>
                     </tr>
@@ -393,7 +431,7 @@ export default function PaperTrading() {
                     <td colSpan={6} className="px-3 py-2 text-right">Totals:</td>
                     <td className="px-3 py-2 text-right">{formatCurrency(totalInvested)}</td>
                     <td className={`px-3 py-2 text-right font-bold ${totalUnrealizedPnl >= 0 ? 'text-profit' : 'text-loss'}`}>
-                      {formatCurrency(totalUnrealizedPnl)}
+                      {pnlUnknown ? 'unknown' : formatCurrency(totalUnrealizedPnl)}
                     </td>
                     <td colSpan={3}></td>
                   </tr>
@@ -417,7 +455,9 @@ export default function PaperTrading() {
                   <th className="text-right px-3 py-2">Entry</th>
                   <th className="text-right px-3 py-2">Exit</th>
                   <th className="text-right px-3 py-2">Invested</th>
-                  <th className="text-right px-3 py-2">P&L</th>
+                  <th className="text-right px-3 py-2">Gross</th>
+                  <th className="text-right px-3 py-2">Charges</th>
+                  <th className="text-right px-3 py-2">Net P&L</th>
                   <th className="text-left px-3 py-2">Exit Reason</th>
                   <th className="text-left px-3 py-2">Pattern</th>
                   <th className="text-right px-3 py-2">Conf</th>
@@ -440,8 +480,10 @@ export default function PaperTrading() {
                       <td className="px-3 py-2 text-right">{p.entry_price?.toFixed(2)}</td>
                       <td className="px-3 py-2 text-right">{p.exit_price?.toFixed(2) || '—'}</td>
                       <td className="px-3 py-2 text-right text-muted-foreground">{formatCurrency(invested)}</td>
-                      <td className={`px-3 py-2 text-right font-bold ${(p.pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
-                        {formatCurrency(p.pnl ?? 0)}
+                      <td className="px-3 py-2 text-right">{p.pnl?.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right text-muted-foreground">{p.charges?.toFixed(2) ?? '—'}</td>
+                      <td className={`px-3 py-2 text-right font-bold ${(p.net_pnl ?? p.pnl ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
+                        {(p.net_pnl ?? p.pnl)?.toFixed(2)}
                       </td>
                       <td className="px-3 py-2">
                         <span className={`px-1.5 py-0.5 rounded text-xs ${
@@ -460,7 +502,7 @@ export default function PaperTrading() {
                   )
                 })}
                 {closedPositions.length === 0 && (
-                  <tr><td colSpan={12} className="px-4 py-8 text-center text-muted-foreground">No closed trades yet</td></tr>
+                  <tr><td colSpan={14} className="px-4 py-8 text-center text-muted-foreground">No closed trades yet</td></tr>
                 )}
               </tbody>
             </table>
@@ -472,16 +514,16 @@ export default function PaperTrading() {
           <div>
             <div className="px-4 py-3 border-b border-border bg-muted/30 grid grid-cols-3 gap-4 text-sm">
               <div>
-                <div className="text-xs text-muted-foreground">Total P&L (period)</div>
+                <div className="text-xs text-muted-foreground">Net P&L (period)</div>
                 <div className={`text-lg font-bold ${byDay.total_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
                   {formatCurrency(byDay.total_pnl)}
                 </div>
               </div>
               <div>
                 <div className="text-xs text-muted-foreground">Ending Balance</div>
-                <div className="text-lg font-bold">{formatCurrency(byDay.ending_balance)}</div>
+                <div className="text-lg font-bold">{byDay.ending_balance !== null ? formatCurrency(byDay.ending_balance) : '—'}</div>
                 <div className="text-xs text-muted-foreground">
-                  Started ₹{byDay.paper_capital.toLocaleString('en-IN')}
+                  {byDay.paper_capital !== null && `Started ${formatCurrency(byDay.paper_capital)}`}
                 </div>
               </div>
               <div>
@@ -496,8 +538,10 @@ export default function PaperTrading() {
                     <th className="text-left px-3 py-2">Date</th>
                     <th className="text-right px-3 py-2">Trades</th>
                     <th className="text-right px-3 py-2">W / L</th>
-                    <th className="text-right px-3 py-2">Day P&L</th>
-                    <th className="text-right px-3 py-2">% of ₹5L</th>
+                    <th className="text-right px-3 py-2">Gross</th>
+                    <th className="text-right px-3 py-2">Charges</th>
+                    <th className="text-right px-3 py-2">Net P&L</th>
+                    <th className="text-right px-3 py-2">% of capital</th>
                     <th className="text-right px-3 py-2">Cumulative P&L</th>
                     <th className="text-right px-3 py-2">Account Balance</th>
                   </tr>
@@ -516,22 +560,24 @@ export default function PaperTrading() {
                         <span className="text-muted-foreground"> / </span>
                         <span className="text-loss">{d.losses}</span>
                       </td>
+                      <td className="px-3 py-2 text-right">{formatCurrency(d.gross_pnl)}</td>
+                      <td className="px-3 py-2 text-right text-muted-foreground">{formatCurrency(d.charges)}</td>
                       <td className={`px-3 py-2 text-right font-bold ${d.day_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
                         {formatCurrency(d.day_pnl)}
                       </td>
-                      <td className={`px-3 py-2 text-right ${d.pct_of_capital >= 0 ? 'text-profit' : 'text-loss'}`}>
-                        {d.pct_of_capital >= 0 ? '+' : ''}{d.pct_of_capital.toFixed(2)}%
+                      <td className={`px-3 py-2 text-right ${(d.pct_of_capital ?? 0) >= 0 ? 'text-profit' : 'text-loss'}`}>
+                        {d.pct_of_capital !== null ? `${d.pct_of_capital >= 0 ? '+' : ''}${d.pct_of_capital.toFixed(2)}%` : '—'}
                       </td>
                       <td className={`px-3 py-2 text-right font-medium ${d.cumulative_pnl >= 0 ? 'text-profit' : 'text-loss'}`}>
                         {formatCurrency(d.cumulative_pnl)}
                       </td>
                       <td className="px-3 py-2 text-right text-muted-foreground">
-                        {formatCurrency(byDay.paper_capital + d.cumulative_pnl)}
+                        {byDay.paper_capital !== null ? formatCurrency(byDay.paper_capital + d.cumulative_pnl) : '—'}
                       </td>
                     </tr>
                   ))}
                   {byDay.days.length === 0 && (
-                    <tr><td colSpan={7} className="px-4 py-8 text-center text-muted-foreground">
+                    <tr><td colSpan={9} className="px-4 py-8 text-center text-muted-foreground">
                       No trades in selected date range
                     </td></tr>
                   )}

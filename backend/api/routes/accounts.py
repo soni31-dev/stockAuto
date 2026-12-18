@@ -3,6 +3,7 @@
 Story 4.8: Per-account kill switch and resume endpoints.
 """
 
+import asyncio
 import logging
 from typing import Optional
 
@@ -371,17 +372,26 @@ async def kill_account_trading(
     await audit_kill_switch_event(ks_result)
     await notify_kill_switch_event(ks_result)
 
-    # Attempt emergency exit of all open FYERS positions for this account
+    # Close this account's positions through this account's own client.
+    from backend.api.routes.paper_trading import close_live_positions
+    from backend.services.account_auth_manager import get_account_auth_manager
+    from backend.services.critical_alert import send_critical_alert
     try:
-        from backend.services.account_auth_manager import get_account_auth_manager
-        mgr = get_account_auth_manager()
-        manager = mgr._managers.get(str(account.id))
+        await close_live_positions("KILL_SWITCH", account_id=str(account.id))
+        manager = get_account_auth_manager()._managers.get(str(account.id))
         if manager and getattr(manager, "_fyers_model", None):
-            await ks_manager.trigger_emergency_exit(
-                str(account.id), manager._fyers_model
-            )
+            # Sweep anything left at the broker that isn't in our table, once
+            # the closes above have had a moment to fill.
+            await asyncio.sleep(1)
+            from backend.services.order_recovery import sweep_account
+            await sweep_account(manager, str(account.id))
+        else:
+            logger.warning("Kill switch: account %s is not connected", account_id)
     except Exception as exc:
-        logger.warning("Emergency exit failed for account %s: %s", account_id, exc)
+        await send_critical_alert(
+            f"kill-switch-exit:{account_id}",
+            f"KILL SWITCH could not close positions for account {account_id}: {exc}",
+        )
 
     return _ks_result_to_dict(ks_result)
 

@@ -25,11 +25,13 @@ an account makes is counted in one sliding one-minute window:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -52,11 +54,28 @@ ORDER_METHODS = frozenset({
     "place_order", "place_basket_orders", "modify_order", "update_order",
     "modify_basket_orders", "cancel_order", "cancel_basket_orders",
     "exit_positions", "convert_position", "get_profile", "generate_token",
-    # Read, but safety-critical: used to verify a protective SL is working.
-    "orderbook", "tradebook",
+    # Reads, but safety-critical: a close order is only sent once these confirm
+    # what is really open, so they must not be refused by the data budget.
+    "orderbook", "tradebook", "positions",
 })
 
 RATE_LIMITED_RESPONSE_CODE = -429
+
+_priority: contextvars.ContextVar[bool] = contextvars.ContextVar("fyers_priority", default=False)
+
+
+@contextmanager
+def priority_calls():
+    """Never refuse these, like order calls.
+
+    For the safety monitor: a price it was refused by our own budget would
+    look like a price feed that is down, and positions would be closed.
+    """
+    token = _priority.set(True)
+    try:
+        yield
+    finally:
+        _priority.reset(token)
 
 
 class SlidingWindowLimiter:
@@ -152,7 +171,7 @@ class _LimitedMethod:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         limiter = self._limiter
-        if self._name in ORDER_METHODS:
+        if self._name in ORDER_METHODS or _priority.get():
             limiter.record()
             return self._method(*args, **kwargs)
 

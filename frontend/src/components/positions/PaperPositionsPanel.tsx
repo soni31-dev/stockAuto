@@ -1,10 +1,13 @@
 import { useState, useEffect, useCallback } from 'react'
+import { usePolling } from '@/hooks/usePolling'
+import { isRateLimited } from '@/lib/utils'
 import api from '@/lib/api'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Loader2 } from 'lucide-react'
 import { API_BASE_URL } from '@/lib/constants'
 import type { PaperPosition, PaperPositionListResponse } from '@/lib/types'
+import { PaperStopLoss } from '@/components/positions/StopLossCell'
 
 function formatPrice(value: number | null): string {
   if (value === null || value === undefined) return '-'
@@ -54,9 +57,9 @@ function PaperPositionRow({ position: p }: PaperPositionRowProps) {
       <td className="px-3 py-2 text-right font-mono">{formatPrice(p.current_price)}</td>
       <td className="px-3 py-2 text-right">{p.quantity}</td>
       <td className={`px-3 py-2 text-right font-mono ${pnlColor}`}>
-        {formatPnl(p.pnl)}
+        {p.pnl === null ? 'unknown' : formatPnl(p.pnl)}
       </td>
-      <td className="px-3 py-2 text-right font-mono">{formatPrice(p.stop_loss)}</td>
+      <td className="px-3 py-2 text-right"><PaperStopLoss planned={p.stop_loss} /></td>
       <td className="px-3 py-2 text-center">{p.timeframe}</td>
       <td className="px-3 py-2 text-xs text-muted-foreground">{p.pattern_name ?? '-'}</td>
     </tr>
@@ -70,13 +73,13 @@ export default function PaperPositionsPanel() {
 
   const fetchPositions = useCallback(async () => {
     try {
-      setError(null)
       const response = await api.get<PaperPositionListResponse>(
         `${API_BASE_URL}/paper-trading/positions?status=OPEN&limit=100`
       )
       setPositions(response.data.positions)
-    } catch {
-      setError('Failed to load paper positions')
+      setError(null)
+    } catch (err) {
+      if (!isRateLimited(err)) setError('Failed to load paper positions')
     } finally {
       setIsLoading(false)
     }
@@ -84,10 +87,8 @@ export default function PaperPositionsPanel() {
 
   useEffect(() => {
     fetchPositions()
-    // Poll every 30 seconds
-    const interval = setInterval(fetchPositions, 30_000)
-    return () => clearInterval(interval)
   }, [fetchPositions])
+  usePolling(fetchPositions, 30_000)
 
   if (isLoading) {
     return (

@@ -148,6 +148,15 @@ async def update_config(
         if error:
             raise HTTPException(status_code=400, detail=error)
 
+        # The live switch has its own admin-only, confirmed, audited route.
+        if item.parameter_name == "live_trading_enabled" and (
+            item.parameter_value.strip().lower() in ("true", "1", "yes")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Enable live trading via /paper-trading/toggle-live",
+            )
+
         old_value = param.parameter_value
         param.parameter_value = item.parameter_value
         updated.append(item.parameter_name)

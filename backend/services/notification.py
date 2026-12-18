@@ -56,8 +56,11 @@ class TelegramAlerter:
         await self._send(message)
 
     async def send_alert(self, message: str) -> None:
-        """Send critical alert (errors, kill switch, WebSocket down)."""
-        await self._send(f"🔴 ALERT:\n{message}")
+        """Send critical alert (errors, kill switch, WebSocket down).
+
+        Raises if Telegram didn't take it: whether alerts arrive is checked.
+        """
+        await self.bot.send_message(chat_id=self.chat_id, text=f"🔴 ALERT:\n{message}")
 
     async def send_warning(self, message: str) -> None:
         """Send warning (approaching limits, degraded performance)."""

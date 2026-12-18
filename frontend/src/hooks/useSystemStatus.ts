@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback } from 'react'
+import { usePolling } from '@/hooks/usePolling'
 import api from '@/lib/api'
 import { API_BASE_URL } from '@/lib/constants'
 import type { SystemStatusResponse, AlertEntry } from '@/lib/types'
@@ -7,7 +8,6 @@ export function useSystemStatus() {
   const [status, setStatus] = useState<SystemStatusResponse | null>(null)
   const [alerts, setAlerts] = useState<AlertEntry[]>([])
   const [isLoading, setIsLoading] = useState(true)
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const fetchStatus = useCallback(async () => {
     try {
@@ -46,18 +46,11 @@ export function useSystemStatus() {
       if (!cancelled) setIsLoading(false)
     })
 
-    // Auto-refresh every 5 seconds
-    intervalRef.current = setInterval(() => {
-      fetchStatus()
-    }, 5000)
-
     return () => {
       cancelled = true
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current)
-      }
     }
   }, [fetchStatus, fetchAlerts])
+  usePolling(fetchStatus, 5000)
 
   return { status, alerts, isLoading, refresh: fetchAll }
 }

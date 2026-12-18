@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { Fragment, useState, useCallback } from 'react'
 import { Button } from '@/components/ui/button'
 import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp } from 'lucide-react'
 import ConfidenceChart from '@/components/positions/ConfidenceChart'
@@ -65,7 +65,9 @@ export default function TradeTable({
               <th className="py-2 px-2">TF</th>
               <th className="py-2 px-2 text-right">Entry</th>
               <th className="py-2 px-2 text-right">Exit</th>
-              <th className="py-2 px-2 text-right">P&L</th>
+              <th className="py-2 px-2 text-right">Gross</th>
+              <th className="py-2 px-2 text-right">Charges</th>
+              <th className="py-2 px-2 text-right">Net P&L</th>
               <th className="py-2 px-2 text-right">P&L%</th>
               <th className="py-2 px-2 text-right">Conf</th>
               <th className="py-2 px-2">Duration</th>
@@ -75,7 +77,7 @@ export default function TradeTable({
           <tbody>
             {trades.map((trade) => {
               const isExpanded = expandedId === trade.id
-              const pnlColor = trade.pnl !== null && trade.pnl > 0 ? 'text-profit' : 'text-loss'
+              const pnlColor = trade.net_pnl !== null && trade.net_pnl > 0 ? 'text-profit' : 'text-loss'
               const dateStr = trade.closed_at
                 ? new Date(trade.closed_at).toLocaleDateString('en-IN', {
                     day: '2-digit',
@@ -85,63 +87,64 @@ export default function TradeTable({
                 : '-'
 
               return (
-                <tr key={trade.id} className="border-b border-border/30">
-                  <td colSpan={12} className="p-0">
-                    <div
-                      className="flex items-center cursor-pointer hover:bg-muted/30 transition-colors"
-                      onClick={() => toggleExpand(trade.id)}
-                      role="button"
-                      tabIndex={0}
-                      aria-expanded={isExpanded}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault()
-                          toggleExpand(trade.id)
-                        }
-                      }}
-                    >
-                      <div className="py-2 px-2 w-8 text-muted-foreground">
-                        {isExpanded ? (
-                          <ChevronUp className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        )}
-                      </div>
-                      <div className="py-2 px-2 min-w-[100px]">{dateStr}</div>
-                      <div className="py-2 px-2 min-w-[80px] font-medium">{trade.symbol}</div>
-                      <div className="py-2 px-2 min-w-[120px] text-muted-foreground">
+                <Fragment key={trade.id}>
+                  <tr
+                    className="border-b border-border/30 cursor-pointer hover:bg-muted/30 transition-colors"
+                    onClick={() => toggleExpand(trade.id)}
+                  >
+                      <td className="py-2 px-2 w-8 text-muted-foreground">
+                        <button
+                          aria-label={isExpanded ? 'Hide details' : 'Show details'}
+                          aria-expanded={isExpanded}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            toggleExpand(trade.id)
+                          }}
+                        >
+                          {isExpanded ? (
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </td>
+                      <td className="py-2 px-2">{dateStr}</td>
+                      <td className="py-2 px-2 font-medium">{trade.symbol}</td>
+                      <td className="py-2 px-2 text-muted-foreground">
                         {trade.pattern_detected ?? '-'}
-                      </div>
-                      <div className="py-2 px-2 min-w-[40px]">{trade.timeframe}</div>
-                      <div className="py-2 px-2 min-w-[80px] text-right font-mono">
+                      </td>
+                      <td className="py-2 px-2">{trade.timeframe}</td>
+                      <td className="py-2 px-2 text-right font-mono">
                         {trade.entry_price.toFixed(2)}
-                      </div>
-                      <div className="py-2 px-2 min-w-[80px] text-right font-mono">
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono">
                         {trade.exit_price?.toFixed(2) ?? '-'}
-                      </div>
-                      <div className={`py-2 px-2 min-w-[80px] text-right font-mono font-medium ${pnlColor}`}>
-                        {trade.pnl !== null ? `${trade.pnl > 0 ? '+' : ''}${trade.pnl.toFixed(2)}` : '-'}
-                      </div>
-                      <div className={`py-2 px-2 min-w-[60px] text-right font-mono ${pnlColor}`}>
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono">
+                        {trade.pnl?.toFixed(2) ?? '-'}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono text-muted-foreground">
+                        {trade.charges?.toFixed(2) ?? '-'}
+                      </td>
+                      <td className={`py-2 px-2 text-right font-mono font-medium ${pnlColor}`}>
+                        {trade.net_pnl !== null ? `${trade.net_pnl > 0 ? '+' : ''}${trade.net_pnl.toFixed(2)}` : '-'}
+                      </td>
+                      <td className={`py-2 px-2 text-right font-mono ${pnlColor}`}>
                         {trade.pnl_pct !== null ? `${trade.pnl_pct > 0 ? '+' : ''}${trade.pnl_pct.toFixed(1)}%` : '-'}
-                      </div>
-                      <div className="py-2 px-2 min-w-[50px] text-right">
+                      </td>
+                      <td className="py-2 px-2 text-right">
                         {trade.confidence_score !== null ? `${trade.confidence_score}%` : '-'}
-                      </div>
-                      <div className="py-2 px-2 min-w-[60px]">
+                      </td>
+                      <td className="py-2 px-2">
                         {formatDuration(trade.duration_seconds)}
-                      </div>
-                      <div className="py-2 px-2 min-w-[80px] text-muted-foreground">
+                      </td>
+                      <td className="py-2 px-2 text-muted-foreground">
                         {trade.exit_reason ?? '-'}
-                      </div>
-                    </div>
-
-                    {/* Expanded detail */}
-                    <div
-                      className="overflow-hidden transition-all duration-300"
-                      style={{ maxHeight: isExpanded ? '400px' : '0' }}
-                    >
-                      {isExpanded && (
+                      </td>
+                  </tr>
+                  {isExpanded && (
+                    <tr className="border-b border-border/30">
+                      <td colSpan={14} className="p-0">
                         <div className="px-10 py-4 bg-muted/10 border-t border-border/20">
                           {loadingDetail ? (
                             <p className="text-sm text-muted-foreground">Loading details...</p>
@@ -184,10 +187,10 @@ export default function TradeTable({
                             <p className="text-sm text-muted-foreground">No details available</p>
                           )}
                         </div>
-                      )}
-                    </div>
-                  </td>
-                </tr>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
               )
             })}
           </tbody>

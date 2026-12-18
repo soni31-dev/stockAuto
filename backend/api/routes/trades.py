@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.dependencies import get_current_user, get_db
+from backend.core.charges import trade_charges
 from backend.models.audit_log import AuditLog
 from backend.models.position import Position
 
@@ -33,7 +34,9 @@ class TradeResponse(BaseModel):
     entry_price: float
     exit_price: float | None = None
     quantity: int
-    pnl: float | None = None
+    pnl: float | None = None            # gross
+    charges: float | None = None
+    net_pnl: float | None = None        # after charges
     pnl_pct: float | None = None
     duration_seconds: float | None = None
     exit_reason: str | None = None
@@ -74,12 +77,18 @@ def _position_to_trade(p: Position, audit: AuditLog | None = None) -> dict:
     entry = float(p.entry_price)
     exit_val = float(p.exit_price) if p.exit_price is not None else None
 
-    pnl = None
+    pnl = charges = net = None
     pnl_pct = None
     if exit_val is not None:
         direction_mult = 1 if p.direction == "LONG" else -1
         pnl = round((exit_val - entry) * p.quantity * direction_mult, 2)
         pnl_pct = round((exit_val - entry) / entry * 100 * direction_mult, 2) if entry else None
+
+        if p.charges is not None:
+            charges = float(p.charges)
+        else:
+            charges = float(trade_charges(p, exit_val))
+        net = round(pnl - charges, 2)
 
     duration_seconds = None
     if p.closed_at and p.opened_at:
@@ -96,6 +105,8 @@ def _position_to_trade(p: Position, audit: AuditLog | None = None) -> dict:
         "exit_price": exit_val,
         "quantity": p.quantity,
         "pnl": pnl,
+        "charges": charges,
+        "net_pnl": net,
         "pnl_pct": pnl_pct,
         "duration_seconds": duration_seconds,
         "exit_reason": p.exit_reason,
@@ -221,9 +232,9 @@ def _filter_by_outcome(trades: list[dict], outcome: str | None) -> list[dict]:
     if not outcome:
         return trades
     if outcome.lower() == "win":
-        return [t for t in trades if t["pnl"] is not None and t["pnl"] > 0]
+        return [t for t in trades if t["net_pnl"] is not None and t["net_pnl"] > 0]
     if outcome.lower() == "loss":
-        return [t for t in trades if t["pnl"] is not None and t["pnl"] <= 0]
+        return [t for t in trades if t["net_pnl"] is not None and t["net_pnl"] <= 0]
     return trades
 
 
@@ -312,7 +323,7 @@ async def export_trades(
     writer = csv.writer(output)
     writer.writerow([
         "Date", "Symbol", "Pattern", "Timeframe", "Direction",
-        "Entry Price", "Exit Price", "Quantity", "P&L", "P&L%",
+        "Entry Price", "Exit Price", "Quantity", "Gross P&L", "P&L%", "Charges", "Net P&L",
         "Confidence", "Duration (min)", "Exit Reason",
     ])
     for t in all_trades:
@@ -328,6 +339,8 @@ async def export_trades(
             t["quantity"],
             t["pnl"] if t["pnl"] is not None else "",
             t["pnl_pct"] if t["pnl_pct"] is not None else "",
+            t["charges"] if t["charges"] is not None else "",
+            t["net_pnl"] if t["net_pnl"] is not None else "",
             t["confidence_score"] if t["confidence_score"] is not None else "",
             duration_min,
             t["exit_reason"] if t["exit_reason"] is not None else "",

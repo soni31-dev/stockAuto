@@ -442,11 +442,14 @@ class TestFyersFromAccount:
 class TestSettings:
     """Tests for Pydantic Settings configuration."""
 
-    def test_settings_default_values(self):
+    def test_settings_default_values(self, monkeypatch):
         """Settings has correct default values."""
         from backend.core.config import Settings
 
+        for var in ("DB_HOST", "DB_PORT", "DB_NAME", "ENVIRONMENT"):
+            monkeypatch.delenv(var, raising=False)
         settings = Settings(
+            _env_file=None,
             db_password="test",
             fernet_key="test_key",
         )

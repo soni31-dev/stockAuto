@@ -3,12 +3,13 @@ FYERS API v3 authentication client.
 Handles authentication flow, token management, and retry logic.
 """
 
+import functools
 import logging
 import asyncio
-import time
 from datetime import datetime, timezone
 from typing import Optional
 
+import requests
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -28,6 +29,39 @@ from backend.services.broker_api import (
 from backend.utils.encryption import CredentialManager
 
 logger = logging.getLogger(__name__)
+
+
+# Longest to wait for FYERS: (connect, reply) seconds. The SDK sets no limit.
+_CALL_TIMEOUT = (5, 15)
+
+# The SDK doesn't raise when the network fails; it returns one of these, with
+# code -99 — which is also FYERS' real "order rejected" code.
+_SDK_FAILURES = frozenset({"bad request", "invalid input please check your input"})
+
+
+def _order_accepted(response) -> bool:
+    return (isinstance(response, dict) and response.get("s") == "ok"
+            and bool(response.get("id")) and response.get("code") != 201)
+
+
+def _order_refused(response) -> bool:
+    """Did FYERS itself definitely say no? (201 means sent, not acknowledged.)"""
+    if not isinstance(response, dict) or response.get("s") != "error":
+        return False
+    code = response.get("code")
+    if isinstance(code, int) and code >= 0:    # an HTTP status, e.g. 502
+        return code in (400, 401, 403, 429) and _has_own_message(response)
+    return _has_own_message(response)
+
+
+def _has_own_message(response: dict) -> bool:
+    return str(response.get("message") or "").strip().lower() not in _SDK_FAILURES | {""}
+
+
+def _limit_call_time(model) -> None:
+    session = getattr(getattr(model, "service", None), "session", None)
+    if isinstance(session, requests.Session):
+        session.request = functools.partial(session.request, timeout=_CALL_TIMEOUT)
 
 
 class FyersAuthManager(BrokerAPI):
@@ -76,19 +110,38 @@ class FyersAuthManager(BrokerAPI):
             CredentialManager.mask_credential(app_id) if app_id else "EMPTY",
         )
 
-    # Every SDK model assigned here — by this class or by AccountAuthManager —
-    # is wrapped so all of the account's calls share one FYERS API budget.
-    # See backend/services/fyers_rate_limiter.py.
+    # The SDK itself is held by backend/services/orders.py, never here: this
+    # gives a read-only view of it (quotes, history, books, positions, funds,
+    # profile), with no order method at all. Built by orders.connect_sdk. An
+    # SDK (or a test's stand-in) assigned here goes straight to orders.py,
+    # wrapped so all of the account's calls share one FYERS API budget (see
+    # backend/services/fyers_rate_limiter.py).
     @property
     def _fyers_model(self):
-        return self.__dict__.get("_fyers_model_wrapped")
+        from backend.services import orders
+        return orders.read_only(self)
 
     @_fyers_model.setter
     def _fyers_model(self, model) -> None:
+        from backend.services import orders
         from backend.services.fyers_rate_limiter import get_limiter, wrap_fyers_model
-        self.__dict__["_fyers_model_wrapped"] = wrap_fyers_model(
-            model, get_limiter(self._app_id)
-        )
+        if model is not None:
+            _limit_call_time(model)
+            model = wrap_fyers_model(model, get_limiter(self._app_id))
+        orders.hold_sdk(self, model)
+
+    def _connect(self, token: str) -> None:
+        """This account's SDK, built and kept by orders.py."""
+        from backend.services import orders
+        orders.connect_sdk(self, limiter_key=self._app_id, client_id=self._app_id,
+                           is_async=False, token=token, log_path="")
+
+    def _order_sdk(self):
+        """The SDK, for the three order calls below: only while orders.send,
+        orders.cancel or orders.modify_stop is placing that call. Anything else
+        gets OrderPathViolation, before FYERS is reached."""
+        from backend.services import orders
+        return orders.order_sdk(self)
 
     @property
     def broker_name(self) -> BrokerName:
@@ -230,12 +283,7 @@ class FyersAuthManager(BrokerAPI):
                 if token_response.get("refresh_token"):
                     self._refresh_token = token_response["refresh_token"]
 
-                self._fyers_model = fyersModel.FyersModel(
-                    client_id=self._app_id,
-                    is_async=False,
-                    token=self._access_token,
-                    log_path="",
-                )
+                self._connect(self._access_token)
 
                 logger.info("FYERS authentication successful via refresh token")
                 return AuthResult(
@@ -337,17 +385,11 @@ class FyersAuthManager(BrokerAPI):
             )
 
     async def place_order(self, order_data: dict) -> OrderResponse:
-        """Place an order via FYERS API.
+        """Send an order to FYERS. Exactly one attempt.
 
-        Retries up to 2 times on exception (3 total attempts) with a 0.5 s
-        pause between retries.  API error responses (non-exception) are NOT
-        retried because they usually indicate a validation problem.
-
-        Args:
-            order_data: Dict with FYERS order parameters (symbol, qty, type, side, etc.)
-
-        Returns:
-            OrderResponse with order_id and status.
+        Never retries: if the connection drops, FYERS may already have the
+        order. That outcome comes back with ``unknown=True``; use
+        backend/services/orders.py, which checks before sending again.
 
         Raises:
             AuthenticationError: When not authenticated (_fyers_model is None).
@@ -359,74 +401,32 @@ class FyersAuthManager(BrokerAPI):
                 attempts=0,
             )
 
-        max_attempts = 3  # 1 initial + 2 retries
-        last_error = ""
+        sdk = self._order_sdk()
+        logger.info("FYERS place_order: symbol=%s, qty=%s, side=%s, tag=%s",
+                    order_data.get("symbol", ""), order_data.get("qty", ""),
+                    order_data.get("side", ""), order_data.get("orderTag", ""))
+        try:
+            # In a thread: a slow reply must not freeze everything else.
+            response = await asyncio.to_thread(sdk.place_order, data=order_data)
+        except AuthenticationError:
+            raise
+        except Exception as e:
+            logger.error("FYERS place_order: no answer: %s", e)
+            return OrderResponse(status="unknown", message=str(e), unknown=True)
 
-        for attempt in range(1, max_attempts + 1):
-            try:
-                logger.info(
-                    "FYERS place_order attempt %d: symbol=%s, qty=%s, side=%s",
-                    attempt,
-                    order_data.get("symbol", ""),
-                    order_data.get("qty", ""),
-                    order_data.get("side", ""),
-                )
-                response = self._fyers_model.place_order(data=order_data)
-                if isinstance(response, dict) and response.get("s") == "ok":
-                    return OrderResponse(
-                        order_id=str(response.get("id", "")),
-                        status="ok",
-                        message=response.get("message", "Order placed"),
-                        success=True,
-                    )
-                else:
-                    last_error = (
-                        response.get("message", "Order failed")
-                        if isinstance(response, dict)
-                        else str(response)
-                    )
-                    logger.warning(
-                        "FYERS place_order attempt %d failed: %s",
-                        attempt,
-                        last_error,
-                    )
-                    # API returned error (not exception) — don't retry
-                    return OrderResponse(
-                        order_id="",
-                        status="error",
-                        message=last_error,
-                        success=False,
-                    )
-            except AuthenticationError:
-                raise
-            except Exception as e:
-                last_error = str(e)
-                logger.warning(
-                    "FYERS place_order attempt %d exception: %s",
-                    attempt,
-                    last_error,
-                )
-                if attempt < max_attempts:
-                    await asyncio.sleep(0.5)
-                    continue
-
-        return OrderResponse(
-            order_id="",
-            status="error",
-            message=last_error,
-            success=False,
-        )
+        message = (response.get("message", "Order failed")
+                   if isinstance(response, dict) else str(response))
+        if _order_accepted(response):
+            return OrderResponse(
+                order_id=str(response["id"]), status="ok", message=message, success=True)
+        if _order_refused(response):
+            logger.warning("FYERS place_order refused: %s", message)
+            return OrderResponse(status="error", message=message)
+        logger.error("FYERS place_order: unclear answer: %s", message)
+        return OrderResponse(status="unknown", message=message, unknown=True)
 
     async def modify_order(self, order_data: dict) -> OrderResponse:
-        """Modify an existing order via FYERS API.
-
-        Retries up to 2 times on failure before returning a failed OrderResponse.
-
-        Args:
-            order_data: Dict with FYERS modify params (id, type, stopPrice).
-
-        Returns:
-            OrderResponse with status.
+        """Change an order at FYERS. Exactly one attempt: use orders.modify_stop.
 
         Raises:
             AuthenticationError: When not authenticated (_fyers_model is None).
@@ -437,132 +437,30 @@ class FyersAuthManager(BrokerAPI):
                 "Not authenticated — call authenticate() first",
                 attempts=0,
             )
+        sdk = self._order_sdk()
+        logger.info("FYERS modify_order: order_id=%s, stopPrice=%s",
+                    order_data.get("id", ""), order_data.get("stopPrice", ""))
+        try:
+            # (The SDK's name for it: fyers_apiv3 has no update_order.)
+            response = await asyncio.to_thread(sdk.modify_order, data=order_data)
+        except AuthenticationError:
+            raise
+        except Exception as e:
+            logger.warning("FYERS modify_order: no answer: %s", e)
+            return OrderResponse(order_id=order_data.get("id", ""), status="unknown",
+                                 message=str(e), unknown=True)
+        if isinstance(response, dict) and response.get("s") == "ok":
+            return OrderResponse(
+                order_id=str(response.get("id", order_data.get("id", ""))),
+                status="ok", message=response.get("message", "Order modified"), success=True)
+        message = (response.get("message", "Modify failed") if isinstance(response, dict)
+                   else str(response))
+        logger.warning("FYERS modify_order refused: %s", message)
+        return OrderResponse(order_id=order_data.get("id", ""), status="error",
+                             message=message, success=False)
 
-        max_attempts = 3  # 1 initial + 2 retries
-        last_error = ""
-
-        for attempt in range(1, max_attempts + 1):
-            try:
-                logger.info(
-                    "FYERS modify_order attempt %d: order_id=%s, stopPrice=%s",
-                    attempt,
-                    order_data.get("id", ""),
-                    order_data.get("stopPrice", ""),
-                )
-                response = self._fyers_model.update_order(data=order_data)
-                if isinstance(response, dict) and response.get("s") == "ok":
-                    return OrderResponse(
-                        order_id=str(response.get("id", order_data.get("id", ""))),
-                        status="ok",
-                        message=response.get("message", "Order modified"),
-                        success=True,
-                    )
-                else:
-                    last_error = (
-                        response.get("message", "Modify failed")
-                        if isinstance(response, dict)
-                        else str(response)
-                    )
-                    logger.warning(
-                        "FYERS modify_order attempt %d failed: %s",
-                        attempt,
-                        last_error,
-                    )
-                    # API returned error (not exception) — don't retry
-                    return OrderResponse(
-                        order_id=order_data.get("id", ""),
-                        status="error",
-                        message=last_error,
-                        success=False,
-                    )
-            except AuthenticationError:
-                raise
-            except Exception as e:
-                last_error = str(e)
-                logger.warning(
-                    "FYERS modify_order attempt %d exception: %s",
-                    attempt,
-                    last_error,
-                )
-                if attempt < max_attempts:
-                    continue
-
-        return OrderResponse(
-            order_id=order_data.get("id", ""),
-            status="error",
-            message=last_error,
-            success=False,
-        )
-
-    async def exit_positions(self) -> OrderResponse:
-        """Exit all open positions at market price via FYERS API.
-
-        Retries up to 4 times on exception (5 total attempts per PRD).
-        API error responses are NOT retried.
-
-        Returns:
-            OrderResponse with status.
-
-        Raises:
-            AuthenticationError: When not authenticated (_fyers_model is None).
-        """
-        if self._fyers_model is None:
-            raise AuthenticationError(
-                BrokerName.FYERS,
-                "Not authenticated — call authenticate() first",
-                attempts=0,
-            )
-
-        max_attempts = 5
-        last_error = ""
-
-        for attempt in range(1, max_attempts + 1):
-            try:
-                logger.info("FYERS exit_positions attempt %d", attempt)
-                response = self._fyers_model.exit_positions()
-                if isinstance(response, dict) and response.get("s") == "ok":
-                    return OrderResponse(
-                        order_id="",
-                        status="ok",
-                        message=response.get("message", "All positions closed"),
-                        success=True,
-                    )
-                else:
-                    last_error = (
-                        response.get("message", "Exit failed")
-                        if isinstance(response, dict)
-                        else str(response)
-                    )
-                    logger.warning(
-                        "FYERS exit_positions attempt %d failed: %s",
-                        attempt,
-                        last_error,
-                    )
-                    # API returned error (not exception) — don't retry
-                    return OrderResponse(
-                        order_id="",
-                        status="error",
-                        message=last_error,
-                        success=False,
-                    )
-            except AuthenticationError:
-                raise
-            except Exception as e:
-                last_error = str(e)
-                logger.warning(
-                    "FYERS exit_positions attempt %d exception: %s",
-                    attempt,
-                    last_error,
-                )
-                if attempt < max_attempts:
-                    continue
-
-        return OrderResponse(
-            order_id="",
-            status="error",
-            message=last_error,
-            success=False,
-        )
+    # (No exit_positions: closing everything in one untagged call bypasses
+    # every safeguard in orders.py. tests/test_order_path_guard.py forbids it.)
 
     async def cancel_order(self, order_id: str) -> OrderResponse:
         """Cancel a specific order via FYERS API.
@@ -585,9 +483,10 @@ class FyersAuthManager(BrokerAPI):
                 attempts=0,
             )
 
+        sdk = self._order_sdk()
         try:
             logger.info("FYERS cancel_order: order_id=%s", order_id)
-            response = self._fyers_model.cancel_order(data={"id": order_id})
+            response = sdk.cancel_order(data={"id": order_id})
             if isinstance(response, dict) and response.get("s") == "ok":
                 return OrderResponse(
                     order_id=order_id,
@@ -729,12 +628,7 @@ class FyersAuthManager(BrokerAPI):
                 if token_response.get("refresh_token"):
                     self._refresh_token = token_response["refresh_token"]
 
-                self._fyers_model = fyersModel.FyersModel(
-                    client_id=self._app_id,
-                    is_async=False,
-                    token=self._access_token,
-                    log_path="",
-                )
+                self._connect(self._access_token)
 
                 logger.info("FYERS authentication successful via auth code")
                 return AuthResult(

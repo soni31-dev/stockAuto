@@ -65,6 +65,13 @@ export interface Position {
   pattern_detected: string | null
   status: 'ACTIVE' | 'PARTIAL_EXIT' | 'CLOSED'
   account_id: string
+  // The stop-loss working at FYERS: ours, accepted, and not cancelled, filled
+  // or UNKNOWN. sl_price is only the planned price.
+  stop_loss_live: boolean
+  stop_loss_order_id: string | null
+  // A stop-loss you placed yourself in the FYERS app: working, and never
+  // modified or cancelled by this app.
+  stop_loss_manual?: boolean
 }
 
 export interface PositionListResponse {
@@ -128,7 +135,9 @@ export interface Trade {
   entry_price: number
   exit_price: number | null
   quantity: number
-  pnl: number | null
+  pnl: number | null // before charges
+  charges: number | null
+  net_pnl: number | null
   pnl_pct: number | null
   duration_seconds: number | null
   exit_reason: string | null
@@ -346,4 +355,104 @@ export interface AccountFunds {
   used_margin: number
   total_balance: number
   raw: Array<{ id: number; title: string; equityAmount: number }>
+}
+
+export interface TradingProfile {
+  total_capital: number
+  max_capital_per_trade: number
+  min_trade_value: number
+  daily_loss_limit: number
+  max_risk_per_trade: number
+  max_open_positions: number
+  max_trades_per_day: number
+  min_net_profit: number
+  min_net_rr: number
+  confidence_threshold: number
+  partial_exit_1r: boolean
+  updated_by: string
+  updated_at: string
+}
+
+export interface TradingSettingsAccount {
+  account_id: string
+  account_name: string
+  paper: TradingProfile | null
+  live: TradingProfile | null
+  available_funds: number | null
+  funds_error: string | null
+}
+
+export interface TradingSettingsResponse {
+  active_mode: 'PAPER' | 'LIVE'
+  is_admin: boolean
+  default_confidence: number
+  labels: Record<string, string>
+  accounts: TradingSettingsAccount[]
+}
+
+export interface AccountToday {
+  account_id: string
+  account_name: string
+  mode: 'PAPER' | 'LIVE'
+  settings_missing: boolean
+  pnl_known: boolean // false: an open position has no live price
+  net_pnl: number | null
+  charges: number | null
+  loss_limit: number | null
+  loss_limit_used: number | null
+  trades_today: number
+  max_trades: number | null
+  open_positions: number
+  max_open_positions: number | null
+  halted: boolean
+  halt_reason: string | null
+  without_price: string[]
+  stopped_symbols: string[]
+}
+
+export interface UnresolvedOrder {
+  tag: string
+  account_id: string
+  symbol: string
+  purpose: 'ENTRY' | 'STOP_LOSS' | 'CLOSE'
+  sent_at: string
+  quantity: number
+  side: 'BUY' | 'SELL'
+  needs_you: boolean // false while the app is still looking for it
+}
+
+/** An open live position with no stop-loss at the broker. */
+export interface UnprotectedPosition {
+  position_id: number
+  account_id: string
+  symbol: string
+  direction: 'LONG' | 'SHORT'
+  quantity: number
+  unresolved_order: boolean
+  warning: string
+}
+
+/** What FYERS showed for a stock. Information only: its books can lag. */
+export interface FyersSnapshot {
+  read_at: string
+  note: string
+  orders: Record<string, unknown>[] | null
+  trades: Record<string, unknown>[] | null
+  position: number | null
+  error?: string
+}
+
+/** What a manual close / stop-loss would send, from FYERS just now. */
+export interface ManualPlan {
+  position_id: number
+  symbol: string
+  direction: 'LONG' | 'SHORT'
+  has_stop_loss: boolean
+  fyers_quantity: number | null
+  quantity: number
+  problem: string | null
+  close_confirm: string
+  stop_confirm: string
+  released_if_confirmed: string[]
+  fyers: FyersSnapshot
 }

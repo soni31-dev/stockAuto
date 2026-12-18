@@ -472,6 +472,7 @@ class TestOrderResponse:
 # Task 3 Tests: FYERS place_order()
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("as_if_through_orders")
 class TestFyersPlaceOrder:
     @pytest.mark.asyncio
     async def test_place_order_success(self):

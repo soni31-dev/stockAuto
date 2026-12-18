@@ -5,6 +5,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { usePositions } from '@/hooks/usePositions'
 import { useConfidenceBreakdown } from '@/hooks/useConfidenceBreakdown'
 import ConfidenceChart from '@/components/positions/ConfidenceChart'
+import { LiveStopLoss } from '@/components/positions/StopLossCell'
 import type { Position } from '@/lib/types'
 import type { ConnectionStatus } from '@/hooks/useWebSocket'
 // PnlFlash type available from '@/hooks/usePositions' if needed
@@ -169,7 +170,9 @@ function PositionRow({ position: p, flash, isExpanded, onToggle, confidenceData 
         <td className="px-3 py-2 text-right">{p.quantity}</td>
         <PnlCell value={p.unrealized_pnl} flash={flash} />
         <PnlCell value={p.realized_pnl} flash={null} />
-        <td className="px-3 py-2 text-right font-mono">{formatPrice(p.sl_price)}</td>
+        <td className="px-3 py-2 text-right">
+          <LiveStopLoss planned={p.sl_price} live={p.stop_loss_live} orderId={p.stop_loss_order_id} manual={p.stop_loss_manual} />
+        </td>
         <td className="px-3 py-2 text-right">{p.confidence_score !== null ? `${p.confidence_score.toFixed(1)}%` : '-'}</td>
         <td className="px-3 py-2 text-center">{p.timeframe}</td>
         <td className="px-3 py-2">{p.pattern_detected ?? '-'}</td>
@@ -248,7 +251,7 @@ export default function PositionsTable() {
                   <th className="px-3 py-2 text-right font-medium">Qty</th>
                   <th className="px-3 py-2 text-right font-medium">Unrealized P&L</th>
                   <th className="px-3 py-2 text-right font-medium">Realized P&L</th>
-                  <th className="px-3 py-2 text-right font-medium">Stop-Loss</th>
+                  <th className="px-3 py-2 text-right font-medium">Stop-loss (planned / at FYERS)</th>
                   <th className="px-3 py-2 text-right font-medium">Confidence</th>
                   <th className="px-3 py-2 text-center font-medium">TF</th>
                   <th className="px-3 py-2 text-left font-medium">Pattern</th>

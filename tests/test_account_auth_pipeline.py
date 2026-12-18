@@ -20,6 +20,15 @@ import pytest
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _manager_building(sdk_class):
+    """A stand-in account manager whose _connect builds the (patched) SDK, as
+    the real one does through orders.connect_sdk, and shows it as _fyers_model."""
+    manager = MagicMock()
+    manager._connect.side_effect = lambda token: setattr(
+        manager, "_fyers_model", sdk_class(token=token))
+    return manager
+
+
 def _make_account(
     *,
     has_totp: bool = True,
@@ -209,7 +218,7 @@ class TestAccountAuthManager:
             mock_settings.return_value.fernet_key = "fake-key"
             mock_settings.return_value.fyers_redirect_url = "https://127.0.0.1"
             mock_cm_cls.return_value = self._make_cm()
-            mock_fam.from_account.return_value = MagicMock()
+            mock_fam.from_account.return_value = _manager_building(mock_fyers_model)
             mock_auto_login.return_value = {
                 "access_token": "live-token-abc",
                 "refresh_token": "live-refresh-xyz",
@@ -252,7 +261,7 @@ class TestAccountAuthManager:
             mock_settings.return_value.fernet_key = "fake-key"
             mock_settings.return_value.fyers_redirect_url = "https://127.0.0.1"
             mock_cm_cls.return_value = self._make_cm()
-            mock_fam.from_account.return_value = MagicMock()
+            mock_fam.from_account.return_value = _manager_building(mock_fyers_model)
             mock_auto_login.return_value = {
                 "access_token": "dead-token",
                 "refresh_token": "",
@@ -450,7 +459,7 @@ class TestCredentialSaveReconnectFlow:
             mock_settings.return_value.fernet_key = "fake-key"
             mock_settings.return_value.fyers_redirect_url = "https://127.0.0.1"
             mock_cm_cls.return_value = cm
-            mock_fam.from_account.return_value = MagicMock()
+            mock_fam.from_account.return_value = _manager_building(mock_fyers_model)
             mock_auto_login.return_value = {
                 "access_token": "token-after-patch",
                 "refresh_token": "refresh-after-patch",

@@ -1,0 +1,83 @@
+import { useCallback, useEffect, useState } from 'react'
+import api from '@/lib/api'
+import { usePolling } from '@/hooks/usePolling'
+import { isRateLimited } from '@/lib/utils'
+import ManualOrderDialog from '@/components/orders/ManualOrderDialog'
+import type { UnprotectedPosition } from '@/lib/types'
+
+/** On every page: each live position that has no stop-loss at the broker. */
+export default function NoStopLossBanner() {
+  const [positions, setPositions] = useState<UnprotectedPosition[]>([])
+  const [failed, setFailed] = useState(false)
+  const [manual, setManual] = useState<{ id: number; action: 'close' | 'stop' } | null>(null)
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api.get<{ positions: UnprotectedPosition[] }>('/api/v1/orders/unprotected')
+      setPositions(res.data.positions)
+      setFailed(false)
+    } catch (err) {
+      if (!isRateLimited(err)) setFailed(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    // Sets state only after the network answers.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    load()
+  }, [load])
+  usePolling(load, 10_000)
+  useEffect(() => {
+    window.addEventListener('orders-changed', load)
+    return () => window.removeEventListener('orders-changed', load)
+  }, [load])
+
+  if (failed) {
+    return (
+      <div role="alert" className="bg-loss text-white px-4 py-2 text-sm font-bold">
+        ⚠ Can't check whether every position has a stop-loss. Check FYERS.
+      </div>
+    )
+  }
+  if (positions.length === 0) return null
+  return (
+    <div role="alert" aria-label="Positions without a stop-loss" className="bg-loss text-white">
+      {positions.map((p) => (
+        <div
+          key={p.position_id}
+          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm font-bold border-b border-white/20"
+        >
+          <span>{p.warning}</span>
+          {/* While an order is unresolved, Resolve comes first: nothing else can be sent. */}
+          {!p.unresolved_order && (
+            <span className="flex gap-2">
+              <button
+                className="rounded bg-white/15 hover:bg-white/25 px-2 py-1"
+                onClick={() => setManual({ id: p.position_id, action: 'stop' })}
+              >
+                Place stop-loss…
+              </button>
+              <button
+                className="rounded bg-white/15 hover:bg-white/25 px-2 py-1"
+                onClick={() => setManual({ id: p.position_id, action: 'close' })}
+              >
+                Close position…
+              </button>
+            </span>
+          )}
+        </div>
+      ))}
+      {manual && (
+        <ManualOrderDialog
+          key={`${manual.id}-${manual.action}`}
+          positionId={manual.id}
+          action={manual.action}
+          onClose={() => {
+            setManual(null)
+            load()
+          }}
+        />
+      )}
+    </div>
+  )
+}

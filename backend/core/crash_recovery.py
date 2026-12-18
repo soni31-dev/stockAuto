@@ -6,7 +6,7 @@ for any unprotected holdings.
 """
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +14,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.models.position import Position
 
 logger = logging.getLogger(__name__)
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _from_an_earlier_day(position) -> bool:
+    opened = position.opened_at
+    return isinstance(opened, datetime) and (
+        opened.astimezone(IST).date() < datetime.now(IST).date())
 
 
 class CrashRecoveryManager:
@@ -40,12 +49,46 @@ class CrashRecoveryManager:
         for account_id, client in fyers_clients.items():
             logger.info("Starting crash recovery for account %s", account_id)
             try:
+                # 0. The broker's state first: nothing is sent until it has
+                #    been read, and orders that were cut off are finished
+                #    before anything below decides what is an orphan.
+                from backend.services.order_recovery import reconcile_account, resolve_orders
+                if not await reconcile_account(client, account_id):
+                    from backend.services.critical_alert import send_critical_alert
+                    await send_critical_alert(
+                        f"recovery:{account_id}",
+                        f"Startup: FYERS' orders and positions can't be read for account "
+                        f"{account_id}. It sends NO orders until they can.")
+                    summary[account_id] = {
+                        "skipped": "broker positions unavailable",
+                        "orphans": 0, "stale": 0, "matched": 0, "broker_total": 0,
+                        "db_total": len(await self._get_db_open_positions(
+                            db_session, account_id)),
+                    }
+                    continue
+                await resolve_orders({account_id: client}, "Startup recovery")
                 # 1. Get broker positions
                 broker_positions = await self._get_broker_positions(client)
                 # 2. Get DB positions
                 db_positions = await self._get_db_open_positions(
                     db_session, account_id
                 )
+                if broker_positions is None:
+                    # Unknown is not "flat": reconciling against an empty list
+                    # would mark real open positions CLOSED.
+                    if db_positions:
+                        from backend.services.critical_alert import send_critical_alert
+                        await send_critical_alert(
+                            f"recovery:{account_id}",
+                            f"Crash recovery: broker positions unavailable for account "
+                            f"{account_id}; {len(db_positions)} open position(s) NOT verified.",
+                        )
+                    summary[account_id] = {
+                        "skipped": "broker positions unavailable",
+                        "orphans": 0, "stale": 0, "matched": 0,
+                        "broker_total": 0, "db_total": len(db_positions),
+                    }
+                    continue
                 # 3. Reconcile
                 result = await self._reconcile(
                     account_id, broker_positions, db_positions, client, db_session
@@ -68,8 +111,8 @@ class CrashRecoveryManager:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    async def _get_broker_positions(self, client) -> list[dict]:
-        """Fetch positions from FYERS API.
+    async def _get_broker_positions(self, client) -> list[dict] | None:
+        """Fetch positions from FYERS API; None if they can't be read.
 
         Uses the low-level ``_fyers_model.positions()`` call which returns
         ``{"s": "ok", "netPositions": [...]}``.
@@ -78,13 +121,15 @@ class CrashRecoveryManager:
             model = getattr(client, "_fyers_model", None)
             if model is None:
                 logger.warning("Client has no _fyers_model — skipping broker fetch")
-                return []
+                return None
             result = model.positions()
             if isinstance(result, dict) and result.get("s") == "ok":
                 return result.get("netPositions", result.get("data", []))
         except Exception as e:
             logger.error("Failed to fetch broker positions: %s", e)
-        return []
+        else:
+            logger.error("Broker positions request rejected: %s", result)
+        return None
 
     async def _get_db_open_positions(
         self, session: AsyncSession, account_id: str
@@ -112,7 +157,9 @@ class CrashRecoveryManager:
             Summary dict with counts of orphans, stale, and matched positions.
         """
         broker_symbols: set[str] = {
-            p.get("symbol") for p in broker_positions if p.get("symbol")
+            p.get("symbol") for p in broker_positions
+            # FYERS lists positions closed today with a quantity of 0.
+            if p.get("symbol") and p.get("netQty", p.get("qty", 0))
         }
         db_symbols: set[str] = {p.symbol for p in db_positions}
 
@@ -123,20 +170,30 @@ class CrashRecoveryManager:
         # Orphans at broker but not in DB — emergency protect
         for bp in broker_positions:
             sym = bp.get("symbol")
-            if not sym:
+            if sym not in broker_symbols:
                 continue
             if sym not in db_symbols:
                 logger.warning(
                     "ORPHAN position at broker: %s (account=%s)", sym, account_id
                 )
-                await self._emergency_protect(client, bp)
+                from backend.services.order_recovery import close_orphan
+                await close_orphan(client, account_id, bp, "Startup")
                 orphan_count += 1
             else:
                 matched_count += 1
 
-        # Stale in DB but not at broker — mark closed
+        # In our records but not held at the broker — mark closed, if FYERS
+        # says so. Not being listed at all only counts for an earlier day's
+        # position, which can't have outlived its day.
+        listed = {p.get("symbol") for p in broker_positions}
         for dp in db_positions:
-            if dp.symbol not in broker_symbols:
+            if dp.symbol not in listed and not _from_an_earlier_day(dp):
+                from backend.services.critical_alert import send_critical_alert
+                await send_critical_alert(
+                    f"not-listed:{account_id}:{dp.symbol}",
+                    f"Startup: {dp.symbol} (account {account_id}) is open in our records but "
+                    f"FYERS doesn't list it. NOT assuming it is closed; check FYERS.")
+            elif dp.symbol not in broker_symbols:
                 logger.warning(
                     "STALE position in DB: %s (account=%s)", dp.symbol, account_id
                 )
@@ -154,53 +211,3 @@ class CrashRecoveryManager:
             "broker_total": len(broker_positions),
             "db_total": len(db_positions),
         }
-
-    async def _emergency_protect(self, client, broker_position: dict) -> None:
-        """Place emergency market SL for unprotected position.
-
-        Constructs a stop-loss order based on position direction and current
-        price.  If the order fails it is logged but never raises — the system
-        should still proceed with recovery for other positions.
-        """
-        symbol = broker_position.get("symbol", "UNKNOWN")
-        qty = abs(broker_position.get("netQty", broker_position.get("qty", 0)))
-        side = broker_position.get("side", 0)
-
-        if qty == 0:
-            logger.info(
-                "Skipping emergency protect for %s — zero quantity", symbol
-            )
-            return
-
-        logger.critical(
-            "Emergency SL needed for %s (qty=%s, side=%s)", symbol, qty, side
-        )
-
-        # Determine exit side: if long (side=1) we sell (-1), if short we buy
-        exit_side = -1 if side == 1 else 1
-
-        order_data = {
-            "symbol": symbol,
-            "qty": qty,
-            "type": 2,  # Market order
-            "side": exit_side,
-            "productType": "INTRADAY",
-            "limitPrice": 0,
-            "stopPrice": 0,
-            "offlineOrder": False,
-        }
-
-        try:
-            response = await client.place_order(order_data)
-            if response.success:
-                logger.info(
-                    "Emergency SL placed for %s: order_id=%s",
-                    symbol,
-                    response.order_id,
-                )
-            else:
-                logger.error(
-                    "Emergency SL FAILED for %s: %s", symbol, response.message
-                )
-        except Exception as e:
-            logger.error("Emergency SL exception for %s: %s", symbol, e)

@@ -1,9 +1,10 @@
 """Position ORM model for tracking open positions with SL orders."""
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, event, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from backend.core.charges import record_closed_trade_costs
 from backend.models.base import Base
 
 
@@ -50,6 +51,15 @@ class Position(Base):
     pnl: Mapped[float | None] = mapped_column(
         Numeric(12, 4), nullable=True
     )
+    # Set when the trade closes (see record_closed_trade_costs). pnl is gross.
+    charges: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
+    net_pnl: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
+    # The "partial exit at 1R" setting when this was opened.
+    partial_exit_1r: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false"
+    )
+    # Every exit order as [[price, quantity], ...], for exact charges.
+    exit_fills: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     partial_exit_qty: Mapped[int | None] = mapped_column(
         Integer, nullable=True
     )
@@ -59,3 +69,9 @@ class Position(Base):
     partial_exit_time = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+@event.listens_for(Position, "before_insert")
+@event.listens_for(Position, "before_update")
+def _record_costs(_mapper, _connection, position):
+    record_closed_trade_costs(position)

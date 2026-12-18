@@ -16,6 +16,7 @@ import pytest
 
 from backend.core.candle_aggregator import resample, since
 from backend.services.broker_api import OrderResponse
+from tests.fake_broker import cancels_show_in_book
 from backend.services.fyers_rate_limiter import (
     RATE_LIMITED_RESPONSE_CODE,
     SlidingWindowLimiter,
@@ -127,10 +128,17 @@ class TestRateLimitedModel:
     def test_fyers_auth_manager_wraps_assigned_model(self):
         from backend.services.fyers_client import FyersAuthManager
         from backend.services.fyers_rate_limiter import RateLimitedFyersModel
+        from backend.services.fyers_rate_limiter import get_limiter
+        from backend.services.orders import ReadOnlyFyers
         mgr = FyersAuthManager(app_id="TESTAPP-200", secret_key="s")
         assert mgr._fyers_model is None
         mgr._fyers_model = MagicMock()
-        assert isinstance(mgr._fyers_model, RateLimitedFyersModel)
+        # Held by orders.py, wrapped: every read counts against the account's budget.
+        assert isinstance(mgr._fyers_model, ReadOnlyFyers)
+        assert not isinstance(mgr._fyers_model, RateLimitedFyersModel)
+        before = len(get_limiter("TESTAPP-200")._calls)
+        mgr._fyers_model.quotes(data={"symbols": "NSE:X-EQ"})
+        assert len(get_limiter("TESTAPP-200")._calls) == before + 1
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +218,8 @@ class TestFetchScanCandles:
         client = MagicMock()
         client.history.return_value = {"s": "ok", "candles": rows}
 
-        tfs, err = pt._fetch_scan_candles(client, "NSE:TEST-EQ")
+        after_close = datetime(today.year, today.month, today.day, 15, 31, tzinfo=IST)
+        tfs, err = pt._fetch_scan_candles(client, "NSE:TEST-EQ", now=after_close)
 
         assert err is None
         assert client.history.call_count == 1
@@ -274,7 +283,7 @@ def _client(*, cancel_ok=True, close_ok=True, sl_ok=True, net_qty=4, fill=11.70)
     c._fyers_model.orderbook.return_value = {
         "s": "ok", "orderBook": [{"id": "CL1", "filledQty": 4, "tradedPrice": fill}],
     }
-    return c
+    return cancels_show_in_book(c)
 
 
 class TestCloseLivePosition:

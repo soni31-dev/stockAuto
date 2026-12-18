@@ -20,6 +20,8 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, time as dt_time, timedelta, timezone
 
+from backend.core.trading_settings import DEFAULT_CONFIDENCE_THRESHOLD
+
 logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -35,7 +37,8 @@ class PreflightConfig:
     """Tunable live-trading guardrails. Loaded from system_config."""
 
     enabled: bool = False                          # MUST be true for any live trade
-    min_confidence: int = 60                       # higher than paper (50)
+    # The scan replaces these four with the account's LIVE trading settings.
+    min_confidence: int = DEFAULT_CONFIDENCE_THRESHOLD
     max_position_value: float = 50_000.0           # ₹50K per trade — start tiny
     daily_loss_cap: float = 5_000.0                # halt after ₹5K real loss in a day
     capital: float = 500_000.0                     # for sizing reference
@@ -84,12 +87,6 @@ async def load_preflight_config(session) -> PreflightConfig:
 
     def _b(k, d):
         v = params.get(k);  return str(v).strip().lower() in ("true","1","yes") if v is not None else d
-    def _f(k, d):
-        try: return float(params[k]) if k in params else d
-        except (ValueError, TypeError): return d
-    def _i(k, d):
-        try: return int(params[k]) if k in params else d
-        except (ValueError, TypeError): return d
     def _t(k, d):
         try:
             v = params.get(k)
@@ -100,10 +97,6 @@ async def load_preflight_config(session) -> PreflightConfig:
 
     return PreflightConfig(
         enabled=_b("live_trading_enabled", False),
-        min_confidence=_i("live_min_confidence", 60),
-        max_position_value=_f("live_max_position_value", 50_000.0),
-        daily_loss_cap=_f("live_daily_loss_cap", 5_000.0),
-        capital=_f("live_capital", 500_000.0),
         entry_start=_t("live_entry_start", LIVE_DEFAULT_ENTRY_START),
         entry_end=_t("live_entry_end", LIVE_DEFAULT_ENTRY_END),
     )
@@ -160,7 +153,16 @@ async def evaluate_preflight(
     now_ist = (now or datetime.now(IST)).astimezone(IST)
     now_t = now_ist.time()
 
-    # Gate 1: live trading enabled (MASTER SWITCH)
+    # Gate 0: the server's own master switch, ALLOW_LIVE_TRADING in .env.
+    from backend.core.config import get_settings
+    if not get_settings().allow_live_trading:
+        return PreflightResult(
+            allowed=False,
+            reason="LIVE_TRADING_NOT_ALLOWED — ALLOW_LIVE_TRADING is off on the server",
+            failed_check="LIVE_TRADING_NOT_ALLOWED",
+        )
+
+    # Gate 1: live trading enabled (dashboard toggle)
     if not cfg.enabled:
         return PreflightResult(
             allowed=False,
@@ -168,7 +170,7 @@ async def evaluate_preflight(
             failed_check="LIVE_TRADING_DISABLED",
         )
 
-    # Gate 2: confidence floor (live is stricter than paper)
+    # Gate 2: confidence floor
     if candidate_confidence < cfg.min_confidence:
         return PreflightResult(
             allowed=False,

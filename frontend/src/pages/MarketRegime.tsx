@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import api from '@/lib/api'
+import { usePolling } from '@/hooks/usePolling'
+import { isRateLimited } from '@/lib/utils'
 
 interface MarketRegimeData {
   regime: 'TRENDING' | 'RANGING' | 'VOLATILE' | 'NEUTRAL'
@@ -38,6 +40,7 @@ export default function MarketRegime() {
       setRegime(res.data)
       setError('')
     } catch (err) {
+      if (isRateLimited(err)) return
       console.error('Failed to fetch market regime', err)
       setError('Failed to load market regime data')
     } finally {
@@ -47,9 +50,8 @@ export default function MarketRegime() {
 
   useEffect(() => {
     fetchRegime()
-    const interval = setInterval(fetchRegime, 15000)
-    return () => clearInterval(interval)
   }, [])
+  usePolling(fetchRegime, 15_000)
 
   const formatTimestamp = (ts: string) => {
     try {

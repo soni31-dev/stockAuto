@@ -80,6 +80,9 @@ class OrderResponse:
     status: str = ""
     message: str = ""
     success: bool = False
+    # The broker may or may not have the order (timeout, dropped connection).
+    # Never treat this as a rejection, and never just send it again.
+    unknown: bool = False
 
 
 class BrowserAuthRequired(Exception):

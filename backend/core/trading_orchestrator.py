@@ -12,6 +12,7 @@ Uses APScheduler for cron-based scheduling and asyncio for the main event loop.
 """
 
 import asyncio
+import functools
 import json
 import logging
 import uuid
@@ -26,10 +27,12 @@ from backend.core.dimension_integration_engine import (
     DimensionWeightConfig,
 )
 from backend.core.kill_switch import KillSwitchManager
+from backend.core.market_calendar import is_trading_day
 from backend.core.market_regime import MarketRegimeClassifier, MarketRegime
 from backend.core.pattern_detector import PatternDetector
 from backend.core.pattern_filter import RegimePatternFilter
 from backend.core.risk_manager import RiskManager
+from backend.core.trading_settings import DEFAULT_CONFIDENCE_THRESHOLD
 from backend.core.timeframe_scanner import TimeframeScanner, ScannerConfig
 
 logger = logging.getLogger(__name__)
@@ -41,6 +44,7 @@ MARKET_OPEN = dt_time(9, 15)
 MARKET_CLOSE = dt_time(15, 30)
 NEW_TRADE_CUTOFF = dt_time(15, 0)
 AUTO_SQUAREOFF_TIME = dt_time(15, 20)
+SQUAREOFF_RETRY_FROM = dt_time(15, 20, 10)
 
 
 class TradingOrchestrator:
@@ -95,6 +99,9 @@ class TradingOrchestrator:
         self._run_stock_selection_fn = None
         self._run_regime_check_fn = None
         self._run_fii_dii_fn = None
+        self._rotate_journal_fn = None
+        self._run_symbol_master_fn = None
+        self._run_loss_monitor_fn = None
 
     def set_execute_order(self, fn):
         """Set the async callback for placing orders."""
@@ -144,9 +151,28 @@ class TradingOrchestrator:
         """Set the async callback for market regime classification."""
         self._run_regime_check_fn = fn
 
+    def set_rotate_journal(self, fn):
+        """The order journal is archived only by this job, after market close."""
+        self._rotate_journal_fn = fn
+
+    async def rotate_journal(self) -> None:
+        if self._rotate_journal_fn:
+            try:
+                await self._rotate_journal_fn()
+            except Exception as exc:
+                logger.error("Order journal not archived: %s", exc)
+
     def set_run_fii_dii(self, fn):
         """Set the async callback for FII/DII data scraping."""
         self._run_fii_dii_fn = fn
+
+    def set_run_symbol_master(self, fn):
+        """Set the async callback that loads tick sizes."""
+        self._run_symbol_master_fn = fn
+
+    def set_run_loss_monitor(self, fn):
+        """Set the async callback that enforces the daily loss limit."""
+        self._run_loss_monitor_fn = fn
 
     def set_active_accounts(self, accounts: list):
         """Set the list of active trading accounts."""
@@ -154,9 +180,40 @@ class TradingOrchestrator:
 
     # --- Lifecycle ---
 
+    @staticmethod
+    def _on_trading_days(job):
+        """Wrap a scheduled job so it does nothing on weekends/NSE holidays."""
+        @functools.wraps(job)
+        async def run():
+            now = datetime.now(IST)
+            if not is_trading_day(now):
+                logger.info("Skipping %s: %s is not a trading day", job.__name__, now.date())
+                return
+            await job()
+        return run
+
     def start_scheduler(self) -> None:
         """Start the APScheduler with all cron jobs."""
         self._scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
+
+        # Deliberately NOT gated on trading days: daily auth (the dashboard needs
+        # a token every day) and the square-off (a wrong entry in the holiday
+        # list must never strand open positions).
+
+        # Every 20 s in market hours: daily loss limit
+        self._scheduler.add_job(
+            self.run_loss_monitor, "cron",
+            second="*/20", hour="9-15", id="loss_limit",
+            max_instances=1, coalesce=True, misfire_grace_time=15,
+        )
+        # ...without an "Executing job" line each time.
+        logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
+
+        # 8:45 AM IST: tick sizes from the FYERS symbol master
+        self._scheduler.add_job(
+            self.run_symbol_master, "cron",
+            hour=8, minute=45, id="symbol_master", misfire_grace_time=1800,
+        )
 
         # 9:00 AM IST: Daily FYERS re-authentication (tokens expire every 24h)
         self._scheduler.add_job(
@@ -166,13 +223,13 @@ class TradingOrchestrator:
 
         # 9:10 AM IST: Daily stock selection
         self._scheduler.add_job(
-            self.run_stock_selection, "cron",
+            self._on_trading_days(self.run_stock_selection), "cron",
             hour=9, minute=10, id="stock_selection",
         )
 
         # Every 15 min during market hours: Market regime check
         self._scheduler.add_job(
-            self.run_regime_check, "cron",
+            self._on_trading_days(self.run_regime_check), "cron",
             minute="*/15", hour="9-15", id="regime_check",
         )
 
@@ -180,17 +237,31 @@ class TradingOrchestrator:
         self._scheduler.add_job(
             self.auto_square_off, "cron",
             hour=15, minute=20, id="auto_squareoff",
+            # APScheduler's default drops a run that starts >1s late; a busy
+            # event loop must not cost us the square-off.
+            misfire_grace_time=300,
         )
 
         # Every 5 min during market hours: Live candle scan for paper trading
+        # 5s past the boundary, so the candle that just ended is complete.
+        # A scan takes ~2-2.5 min, so never start a second one on top of it.
         self._scheduler.add_job(
-            self.run_live_scan, "cron",
-            minute="*/5", hour="9-15", id="live_scan",
+            self._on_trading_days(self.run_live_scan), "cron",
+            minute="*/5", second=5, hour="9-15", id="live_scan",
+            max_instances=1, coalesce=True, misfire_grace_time=60,
+        )
+
+        # 4:00 PM IST, after the close: archive a finished order journal. The only
+        # place it is rotated: never in trading hours.
+        self._scheduler.add_job(
+            self.rotate_journal, "cron",
+            hour=16, minute=0, id="journal_rotation",
+            max_instances=1, coalesce=True, misfire_grace_time=3600,
         )
 
         # 7:00 PM IST: FII/DII data scrape
         self._scheduler.add_job(
-            self.run_fii_dii_scrape, "cron",
+            self._on_trading_days(self.run_fii_dii_scrape), "cron",
             hour=19, minute=0, id="fii_dii_scrape",
         )
 
@@ -281,7 +352,7 @@ class TradingOrchestrator:
                 symbol=symbol, timeframe=timeframe,
             )
 
-            if not score_result.trade_allowed:
+            if score_result.final_score < DEFAULT_CONFIDENCE_THRESHOLD:
                 await self._log_skip(
                     symbol, timeframe, pattern.name,
                     score_result.final_score,
@@ -460,6 +531,32 @@ class TradingOrchestrator:
                 logger.info("Daily FYERS re-authentication completed")
             except Exception as e:
                 logger.error("Daily FYERS re-authentication failed: %s", e)
+
+    async def run_loss_monitor(self) -> None:
+        """Enforce daily loss limits. Runs even when the kill switch is on."""
+        now = datetime.now(IST)
+        if not (self.is_market_open() and is_trading_day(now)):
+            return
+        if self._run_loss_monitor_fn:
+            try:
+                await self._run_loss_monitor_fn()
+            except Exception as e:
+                logger.error("Loss limit check failed: %s", e)
+        # The 15:20 square-off runs once. If FYERS was unreachable then, keep
+        # trying until the market closes. (Nothing open: does nothing.)
+        if now.time() >= SQUAREOFF_RETRY_FROM and self._auto_square_off_fn:
+            try:
+                await self._auto_square_off_fn()
+            except Exception as e:
+                logger.error("Auto square-off retry failed: %s", e)
+
+    async def run_symbol_master(self) -> None:
+        """Load the day's tick sizes before the market opens."""
+        if self._run_symbol_master_fn:
+            try:
+                await self._run_symbol_master_fn()
+            except Exception as e:
+                logger.error("Symbol master load failed: %s", e)
 
     async def run_stock_selection(self) -> None:
         """Run daily stock selection at 9:10 AM IST."""

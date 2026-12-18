@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { TOKEN_KEY } from '@/lib/constants'
+import { pauseRefresh, refreshWorks } from '@/lib/refreshPause'
 
 const api = axios.create({
   baseURL: '',
@@ -17,8 +18,12 @@ api.interceptors.request.use((config) => {
 
 // Response interceptor: handle 401 by clearing token and redirecting
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    refreshWorks()
+    return response
+  },
   (error) => {
+    if (error.response?.status === 429) pauseRefresh(error.response.headers?.['retry-after'])
     if (error.response?.status === 401) {
       localStorage.removeItem(TOKEN_KEY)
       if (window.location.pathname !== '/login') {
