@@ -359,3 +359,45 @@ class TestAReleaseIsTwoLines:
                           ("HOLD", ACCOUNT_ID, SYMBOL, "REVERSED", "{at}"))
         assert orders.journal_pending_releases() == set()
         assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) == "REVERSED"
+
+
+class TestAPendingReleaseIsHeldWithTheDatabaseUp:
+    """REVIEW_15: the row is gone and only RELEASE_PENDING follows the HOLD (the CONFIRMED
+    write failed): still held at every gate, until the sweep writes CONFIRMED."""
+
+    async def pending_only(self, monkeypatch):
+        await orders.set_hold(ACCOUNT_ID, SYMBOL, orders.NO_STOP, "x", held_quantity=5)
+        real = orders._journal_hold
+        monkeypatch.setattr(orders, "_journal_hold", lambda *a: (_ for _ in ()).throw(
+            OSError("disk full")) if a[2] is None else real(*a))
+        await orders.release_hold(ACCOUNT_ID, SYMBOL)          # alerts; does not raise
+        monkeypatch.setattr(orders, "_journal_hold", real)
+        monkeypatch.setattr(orders, "_hold_seen", {})
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None      # the row is gone
+        assert kinds()[-1] == "RELEASE_PENDING"
+
+    async def test_every_gate_holds_until_the_sweep_confirms(self, world, monkeypatch):
+        from backend.services import stop_watchdog
+        await self.pending_only(monkeypatch)
+        hold = await orders.known_hold(ACCOUNT_ID, SYMBOL)
+        assert hold is not None and hold.state == orders.NO_STOP
+        assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+        for purpose in (orders.CLOSE, orders.STOP_LOSS, orders.ENTRY):
+            why, _ = await orders.symbol_in_doubt(ACCOUNT_ID, SYMBOL, None, purpose, 5)
+            assert why is not None and "on hold" in why
+        broker = FakeBroker(price=100.0)
+        order = {"symbol": SYMBOL, "qty": 5, "type": 3, "side": -1, "stopPrice": 98.0}
+        for purpose in (orders.STOP_LOSS, orders.CLOSE):
+            assert (await orders.send(client_for(broker), ACCOUNT_ID, order,
+                                      purpose)).status == "not_sent"
+        assert broker.sent == []
+        await stop_watchdog.sweep_holds({})                     # the row is gone: CONFIRMED
+        assert kinds()[-1] == "RELEASE_CONFIRMED"
+        assert await orders.known_hold(ACCOUNT_ID, SYMBOL) is None
+        assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+        assert (await orders.symbol_in_doubt(ACCOUNT_ID, SYMBOL, None, orders.CLOSE, 5))[0] is None
+
+    async def test_a_pending_for_another_symbol_blocks_nothing_else(self, world, monkeypatch):
+        await self.pending_only(monkeypatch)
+        assert await orders.known_hold(ACCOUNT_ID, OTHER) is None
+        assert not await orders.is_blocked(ACCOUNT_ID, OTHER)

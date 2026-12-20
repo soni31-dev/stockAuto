@@ -1030,7 +1030,7 @@ async def known_hold(account_id, symbol: str) -> Hold | None:
     last known (nothing, in a process that never read it: see symbol_in_doubt, which
     then asks the journal)."""
     try:
-        return await get_hold(account_id, symbol)
+        return await get_hold(account_id, symbol) or _pending_hold(account_id, symbol)
     except Exception as exc:
         logger.error("Could not read %s's hold from the database: %s", symbol, exc)
         seen = _hold_seen.get((str(account_id), symbol))
@@ -1041,6 +1041,19 @@ async def known_hold(account_id, symbol: str) -> Hold | None:
             return None
         return Hold(str(account_id), symbol, state, None, None, None,
                     "the order journal shows it held, and the database can't be read")
+
+
+def _pending_hold(account_id, symbol: str) -> Hold | None:
+    """A hold whose release the journal began and never confirmed: still held, even if the
+    database row is gone (only RELEASE_CONFIRMED, written once the sweep sees the row gone,
+    ends it)."""
+    if (str(account_id), symbol) not in journal_pending_releases():
+        return None
+    state = journal_hold_state(account_id, symbol)
+    if state is None:
+        return None
+    return Hold(str(account_id), symbol, state, None, None, None,
+                "its release was begun and not confirmed in the order journal")
 
 
 async def holds_for(account_id) -> list[Hold]:
@@ -1556,13 +1569,23 @@ def journal_holds() -> dict[tuple[str, str], str]:
     return _unreleased_holds([event for journal in files for event in journal.events])
 
 
+_pending_cache: list = [None, frozenset()]      # (journal files' stamp, pending releases)
+
+
 def journal_pending_releases() -> set[tuple[str, str]]:
     """The holds whose release was begun (PENDING) and never confirmed."""
     try:
+        paths = [*_day_archives(), _journal_file()]
+        stamp = tuple((str(p), s.st_mtime_ns, s.st_size) for p in paths
+                      if p.exists() for s in [p.stat()])
+        if _pending_cache[0] == stamp:
+            return set(_pending_cache[1])       # (nothing was written since the last read)
         files = [*(_parse_journal(p.read_bytes()) for p in _day_archives()), _journaled()]
     except OSError:
         return set()
-    return _pending_releases([event for journal in files for event in journal.events])
+    found = _pending_releases([event for journal in files for event in journal.events])
+    _pending_cache[:] = [stamp, frozenset(found)]
+    return found
 
 
 def journal_hold_state(account_id, symbol: str) -> str | None:
@@ -1891,7 +1914,7 @@ async def symbol_in_doubt(account_id, symbol: str, exclude_tag: str | None = Non
     on a guess.
     """
     try:
-        hold = await get_hold(account_id, symbol)
+        hold = await get_hold(account_id, symbol) or _pending_hold(account_id, symbol)
     except Exception as exc:
         # The hold can't be read: what this process last knew, and the journal's HOLD
         # and RELEASE lines for what it can't know (a fresh process knows nothing).
@@ -2240,6 +2263,31 @@ def traded_quantities(client, order_ids) -> dict[str, int] | None:
         return found
     except Exception as exc:
         logger.warning("Trade book unreadable: %s", exc)
+        return None
+
+
+def traded_net_by_symbol(client) -> dict[str, int] | None:
+    """What FYERS' trade book shows bought less sold today, per symbol (it updates before
+    the positions do). A symbol with no trade is not in it. None if the trade book or the
+    order book can't be read, or a trade can't be given its symbol and side. Read only."""
+    try:
+        trades = client._fyers_model.tradebook()
+        book = client._fyers_model.orderbook()
+        if not isinstance(trades, dict) or trades.get("s") != "ok" \
+                or not isinstance(book, dict) or book.get("s") != "ok":
+            return None
+        by_id = {str(o.get("id")): o for o in book.get("orderBook") or []}
+        net: dict[str, int] = {}
+        for t in trades.get("tradeBook") or []:
+            o = by_id.get(str(t.get("orderNumber")), {})
+            symbol = t.get("symbol") or o.get("symbol")
+            side = int(t.get("side") or o.get("side") or 0)
+            if not symbol or side not in (1, -1):
+                return None
+            net[symbol] = net.get(symbol, 0) + side * int(t.get("tradedQty") or 0)
+        return net
+    except Exception as exc:
+        logger.warning("Trade book unreadable (net by symbol): %s", exc)
         return None
 
 

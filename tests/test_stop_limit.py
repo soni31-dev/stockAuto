@@ -303,7 +303,6 @@ def new_process(monkeypatch):
     monkeypatch.setattr(stop_watchdog, "_seen", {})
     monkeypatch.setattr(stop_watchdog, "_uncovered", {})
     monkeypatch.setattr(stop_watchdog, "_cancel_attempts", {})
-    monkeypatch.setattr(stop_watchdog, "_stray_seen", {})
     monkeypatch.setattr(orders, "_hold_seen", {})
     monkeypatch.setattr(orders, "_sent", set())
     monkeypatch.setattr(orders, "_in_progress", set())
@@ -1227,9 +1226,7 @@ class TestEveryWorkingStopInTheOrderBook:
         stray = put_stop(broker, STRAY, side=-1)
         sent = len(broker.sent)
         await self.cycle(client)
-        assert stray["status"] == 6                  # a positions read can trail a fill: once
-        await self.cycle(client)
-        assert stray["status"] == 1                  # seen twice in a row: cancelled, confirmed
+        assert stray["status"] == 1                  # no filled entry in the trade book: at once
         hold = await orders.get_hold(ACCOUNT_ID, STRAY)
         assert hold is not None and hold.state == orders.NO_STOP
         assert await orders.is_blocked(ACCOUNT_ID, STRAY)
@@ -1237,13 +1234,66 @@ class TestEveryWorkingStopInTheOrderBook:
         assert len(broker.sent) == sent              # a cancel is not an order
         assert own["status"] == 6                    # the position's own stop is untouched
 
-    async def test_a_stray_that_is_gone_next_cycle_is_left_alone(self, world, watch, monkeypatch):
+    async def test_a_stop_right_after_entry_with_positions_lagging_is_kept(
+            self, world, watch, monkeypatch):
+        """The entry filled (the trade book shows it); the positions have no row yet."""
         broker, client = await opened(monkeypatch)
+        own = broker.stop()
+        extra = put_stop(broker, SYMBOL, side=-1, qty=10, trigger=97.0)    # ours, unattached
+        broker.net.pop(SYMBOL)
+        await self.cycle(client, 3)
+        assert extra["status"] == 6 and own["status"] == 6
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+
+    async def test_a_stop_after_a_full_exit_is_cancelled_at_once(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        extra = put_stop(broker, SYMBOL, side=-1, qty=10, trigger=97.0)
+        broker.place_order({"symbol": SYMBOL, "qty": 10, "side": -1, "type": 2, "stopPrice": 0,
+                            "orderTag": "SA" + "cd" * 12})         # the position is sold
+        broker.net[SYMBOL] = 10                  # (and the positions still lag, showing it)
+        sent = len(broker.sent)
+        await self.cycle(client)
+        assert extra["status"] == 1
+        assert any("fully exited" in a and "CANCELLED (confirmed)" in a for a in watch)
+        assert len(broker.sent) == sent
+        assert any(line.startswith("HOLD ") and f" {SYMBOL} NO_STOP " in line
+                   for line in orders._journal_file().read_text().splitlines())
+
+    async def test_a_stop_whose_entry_never_filled_is_cancelled_at_once(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.pending_market = True
+        broker.place_order({"symbol": STRAY, "qty": 5, "side": 1, "type": 2, "stopPrice": 0,
+                            "orderTag": "SA" + "ef" * 12})         # the entry: not filled
         stray = put_stop(broker, STRAY, side=-1)
         await self.cycle(client)
-        stray["status"] = 1                          # (it was the stop of a fill that lagged)
+        assert stray["status"] == 1
+        assert any("no filled entry" in a for a in watch)
+
+    async def test_an_unreadable_trade_book_keeps_the_stop_and_alerts(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        stray = put_stop(broker, STRAY, side=-1)
+        broker.tradebook = lambda data=None: {"s": "error", "message": "down"}
         await self.cycle(client, 2)
-        assert await orders.get_hold(ACCOUNT_ID, STRAY) is None and watch == []
+        assert stray["status"] == 6 and await orders.get_hold(ACCOUNT_ID, STRAY) is None
+        assert any("trade book can't be read" in a and "NOT cancelled" in a for a in watch)
+
+    async def test_a_position_carried_in_with_no_trade_today_keeps_its_stop(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.net[STRAY] = 5                    # FYERS shows it held; no trade of ours today
+        kept = put_stop(broker, STRAY, side=-1)
+        await self.cycle(client, 2)
+        assert kept["status"] == 6 and await orders.get_hold(ACCOUNT_ID, STRAY) is None
+
+    async def test_unreadable_trade_book_still_cancels_a_stop_that_would_add(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        extra = put_stop(broker, SYMBOL, side=1, qty=10, trigger=105.0)
+        broker.tradebook = lambda data=None: {"s": "error", "message": "down"}
+        await self.cycle(client)
+        assert extra["status"] == 1
 
     async def test_a_stop_that_would_add_to_a_position_is_cancelled_at_once(
             self, world, watch, monkeypatch):
@@ -1299,15 +1349,16 @@ class TestEveryWorkingStopInTheOrderBook:
             self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
         stray = put_stop(broker, STRAY, side=-1)
-        await self.cycle(client)
         broker.book_up = False
         await self.cycle(client, 2)
         assert stray["status"] == 6 and await orders.get_hold(ACCOUNT_ID, STRAY) is None
         assert any("order book can't be read" in a for a in watch)
 
-    async def test_unreadable_positions_judge_no_stray(self, world, watch, monkeypatch):
+    async def test_unreadable_positions_do_not_stop_the_trade_book_judging(
+            self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
-        stray = put_stop(broker, STRAY, side=-1)
+        kept = put_stop(broker, SYMBOL, side=-1, qty=10, trigger=97.0)   # a filled entry
+        stray = put_stop(broker, STRAY, side=-1)                         # none
         broker.positions_up = False
-        await self.cycle(client, 3)
-        assert stray["status"] == 6 and await orders.get_hold(ACCOUNT_ID, STRAY) is None
+        await self.cycle(client)
+        assert kept["status"] == 6 and stray["status"] == 1

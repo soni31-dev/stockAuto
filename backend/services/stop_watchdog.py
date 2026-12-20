@@ -33,10 +33,11 @@ Each cycle, for each open live position that has a stop-loss order:
 
 The order book is also read from its own side (`_sweep_strays`): a working stop no open
 position of ours owns, that would ADD to a position or sits on a symbol with no position
-at FYERS, is a stray. Ours (tagged, or known to our records): cancelled and the symbol
-held, with a CRITICAL alert (one that adds at once; one with no position when seen in two
-cycles in a row, as a positions read can trail a fill). Placed by hand: never cancelled,
-alert only. A hand-placed stop that protects a held position is left alone.
+at FYERS, is a stray. Ours (tagged, or known to our records) is judged from the trade book
+(it updates before the positions): a filled entry not yet exited keeps its stop; no filled
+entry, a position already exited, or a stop that would add: cancelled at once, the symbol
+held, CRITICAL alert. Trade book unreadable: no cancel, an alert. Placed by hand: never
+cancelled, alert only; one that protects a held position is left alone.
 
 A hold keeps entries and closes out of the symbol. Every cycle each hold is checked
 against FYERS and released only on its word. Today's: the working stops cover exactly
@@ -71,7 +72,6 @@ MAX_CLOSE_ATTEMPTS = 3
 MAX_CANCEL_ATTEMPTS = 3
 _attempts: dict[int, int] = {}      # position id -> closes tried while beyond the limit
 _cancel_attempts: dict = {}               # position id (or stray order id) -> cancels tried
-_stray_seen: dict[str, set[str]] = {}           # account -> stray stop ids seen last cycle
 
 OK, SHORT, OVER = "ok", "short", "over"
 _seen: dict[int, tuple[str, int, int]] = {}     # position id -> last cycle's (kind, stop, held)
@@ -184,12 +184,14 @@ async def check_stops(account_id: str, client, prices: dict[str, float],
 async def _sweep_strays(account_id, client, positions: dict[str, int] | None,
                         attached: set) -> None:
     """Start from the order book, not from our positions: every working stop there that no
-    open position of ours owns. A stop that protects a held position is fine. One that
-    would ADD to a position (a sell stop on a short, a buy on a long) is cancelled at once;
-    one with no position at FYERS (no row, or net 0) is a stray, cancelled when seen in two
-    cycles in a row (a positions read can trail a fill). Cancelled via cancel_and_confirm
-    and the symbol held. A stop the user placed by hand is never touched: alert only.
-    An order book or positions read that fails: nothing done, and (book) an alert."""
+    open position of ours owns. Whether a stop of OURS has a position to protect is decided
+    from the trade book (it updates before the positions do): its symbol's fills today net
+    to a position the stop protects (kept, even if the positions row is missing or lagging),
+    or they don't (no filled entry, or already fully exited, or the stop would ADD to the
+    position): a stray, cancelled at once via cancel_and_confirm, the symbol held, CRITICAL
+    alert. A trade book that can't be read: no cancel (unless the positions show it would
+    ADD), and an alert. A stop the user placed by hand is never touched: alert only, and
+    nothing if it protects a held position. An order book that can't be read: an alert."""
     from backend.services.order_recovery import _known_order_ids, is_ours
     book = orders.working_stop_book(client)
     if book is None:
@@ -198,26 +200,21 @@ async def _sweep_strays(account_id, client, positions: dict[str, int] | None,
             f"Account {account_id}: FYERS' order book can't be read, so its working stops "
             f"can't be checked this cycle. Nothing was changed.")
         return
-    if positions is None:
-        logger.warning("Stray stops of account %s not checked: positions unreadable", account_id)
+    strays = [(row, raw) for row, raw in book if row.id not in attached and raw.get("symbol")]
+    if not strays:
         return
+    traded = orders.traded_net_by_symbol(client)        # None: unreadable
     async with get_async_session() as session:
         directions = {s: d for s, d in (await session.execute(select(
             Position.symbol, Position.direction).where(
             Position.account_id == account_id, Position.status == "OPEN"))).all()}
-    seen_now: set[str] = set()
-    for row, raw in book:
-        symbol = raw.get("symbol")
-        if row.id in attached or not symbol:
-            continue
-        net = positions.get(symbol, 0)
+    for row, raw in strays:
+        symbol = raw["symbol"]
+        net = (positions or {}).get(symbol, 0)
         sign = (net > 0) - (net < 0)
-        if sign and row.side == -sign:
-            continue                # it protects a position FYERS shows held
+        pos_ok = sign != 0 and row.side == -sign        # protects what the positions show
         db_sign = {"LONG": 1, "SHORT": -1}.get(str(directions.get(symbol, "")).upper(), 0)
         adds = (sign or db_sign) != 0 and row.side == (sign or db_sign)
-        kind = ("would ADD to the position" if adds
-                else "has no position at FYERS to protect (it would open one)")
         ours = is_ours(raw)
         if not ours:
             try:
@@ -225,18 +222,41 @@ async def _sweep_strays(account_id, client, positions: dict[str, int] | None,
             except Exception as exc:
                 logger.error("Stray stop %s: our records can't be read: %s", row.id, exc)
         if not ours:
-            await send_critical_alert(
-                f"stop-stray-manual:{row.id}",
-                f"{symbol} (account {account_id}): a stop order {row.id} placed by hand "
-                f"{kind} (FYERS shows {net} held). It is yours, so nothing was changed. Check it.")
+            if not pos_ok:
+                what = ("would ADD to the position" if adds
+                        else "has no position at FYERS to protect (it would open one)")
+                await send_critical_alert(
+                    f"stop-stray-manual:{row.id}",
+                    f"{symbol} (account {account_id}): a stop order {row.id} placed by hand "
+                    f"{what} (FYERS shows {net} held). It is yours, so nothing was changed. "
+                    f"Check it.")
             continue
-        if not adds:
-            seen_now.add(row.id)
-            if row.id not in _stray_seen.get(account_id, ()):
-                continue            # first sight: look again next cycle
+        if traded is None:
+            if adds:
+                kind = "would ADD to the position"
+            else:
+                if not pos_ok:
+                    await send_critical_alert(
+                        f"stop-stray-tradebook:{row.id}",
+                        f"{symbol} (account {account_id}): stop order {row.id} has no position "
+                        f"in FYERS' positions, and the trade book can't be read to tell whether "
+                        f"it is a stray. It was NOT cancelled. Check FYERS.")
+                continue
+        else:
+            net_traded = traded.get(symbol)
+            tsign = (1 if (net_traded or 0) > 0 else -1 if (net_traded or 0) < 0 else 0)
+            if net_traded is None:
+                if pos_ok:
+                    continue            # (a position carried in: no trade of ours today)
+                kind = "is a STRAY: the trade book shows no filled entry for it"
+            elif tsign != 0 and row.side == -tsign:
+                continue                # a filled entry, not exited: its stop is legitimate
+            elif tsign == 0:
+                kind = "is a STRAY: the trade book shows its position already fully exited"
+            else:
+                kind = "would ADD to the position"
         await _cancel_oversized(account_id, client, None, symbol, row, abs(net),
-                                f"is a STRAY: it {kind}")
-    _stray_seen[account_id] = seen_now
+                                kind if kind.startswith("is a STRAY") else f"is a STRAY: it {kind}")
 
 
 def _forget_quantity(position_id: int) -> None:
