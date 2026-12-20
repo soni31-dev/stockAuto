@@ -252,7 +252,8 @@ class TestTheSafetyMonitor:
         broker, client = await opened(monkeypatch)
         broker.book_up = False
         await stop_watchdog.check_stops(ACCOUNT_ID, client, {SYMBOL: 90.0})
-        assert len(broker.sent) == 2 and watch == []
+        assert len(broker.sent) == 2           # no action; one alert, that it can't look
+        assert len(watch) == 1 and "order book can't be read" in watch[0]
 
     async def test_a_stop_market_has_no_limit_to_skip(self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
@@ -302,6 +303,7 @@ def new_process(monkeypatch):
     monkeypatch.setattr(stop_watchdog, "_seen", {})
     monkeypatch.setattr(stop_watchdog, "_uncovered", {})
     monkeypatch.setattr(stop_watchdog, "_cancel_attempts", {})
+    monkeypatch.setattr(stop_watchdog, "_stray_seen", {})
     monkeypatch.setattr(orders, "_hold_seen", {})
     monkeypatch.setattr(orders, "_sent", set())
     monkeypatch.setattr(orders, "_in_progress", set())
@@ -1049,7 +1051,7 @@ class TestTheAdminReleaseOfAHold:
         r = await release_api(client, confirm=PHRASE)
         assert r.status_code == 409 and why in r.json()["detail"], r.text
         assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
-        assert "RELEASE" not in hold_lines() and len(broker.sent) == sent
+        assert "RELEASE_PENDING" not in hold_lines() and len(broker.sent) == sent
 
     async def test_the_preview_shows_what_fyers_holds(self, world, watch, monkeypatch):
         broker, client = await self.held(monkeypatch, net=0)
@@ -1117,7 +1119,8 @@ class TestTheAdminReleaseOfAHold:
         assert len(broker.sent) == sent                         # an order is never sent
         assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
         assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
-        assert hold_lines()[-1] == "RELEASE" and orders.journal_hold_state(
+        assert hold_lines()[-2:] == ["RELEASE_PENDING", "RELEASE_CONFIRMED"] \
+            and orders.journal_hold_state(
             ACCOUNT_ID, SYMBOL) is None
         line = orders._journal_file().read_text().splitlines()[-1].split(" ")
         assert line[-1] == orders._checksum(" ".join(line[:-1]))     # checksummed
@@ -1134,10 +1137,41 @@ class TestTheAdminReleaseOfAHold:
 
         def broken(*a):
             raise OSError("disk full")
-        monkeypatch.setattr(orders, "_journal_hold", broken)
+        monkeypatch.setattr(orders, "_journal_release_pending", broken)
         r = await release_api(client, confirm=PHRASE)
         assert r.status_code == 503
         assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+
+    async def test_a_database_failure_releases_nothing_and_alerts(
+            self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        sent = []
+
+        async def alert(key, message):
+            sent.append(message)
+        monkeypatch.setattr(orders, "send_critical_alert", alert)
+        from sqlalchemy.ext.asyncio import AsyncSession
+        real_execute = AsyncSession.execute
+        fail = [True]
+
+        async def execute(self, statement, *a, **k):
+            if fail[0] and "DELETE FROM symbol_holds" in str(statement):
+                raise RuntimeError("connection lost")
+            return await real_execute(self, statement, *a, **k)
+        monkeypatch.setattr(AsyncSession, "execute", execute)
+        r = await release_api(client, confirm=PHRASE)
+        fail[0] = False
+        assert r.status_code == 503 and "The hold stays" in r.json()["detail"]
+        assert any("FAILED at the database" in m for m in sent)
+        assert hold_lines()[-1] == "RELEASE_PENDING"
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) == orders.NO_STOP
+        from sqlalchemy import text
+
+        from backend.database import get_async_session
+        async with get_async_session() as s:        # and no audit row: nothing was released
+            assert (await s.execute(text(
+                "SELECT count(*) FROM order_decisions WHERE action = 'RELEASE_HOLD'"))).scalar() == 0
 
     async def test_a_hold_only_the_journal_has_can_be_released(self, world, watch, monkeypatch):
         """Its database write failed: the dashboard lists it and the admin lifts it."""
@@ -1163,3 +1197,117 @@ class TestTheAdminReleaseOfAHold:
         hold = await orders.get_hold(ACCOUNT_ID, SYMBOL)
         assert hold is not None and hold.state == orders.REVERSED
         assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+
+
+STRAY = "NSE:STRAY-EQ"
+OURS = "SA" + "ab" * 12                       # the shape of a tag this app gives its orders
+
+
+def put_stop(broker, symbol, side, qty=5, trigger=50.0, tag=OURS):
+    """A working stop order at FYERS that no position of ours owns."""
+    data = {"symbol": symbol, "qty": qty, "side": side, "type": 3, "stopPrice": trigger}
+    if tag:
+        data["orderTag"] = tag
+    broker.place_order(data)
+    return broker.orders[-1]
+
+
+@pytest.mark.database
+class TestEveryWorkingStopInTheOrderBook:
+    """The watchdog starts from FYERS' order book, not only from our positions."""
+
+    async def cycle(self, client, times=1):
+        for _ in range(times):
+            await stop_watchdog.check_stops(ACCOUNT_ID, client, {SYMBOL: 100.0})
+
+    async def test_a_stray_stop_of_ours_with_no_position_is_cancelled_and_held(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        own = broker.stop()
+        stray = put_stop(broker, STRAY, side=-1)
+        sent = len(broker.sent)
+        await self.cycle(client)
+        assert stray["status"] == 6                  # a positions read can trail a fill: once
+        await self.cycle(client)
+        assert stray["status"] == 1                  # seen twice in a row: cancelled, confirmed
+        hold = await orders.get_hold(ACCOUNT_ID, STRAY)
+        assert hold is not None and hold.state == orders.NO_STOP
+        assert await orders.is_blocked(ACCOUNT_ID, STRAY)
+        assert any("STRAY" in a and "CANCELLED (confirmed)" in a for a in watch)
+        assert len(broker.sent) == sent              # a cancel is not an order
+        assert own["status"] == 6                    # the position's own stop is untouched
+
+    async def test_a_stray_that_is_gone_next_cycle_is_left_alone(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        stray = put_stop(broker, STRAY, side=-1)
+        await self.cycle(client)
+        stray["status"] = 1                          # (it was the stop of a fill that lagged)
+        await self.cycle(client, 2)
+        assert await orders.get_hold(ACCOUNT_ID, STRAY) is None and watch == []
+
+    async def test_a_stop_that_would_add_to_a_position_is_cancelled_at_once(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        own = broker.stop()
+        extra = put_stop(broker, SYMBOL, side=1, qty=10, trigger=105.0)   # a buy stop on a long
+        await self.cycle(client)
+        assert extra["status"] == 1 and own["status"] == 6
+        # held when it was cancelled; lifted in the same cycle, as FYERS shows the position's
+        # own stop covering what is held
+        assert any(line.startswith("HOLD ") and f" {SYMBOL} NO_STOP " in line
+                   for line in orders._journal_file().read_text().splitlines())
+        assert any("would ADD to the position" in a for a in watch)
+
+    async def test_a_wrong_side_stop_with_its_position_row_missing(
+            self, world, watch, monkeypatch):
+        """FYERS' positions answer leaves the symbol out: the order book still shows the
+        dangerous stop, so it is cancelled and the symbol held, at once."""
+        broker, client = await opened(monkeypatch)
+        broker.stop()["side"] = 1
+        broker.stop()["limitPrice"] = 99.5
+        broker.net.pop(SYMBOL)
+        sent = len(broker.sent)
+        await self.cycle(client)
+        assert broker.stop()["status"] == 1
+        hold = await orders.get_hold(ACCOUNT_ID, SYMBOL)
+        assert hold is not None and hold.held_quantity == 0
+        assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+        for purpose in (orders.CLOSE, orders.STOP_LOSS, orders.ENTRY):
+            assert (await orders.symbol_in_doubt(ACCOUNT_ID, SYMBOL, None, purpose, 5))[0]
+        assert len(broker.sent) == sent
+
+    async def test_a_manual_protective_stop_is_untouched(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        own = broker.stop()
+        mine = put_stop(broker, SYMBOL, side=-1, qty=10, trigger=97.0, tag=None)
+        await self.cycle(client, 3)
+        assert mine["status"] == 6 and own["status"] == 6
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None and watch == []
+
+    async def test_a_manual_stray_stop_is_only_alerted(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        stray = put_stop(broker, STRAY, side=-1, tag=None)
+        adds = put_stop(broker, SYMBOL, side=1, qty=10, trigger=105.0, tag=None)
+        await self.cycle(client, 3)
+        assert stray["status"] == 6 and adds["status"] == 6
+        assert await orders.get_hold(ACCOUNT_ID, STRAY) is None
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+        assert len({a for a in watch if "placed by hand" in a}) == 2   # (one per order)
+        assert all("nothing was changed" in a for a in watch)
+
+    async def test_an_unreadable_order_book_does_nothing_and_alerts(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        stray = put_stop(broker, STRAY, side=-1)
+        await self.cycle(client)
+        broker.book_up = False
+        await self.cycle(client, 2)
+        assert stray["status"] == 6 and await orders.get_hold(ACCOUNT_ID, STRAY) is None
+        assert any("order book can't be read" in a for a in watch)
+
+    async def test_unreadable_positions_judge_no_stray(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        stray = put_stop(broker, STRAY, side=-1)
+        broker.positions_up = False
+        await self.cycle(client, 3)
+        assert stray["status"] == 6 and await orders.get_hold(ACCOUNT_ID, STRAY) is None

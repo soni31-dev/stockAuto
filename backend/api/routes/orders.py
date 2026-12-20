@@ -197,9 +197,15 @@ async def hold_release(body: ReleaseHoldRequest, username: str = Depends(require
                 f"position and no working order in {short(body.symbol)}"))
         try:
             await orders.release_hold_by_user(body.account_id, body.symbol)
+        except orders.HoldReleaseFailed as exc:     # the hold stays; an alert went out
+            raise HTTPException(status_code=503, detail=(
+                f"Not released: the database step failed ({exc}). The hold stays."))
         except OSError as exc:
             raise HTTPException(status_code=503, detail=(
                 f"Not released: the order journal can't be written ({exc})"))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=(
+                f"Not released: the database step failed ({exc}). The hold stays."))
         async with get_async_session() as session:
             await log_decision(session, "RELEASE_HOLD", f"release {hold['state']} hold",
                                username, shown, account_id=body.account_id,

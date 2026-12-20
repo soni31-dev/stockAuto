@@ -1104,36 +1104,64 @@ async def set_hold(account_id, symbol: str, state: str, why: str, *, stop_order_
     _hold_seen.pop((account_id, symbol), None)
 
 
-async def release_hold_by_user(account_id, symbol: str) -> None:
-    """A person's release (the admin route): the journal's RELEASE line first (durably; if
-    it can't be written nothing is released), then the database row, if there is one.
-    Never sends an order. Raises OSError."""
-    account_id = str(account_id)
-    _journal_hold(account_id, symbol, None)
-    async with get_async_session() as s:
-        await s.execute(text("DELETE FROM symbol_holds WHERE account_id = :a AND symbol = :s"),
-                        {"a": account_id, "s": symbol})
-        await s.commit()
-    _hold_seen[(account_id, symbol)] = None
+class HoldReleaseFailed(Exception):
+    """The database step of a release failed: the hold stays."""
 
 
 async def release_hold(account_id, symbol: str) -> None:
-    """The database first: if the journal line then can't be written, the journal keeps
-    saying "held", the safe side."""
+    """Lift a hold, in this order: the journal's RELEASE_PENDING (durably; the hold still
+    counts as held until the end), the database row deleted and committed, then
+    RELEASE_CONFIRMED. If the pending line can't be written, or the database step fails,
+    nothing is released (the hold stays and this raises; the second also alerts). If only
+    the last line fails, the database is released and the journal still says held until
+    ``reconcile_pending_releases`` writes it. Never sends an order. Raises OSError (the
+    journal) or HoldReleaseFailed (the database)."""
     account_id = str(account_id)
-    async with get_async_session() as s:
-        await s.execute(text("DELETE FROM symbol_holds WHERE account_id = :a AND symbol = :s"),
-                        {"a": account_id, "s": symbol})
-        await s.commit()
+    _journal_release_pending(account_id, symbol)
+    try:
+        async with get_async_session() as s:
+            await s.execute(text("DELETE FROM symbol_holds WHERE account_id = :a AND symbol = :s"),
+                            {"a": account_id, "s": symbol})
+            await s.commit()
+    except Exception as exc:
+        _hold_seen.pop((account_id, symbol), None)
+        logger.error("Could not release the hold on %s: %s", symbol, exc)
+        await send_critical_alert(
+            f"hold-release-db:{account_id}:{symbol}",
+            f"{symbol} (account {account_id}): the release of its hold FAILED at the database "
+            f"({exc}). It stays held; the order journal shows it held too.")
+        raise HoldReleaseFailed(f"{symbol}: the database step failed ({exc})") from exc
     _hold_seen[(account_id, symbol)] = None
+    await _confirm_release(account_id, symbol)
+
+
+release_hold_by_user = release_hold     # the admin's release is the same steps
+
+
+async def _confirm_release(account_id: str, symbol: str) -> None:
     try:
         _journal_hold(account_id, symbol, None)
     except OSError as exc:
-        logger.error("Order journal: could not record the release of %s: %s", symbol, exc)
+        logger.error("Order journal: could not confirm the release of %s: %s", symbol, exc)
         await send_critical_alert(
             f"hold-release-journal:{account_id}:{symbol}",
-            f"{symbol} (account {account_id}): its hold is released, but the order journal "
-            f"can't be written. With the database down it would still show as held.")
+            f"{symbol} (account {account_id}): its hold is released in the database, but the "
+            f"order journal can't be written, so it still shows as held (and would, with "
+            f"the database down).")
+
+
+async def reconcile_pending_releases() -> None:
+    """A release the journal began and never confirmed (a crash between the database delete
+    and the last line, or a failed one): with the database row gone, write RELEASE_CONFIRMED;
+    with the row still there, or the database unreadable, it stays held."""
+    for account_id, symbol in sorted(journal_pending_releases()):
+        try:
+            if await get_hold(account_id, symbol) is not None:
+                continue
+        except Exception as exc:
+            logger.error("Pending release of %s not reconciled: %s", symbol, exc)
+            continue
+        await _confirm_release(account_id, symbol)
 
 
 def hold_blocks(hold: Hold, purpose: str | None, quantity: int | None = None) -> str | None:
@@ -1282,6 +1310,10 @@ _BEGIN, _SEND_ENTRY, _MARK = "BEGIN", "SEND", "MARK"
 _CANCEL, _MODIFY = "CANCEL", "MODIFY"
 _CLEAR, _DOUBT = "CLEAR", "DOUBT"
 _HOLD_ENTRY, _RELEASE = "HOLD", "RELEASE"
+# A release is two lines: RELEASE_PENDING before the database row goes, RELEASE_CONFIRMED
+# after it has. A HOLD with only a PENDING after it is STILL HELD. (A plain RELEASE, from
+# an earlier journal, counts as confirmed.)
+_RELEASE_PENDING, _RELEASE_CONFIRMED = "RELEASE_PENDING", "RELEASE_CONFIRMED"
 
 
 def _checksum(body: str) -> str:
@@ -1356,9 +1388,12 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
             elif fields[0] == _HOLD_ENTRY and len(fields) == 6:
                 at = datetime.fromisoformat(fields[4])
                 events.append((_HOLD_ENTRY, fields[3], fields[1], fields[2], at, lineno))
-            elif fields[0] == _RELEASE and len(fields) == 5:
+            elif fields[0] in (_RELEASE, _RELEASE_CONFIRMED) and len(fields) == 5:
                 at = datetime.fromisoformat(fields[3])
                 events.append((_RELEASE, None, fields[1], fields[2], at, lineno))
+            elif fields[0] == _RELEASE_PENDING and len(fields) == 5:
+                at = datetime.fromisoformat(fields[3])
+                events.append((_RELEASE_PENDING, None, fields[1], fields[2], at, lineno))
             elif fields[0] == _MARK and len(fields) == 3:
                 at = datetime.fromisoformat(fields[1])
             elif fields[0] == _CANCEL and len(fields) == 4:
@@ -1499,7 +1534,14 @@ def _journal_hold(account_id: str, symbol: str, state: str | None) -> None:
     Raises OSError."""
     now = datetime.now(timezone.utc).isoformat()
     entry = (_entry(_HOLD_ENTRY, account_id, symbol, state, now) if state
-             else _entry(_RELEASE, account_id, symbol, now))
+             else _entry(_RELEASE_CONFIRMED, account_id, symbol, now))
+    with _locked_journal() as (fd, path):
+        _append(fd, path, entry)
+
+
+def _journal_release_pending(account_id: str, symbol: str) -> None:
+    """RELEASE_PENDING: the release has begun; the hold still counts as held. Raises OSError."""
+    entry = _entry(_RELEASE_PENDING, account_id, symbol, datetime.now(timezone.utc).isoformat())
     with _locked_journal() as (fd, path):
         _append(fd, path, entry)
 
@@ -1512,6 +1554,15 @@ def journal_holds() -> dict[tuple[str, str], str]:
     except OSError:
         return {}
     return _unreleased_holds([event for journal in files for event in journal.events])
+
+
+def journal_pending_releases() -> set[tuple[str, str]]:
+    """The holds whose release was begun (PENDING) and never confirmed."""
+    try:
+        files = [*(_parse_journal(p.read_bytes()) for p in _day_archives()), _journaled()]
+    except OSError:
+        return set()
+    return _pending_releases([event for journal in files for event in journal.events])
 
 
 def journal_hold_state(account_id, symbol: str) -> str | None:
@@ -1528,6 +1579,23 @@ def _unreleased_holds(events) -> dict[tuple[str, str], str]:
         elif kind == _RELEASE:
             held.pop((acct, sym), None)
     return held
+
+
+def _pending_releases(events) -> set[tuple[str, str]]:
+    """The held (account, symbol)s with a RELEASE_PENDING after their HOLD and no confirmed
+    RELEASE after that."""
+    held, pending = set(), set()
+    for kind, _tag, acct, sym, _at, _line in events:
+        key = (acct, sym)
+        if kind == _HOLD_ENTRY:
+            held.add(key)
+            pending.discard(key)
+        elif kind == _RELEASE_PENDING and key in held:
+            pending.add(key)
+        elif kind == _RELEASE:
+            held.discard(key)
+            pending.discard(key)
+    return pending
 
 
 def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) -> str | None:
@@ -1566,6 +1634,8 @@ def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) ->
     latest = 0
     holding = None
     for kind, tag, acct, sym, at, line in events:
+        if kind == _RELEASE_PENDING:
+            continue            # (a release begun: still held until it is confirmed)
         if kind in (_HOLD_ENTRY, _RELEASE):
             if sym == symbol and acct == str(account_id):
                 holding = tag if kind == _HOLD_ENTRY else None
@@ -1744,6 +1814,9 @@ async def rotate_journal() -> bool:
         now = datetime.now(timezone.utc).isoformat()
         late += b"".join(_entry(_HOLD_ENTRY, a, sy, st, now)
                          for (a, sy), st in sorted(carried.items()))
+        # (a release begun and not confirmed is carried too: the hold is still held)
+        late += b"".join(_entry(_RELEASE_PENDING, a, sy, now) for (a, sy) in sorted(
+            _pending_releases(_parse_journal(data).events) & set(carried)))
         number = max((n for n, _, _ in _archives()), default=0) + 1
         target = archive / f"{path.stem}.{datetime.now(IST):%Y%m%d}.r{number:05d}{path.suffix}"
         os.link(path, target)           # fails, rather than replaces, if the name is taken
@@ -2129,6 +2202,25 @@ def working_stops_in(client, symbol: str) -> list[StopRow] | None:
                 if row.working]
     except Exception as exc:
         logger.warning("Order book unreadable (stops in %s): %s", symbol, exc)
+        return None
+
+
+def working_stop_book(client) -> list[tuple[StopRow, dict]] | None:
+    """Every working stop order (SL-M or stop-limit) in FYERS' order book, any symbol, ours
+    or not, with its raw row; None if the order book can't be read. Read only."""
+    try:
+        book = client._fyers_model.orderbook()
+        if not isinstance(book, dict) or book.get("s") != "ok":
+            return None
+        out = []
+        for o in book.get("orderBook") or []:
+            if o.get("type") in (3, 4):
+                row = _stop_row(o)
+                if row.working:
+                    out.append((row, o))
+        return out
+    except Exception as exc:
+        logger.warning("Order book unreadable (working stops): %s", exc)
         return None
 
 

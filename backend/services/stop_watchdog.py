@@ -31,6 +31,13 @@ Each cycle, for each open live position that has a stop-loss order:
   LIMIT (a sell stop: below it; a buy stop: above it), alert and close what is left
   through the normal safe-close path.
 
+The order book is also read from its own side (`_sweep_strays`): a working stop no open
+position of ours owns, that would ADD to a position or sits on a symbol with no position
+at FYERS, is a stray. Ours (tagged, or known to our records): cancelled and the symbol
+held, with a CRITICAL alert (one that adds at once; one with no position when seen in two
+cycles in a row, as a positions read can trail a fill). Placed by hand: never cancelled,
+alert only. A hand-placed stop that protects a held position is left alone.
+
 A hold keeps entries and closes out of the symbol. Every cycle each hold is checked
 against FYERS and released only on its word. Today's: the working stops cover exactly
 what is held ("no position and no working stop" included). One from an earlier day, or
@@ -63,7 +70,8 @@ REASON = "STOP_SKIPPED"
 MAX_CLOSE_ATTEMPTS = 3
 MAX_CANCEL_ATTEMPTS = 3
 _attempts: dict[int, int] = {}      # position id -> closes tried while beyond the limit
-_cancel_attempts: dict[int, int] = {}
+_cancel_attempts: dict = {}               # position id (or stray order id) -> cancels tried
+_stray_seen: dict[str, set[str]] = {}           # account -> stray stop ids seen last cycle
 
 OK, SHORT, OVER = "ok", "short", "over"
 _seen: dict[int, tuple[str, int, int]] = {}     # position id -> last cycle's (kind, stop, held)
@@ -150,6 +158,7 @@ async def check_stops(account_id: str, client, prices: dict[str, float],
 
         for pos_id, symbol, row, held, kind in to_cancel:
             await _cancel_oversized(account_id, client, pos_id, symbol, row, held, kind)
+        await _sweep_strays(account_id, client, positions, {p.sl_order_id for p in rows})
 
     await _settle_holds(account_id, client, positions)
 
@@ -170,6 +179,64 @@ async def check_stops(account_id: str, client, prices: dict[str, float],
         from backend.api.routes.paper_trading import close_live_positions
         closed, total = await close_live_positions(REASON, account_id=account_id, symbol=symbol)
         logger.warning("%s: %s closed %d/%d", REASON, symbol, closed, total)
+
+
+async def _sweep_strays(account_id, client, positions: dict[str, int] | None,
+                        attached: set) -> None:
+    """Start from the order book, not from our positions: every working stop there that no
+    open position of ours owns. A stop that protects a held position is fine. One that
+    would ADD to a position (a sell stop on a short, a buy on a long) is cancelled at once;
+    one with no position at FYERS (no row, or net 0) is a stray, cancelled when seen in two
+    cycles in a row (a positions read can trail a fill). Cancelled via cancel_and_confirm
+    and the symbol held. A stop the user placed by hand is never touched: alert only.
+    An order book or positions read that fails: nothing done, and (book) an alert."""
+    from backend.services.order_recovery import _known_order_ids, is_ours
+    book = orders.working_stop_book(client)
+    if book is None:
+        await send_critical_alert(
+            f"stop-book-unreadable:{account_id}",
+            f"Account {account_id}: FYERS' order book can't be read, so its working stops "
+            f"can't be checked this cycle. Nothing was changed.")
+        return
+    if positions is None:
+        logger.warning("Stray stops of account %s not checked: positions unreadable", account_id)
+        return
+    async with get_async_session() as session:
+        directions = {s: d for s, d in (await session.execute(select(
+            Position.symbol, Position.direction).where(
+            Position.account_id == account_id, Position.status == "OPEN"))).all()}
+    seen_now: set[str] = set()
+    for row, raw in book:
+        symbol = raw.get("symbol")
+        if row.id in attached or not symbol:
+            continue
+        net = positions.get(symbol, 0)
+        sign = (net > 0) - (net < 0)
+        if sign and row.side == -sign:
+            continue                # it protects a position FYERS shows held
+        db_sign = {"LONG": 1, "SHORT": -1}.get(str(directions.get(symbol, "")).upper(), 0)
+        adds = (sign or db_sign) != 0 and row.side == (sign or db_sign)
+        kind = ("would ADD to the position" if adds
+                else "has no position at FYERS to protect (it would open one)")
+        ours = is_ours(raw)
+        if not ours:
+            try:
+                ours = row.id in await _known_order_ids(account_id, symbol)
+            except Exception as exc:
+                logger.error("Stray stop %s: our records can't be read: %s", row.id, exc)
+        if not ours:
+            await send_critical_alert(
+                f"stop-stray-manual:{row.id}",
+                f"{symbol} (account {account_id}): a stop order {row.id} placed by hand "
+                f"{kind} (FYERS shows {net} held). It is yours, so nothing was changed. Check it.")
+            continue
+        if not adds:
+            seen_now.add(row.id)
+            if row.id not in _stray_seen.get(account_id, ()):
+                continue            # first sight: look again next cycle
+        await _cancel_oversized(account_id, client, None, symbol, row, abs(net),
+                                f"is a STRAY: it {kind}")
+    _stray_seen[account_id] = seen_now
 
 
 def _forget_quantity(position_id: int) -> None:
@@ -206,12 +273,13 @@ async def _check_quantity(account_id, pos: Position, row: orders.StopRow,
     return held
 
 
-async def _cancel_oversized(account_id, client, pos_id: int, symbol: str,
+async def _cancel_oversized(account_id, client, pos_id: int | None, symbol: str,
                             row: orders.StopRow, held: int, kind: str | None = None) -> None:
     """Cancel a stop-loss that is larger than its position, or on the wrong side of it,
-    and hold the symbol."""
+    or a stray (``pos_id`` None: no position of ours owns it), and hold the symbol."""
     from backend.api.routes.paper_trading import _position_lock
-    tried = _cancel_attempts.get(pos_id, 0)
+    key = row.id if pos_id is None else pos_id
+    tried = _cancel_attempts.get(key, 0)
     existing = await orders.known_hold(account_id, symbol)
     if existing is not None and existing.state == orders.REVERSED:
         return                  # it may be reversed: nothing more is done
@@ -221,24 +289,25 @@ async def _cancel_oversized(account_id, client, pos_id: int, symbol: str,
            f"held: if it triggered it would open the opposite position")
     if tried >= MAX_CANCEL_ATTEMPTS:
         await send_critical_alert(
-            f"stop-over-gave-up:{pos_id}",
+            f"stop-over-gave-up:{key}",
             f"{symbol} (account {account_id}): {why}, and {tried} cancels did not finish. "
             f"CHECK FYERS NOW; cancel it there.")
         return
-    _cancel_attempts[pos_id] = tried + 1
+    _cancel_attempts[key] = tried + 1
     async with _position_lock, get_async_session() as session:
-        pos = (await session.execute(select(Position).where(
+        pos = None if pos_id is None else (await session.execute(select(Position).where(
             Position.id == pos_id, Position.status == "OPEN",
             Position.sl_order_id == row.id))).scalars().first()
         fresh = orders.stop_row(client, row.id)
-        if pos is None or not isinstance(fresh, orders.StopRow) or not fresh.working:
+        if (pos_id is not None and pos is None) or not isinstance(fresh, orders.StopRow) \
+                or not fresh.working:
             return              # it changed while this waited: the next cycle decides
         # Record before acting: the hold is in force from here, restart or not.
         await orders.set_hold(account_id, symbol, orders.OVERSIZED, why, stop_order_id=row.id,
                               stop_quantity=covers, held_quantity=held, session=session)
         await session.commit()
         await send_critical_alert(
-            f"stop-over:{pos_id}",
+            f"stop-over:{key}",
             f"{symbol} (account {account_id}): {why}. Cancelling it, and nothing else is sent "
             f"in {symbol} until it is settled.")
         ended = await orders.cancel_and_confirm(
@@ -250,7 +319,7 @@ async def _cancel_oversized(account_id, client, pos_id: int, symbol: str,
             except Exception as exc:
                 logger.error("Could not mark %s's cancel unconfirmed: %s", row.id, exc)
             await send_critical_alert(
-                f"stop-over-doubt:{pos_id}",
+                f"stop-over-doubt:{key}",
                 f"{symbol} (account {account_id}): FYERS does not show its oversized "
                 f"stop-loss {row.id} cancelled, rejected or filled. It is IN DOUBT: it may "
                 f"still trigger. Check FYERS now, then press Resolve.")
@@ -263,24 +332,35 @@ async def _cancel_oversized(account_id, client, pos_id: int, symbol: str,
                 f"position may now be reversed", session=session)
             await session.commit()
             await send_critical_alert(
-                f"stop-over-filled:{pos_id}",
+                f"stop-over-filled:{key}",
                 f"{symbol} (account {account_id}): the oversized stop-loss {row.id} FILLED "
                 f"({ended['filled']} of {covers}) while it was being cancelled. The position "
                 f"may now be CHANGED (doubled or reversed). CHECK FYERS NOW. Nothing more is sent in {symbol}.")
             return
         await orders.store.finish_order(account_id, row.id, orders.CANCELLED, session)
-        pos.sl_order_id = None
+        if pos is not None:
+            pos.sl_order_id = None
         await orders.set_hold(
             account_id, symbol, orders.NO_STOP,
-            f"its oversized stop-loss was cancelled; {held} held have NO STOP-LOSS",
+            (f"its stray stop-loss {row.id} was cancelled; {held} held" if pos_id is None
+             else f"its oversized stop-loss was cancelled; {held} held have NO STOP-LOSS"),
             held_quantity=held, session=session)
         await session.commit()
-        _forget_quantity(pos_id)
+        if pos_id is not None:
+            _forget_quantity(pos_id)
+        _cancel_attempts.pop(key, None)
+    if pos_id is None:
+        await send_critical_alert(
+            f"stop-over-cancelled:{key}",
+            f"{symbol} (account {account_id}): its STRAY stop-loss {row.id} ({kind}) is "
+            f"CANCELLED (confirmed). FYERS shows {held} held. The symbol stays held until "
+            f"FYERS shows it settled.")
+        return
     await send_critical_alert(
-        f"stop-over-cancelled:{pos_id}",
-        f"{symbol} (account {account_id}): its stop-loss was larger than the position and is "
-        f"CANCELLED (confirmed). The {held} held have NO STOP-LOSS: place one on the "
-        f"dashboard (it is sized from what FYERS holds).")
+        f"stop-over-cancelled:{key}",
+        f"{symbol} (account {account_id}): its stop-loss was larger than the position (or on "
+        f"the wrong side) and is CANCELLED (confirmed). The {held} held have NO STOP-LOSS: "
+        f"place one on the dashboard (it is sized from what FYERS holds).")
 
 
 async def _settle_holds(account_id, client, positions: dict[str, int] | None) -> None:
@@ -335,12 +415,14 @@ async def sweep_holds(clients: dict, already_checked: set[str] = frozenset()) ->
     with no usable FYERS client keeps its holds, and says so."""
     from backend.services.order_recovery import broker_positions
     try:
+        await orders.reconcile_pending_releases()
         holds = await orders.all_holds()
         # A hold the journal has but the database lacks (its row was never written): bring
         # it into the database, where every gate and the settle rules look.
         known = {(h.account_id, h.symbol) for h in holds}
+        pending = orders.journal_pending_releases()     # (left: DB unreadable or row present)
         for (account_id, symbol), state in orders.journal_holds().items():
-            if (account_id, symbol) not in known:
+            if (account_id, symbol) not in known and (account_id, symbol) not in pending:
                 await orders.set_hold(account_id, symbol, state,
                                       "carried over from the order journal: its database "
                                       "row was not written")
@@ -361,7 +443,12 @@ async def sweep_holds(clients: dict, already_checked: set[str] = frozenset()) ->
 
 
 async def _release(account_id, hold: orders.Hold, why: str) -> None:
-    await orders.release_hold(account_id, hold.symbol)
+    try:
+        await orders.release_hold(account_id, hold.symbol)
+    except Exception as exc:         # (the hold stays; orders.release_hold has alerted)
+        logger.error("%s (account %s): the hold was NOT released: %s", hold.symbol,
+                     account_id, exc)
+        return
     logger.warning("%s (account %s): %s; released the hold", hold.symbol, account_id, why)
 
 
@@ -425,9 +512,9 @@ async def _check_expectation(account_id, pos: Position, row: orders.StopRow) -> 
     return row.side != side
 
 
-def _wrong_side_held(pos: Position, net_by_symbol) -> int | None:
+def _wrong_side_held(pos: Position, net_by_symbol) -> int:
     """The held quantity, for a wrong-side stop (acted on at once: it would add to the
-    position); None if FYERS' positions don't show it yet, to be tried next cycle."""
-    if pos.symbol not in net_by_symbol:
-        return None
-    return max(net_by_symbol[pos.symbol] * (1 if pos.direction.upper() == "LONG" else -1), 0)
+    position, and the order book shows it). A positions response with no row for the
+    symbol (lagging, partial) is no reason to leave it working: 0 held, so nothing may
+    be sent in the symbol afterwards."""
+    return max(net_by_symbol.get(pos.symbol, 0) * (1 if pos.direction.upper() == "LONG" else -1), 0)

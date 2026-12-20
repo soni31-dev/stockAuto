@@ -61,7 +61,7 @@ class TestTheJournalRecordsHolds:
         assert kinds() == ["BEGIN", "HOLD"]         # the same state again adds nothing
         await orders.set_hold(ACCOUNT_ID, SYMBOL, orders.REVERSED, "y")
         await orders.release_hold(ACCOUNT_ID, SYMBOL)
-        assert kinds() == ["BEGIN", "HOLD", "HOLD", "RELEASE"]
+        assert kinds() == ["BEGIN", "HOLD", "HOLD", "RELEASE_PENDING", "RELEASE_CONFIRMED"]
         hold = journal_lines()[1].split(" ")
         assert hold[1:4] == [ACCOUNT_ID, SYMBOL, "NO_STOP"]
         assert hold[-1] == orders._checksum(" ".join(hold[:-1]))        # checksummed
@@ -223,3 +223,139 @@ class TestRotationCarriesHolds:
         # (the damaged archive makes the fallback refuse anyway; the new file has the hold)
         assert orders._unreleased_holds(orders._journaled().events) == {
             (ACCOUNT_ID, SYMBOL): "NO_STOP"}
+
+
+class TestAReleaseIsTwoLines:
+    """RELEASE_PENDING, then the database row, then RELEASE_CONFIRMED. A HOLD with only a
+    PENDING after it is still held."""
+
+    async def held(self, state=orders.NO_STOP):
+        await orders.set_hold(ACCOUNT_ID, SYMBOL, state, "x", held_quantity=5)
+
+    async def test_pending_is_written_before_the_database_row_goes(self, world, monkeypatch):
+        await self.held()
+        order = []
+        from sqlalchemy.ext.asyncio import AsyncSession
+        real_execute = AsyncSession.execute
+
+        async def execute(self, statement, *a, **k):
+            if "DELETE FROM symbol_holds" in str(statement):
+                order.append(("database", kinds()[-1]))
+            return await real_execute(self, statement, *a, **k)
+        monkeypatch.setattr(AsyncSession, "execute", execute)
+        await orders.release_hold(ACCOUNT_ID, SYMBOL)
+        assert order == [("database", "RELEASE_PENDING")]
+        assert kinds()[-2:] == ["RELEASE_PENDING", "RELEASE_CONFIRMED"]
+        assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) is None
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+        for line in journal_lines()[-2:]:
+            fields = line.split(" ")
+            assert fields[-1] == orders._checksum(" ".join(fields[:-1]))
+
+    async def test_a_failure_of_the_database_step_keeps_the_hold_everywhere(
+            self, world, monkeypatch):
+        await self.held()
+        sent = []
+
+        async def alert(key, message):
+            sent.append(message)
+        monkeypatch.setattr(orders, "send_critical_alert", alert)
+        from sqlalchemy.ext.asyncio import AsyncSession
+        real_execute = AsyncSession.execute
+        fail = [True]
+
+        async def execute(self, statement, *a, **k):
+            if fail[0] and "DELETE FROM symbol_holds" in str(statement):
+                raise OSError("connection lost")
+            return await real_execute(self, statement, *a, **k)
+        monkeypatch.setattr(AsyncSession, "execute", execute)
+        with pytest.raises(orders.HoldReleaseFailed):
+            await orders.release_hold(ACCOUNT_ID, SYMBOL)
+        fail[0] = False
+        assert kinds()[-1] == "RELEASE_PENDING"                 # and no CONFIRMED
+        assert any("FAILED at the database" in m for m in sent)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        # a fresh process, the database still down: the journal says held
+        monkeypatch.setattr(orders, "_hold_seen", {})
+        database_down(monkeypatch)
+        assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) == orders.NO_STOP
+        assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+        for purpose in (orders.CLOSE, orders.STOP_LOSS, orders.ENTRY):
+            why, from_journal = await orders.symbol_in_doubt(
+                ACCOUNT_ID, SYMBOL, None, purpose, 5)
+            assert why is not None and from_journal and "on hold" in why
+
+    async def test_a_crash_between_the_commit_and_confirmed(self, world, monkeypatch):
+        """The row is gone, the journal says PENDING: held while the database can't be read,
+        and the next startup writes CONFIRMED."""
+        await self.held()
+        real = orders._journal_hold
+
+        def crash(account, symbol, state):
+            if state is None:
+                raise OSError("killed")
+            return real(account, symbol, state)
+        monkeypatch.setattr(orders, "_journal_hold", crash)
+        await orders.release_hold(ACCOUNT_ID, SYMBOL)           # alerts, does not raise
+        monkeypatch.setattr(orders, "_journal_hold", real)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+        assert kinds()[-1] == "RELEASE_PENDING"
+        monkeypatch.setattr(orders, "_hold_seen", {})
+        real_get = orders.get_hold
+        database_down(monkeypatch)
+        assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)      # only PENDING: still held
+        monkeypatch.setattr(orders, "get_hold", real_get)
+        await orders.reconcile_pending_releases()               # the database is up again
+        assert kinds()[-1] == "RELEASE_CONFIRMED"
+        assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) is None
+        monkeypatch.setattr(orders, "_hold_seen", {})
+        database_down(monkeypatch)
+        assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+
+    async def test_a_pending_whose_row_is_still_there_stays_held(self, world, monkeypatch):
+        await self.held()
+        orders._journal_release_pending(ACCOUNT_ID, SYMBOL)
+        await orders.reconcile_pending_releases()
+        assert kinds()[-1] == "RELEASE_PENDING"
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) == orders.NO_STOP
+
+    async def test_reconcile_waits_while_the_database_is_down(self, world, monkeypatch):
+        await self.held()
+        orders._journal_release_pending(ACCOUNT_ID, SYMBOL)
+        database_down(monkeypatch)
+        await orders.reconcile_pending_releases()
+        assert kinds()[-1] == "RELEASE_PENDING"
+
+    async def test_the_sweep_reconciles_and_does_not_import_a_pending_hold_again(
+            self, world, monkeypatch):
+        from backend.services import stop_watchdog
+        await self.held()
+        real = orders._journal_hold
+        monkeypatch.setattr(orders, "_journal_hold", lambda *a: (_ for _ in ()).throw(
+            OSError("killed")) if a[2] is None else real(*a))
+        await orders.release_hold(ACCOUNT_ID, SYMBOL)
+        monkeypatch.setattr(orders, "_journal_hold", real)
+        await stop_watchdog.sweep_holds({})
+        assert kinds()[-1] == "RELEASE_CONFIRMED"
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+
+    async def test_rotation_carries_a_pending_without_a_confirmed(self, world):
+        yesterday_journal(("HOLD", ACCOUNT_ID, SYMBOL, "NO_STOP", "{at}"),
+                          ("RELEASE_PENDING", ACCOUNT_ID, SYMBOL, "{at}"),
+                          ("HOLD", ACCOUNT_ID, OTHER, "REVERSED", "{at}"),
+                          ("RELEASE_PENDING", ACCOUNT_ID, OTHER, "{at}"),
+                          ("RELEASE_CONFIRMED", ACCOUNT_ID, OTHER, "{at}"))
+        assert await orders.rotate_journal()
+        assert kinds() == ["BEGIN", "HOLD", "RELEASE_PENDING"]
+        assert f" {SYMBOL} NO_STOP " in journal_lines()[1]
+        assert orders.journal_pending_releases() == {(ACCOUNT_ID, SYMBOL)}
+        assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) == orders.NO_STOP
+        assert orders.journal_hold_state(ACCOUNT_ID, OTHER) is None
+
+    async def test_a_new_hold_after_a_pending_is_not_pending(self, world):
+        yesterday_journal(("HOLD", ACCOUNT_ID, SYMBOL, "NO_STOP", "{at}"),
+                          ("RELEASE_PENDING", ACCOUNT_ID, SYMBOL, "{at}"),
+                          ("HOLD", ACCOUNT_ID, SYMBOL, "REVERSED", "{at}"))
+        assert orders.journal_pending_releases() == set()
+        assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) == "REVERSED"
