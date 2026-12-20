@@ -132,6 +132,9 @@ class StopLimitBroker(FakeBroker):
             return {"s": "error", "message": "not cancellable"}
         return super().cancel_order(data)
 
+    def holdings(self):
+        return {"s": "ok", "holdings": [{"symbol": SYMBOL, "quantity": 3}]}
+
     def stop(self):
         [o] = [o for o in self.orders if o["type"] == 4]
         return o
@@ -262,8 +265,9 @@ class TestTheSafetyMonitor:
     async def test_a_limit_on_the_wrong_side_is_reported(self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
         broker.stop()["limitPrice"] = 99.0
-        await stop_watchdog.check_stops(ACCOUNT_ID, client, {SYMBOL: 100.0})
-        assert len(broker.sent) == 2 and any("not protecting" in a for a in watch)
+        for _ in range(2):
+            await stop_watchdog.check_stops(ACCOUNT_ID, client, {SYMBOL: 100.0})
+        assert len(broker.sent) == 2 and any("NOT PROTECTED" in a for a in watch)
 
     async def test_it_gives_up_after_three_closes_and_says_so(self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
@@ -304,12 +308,18 @@ def new_process(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-async def fresh_state(monkeypatch):
-    """A new process, and no symbol held; none left behind for the next test either."""
+async def fresh_state(request, monkeypatch):
+    """A new process, and no symbol held; none left behind for the next test either.
+    Only the database tests touch the database (and release their connections)."""
     new_process(monkeypatch)
-    await no_holds()
+    uses_database = request.node.get_closest_marker("database") is not None
+    if uses_database:
+        await no_holds()
     yield
-    await no_holds()
+    if uses_database:
+        await no_holds()
+        from backend.database import close_engine
+        await close_engine()
 
 
 async def no_holds():
@@ -545,7 +555,7 @@ class TestAnOversizedStopIsCancelled:
         await self.cycle(client)
         hold = await orders.get_hold(ACCOUNT_ID, SYMBOL)
         assert hold.state == orders.REVERSED
-        assert any("CHECK FYERS NOW" in a and "REVERSED" in a for a in watch)
+        assert any("CHECK FYERS NOW" in a and "doubled or reversed" in a for a in watch)
         sent = len(broker.sent)
         order = {"symbol": SYMBOL, "qty": 5, "type": 3, "side": -1, "stopPrice": 98.0}
         for purpose in (orders.STOP_LOSS, orders.CLOSE, orders.ENTRY):
@@ -620,18 +630,6 @@ class TestAnOversizedStopIsCancelled:
         monkeypatch.setattr(orders, "get_hold", broken)
         assert (await orders.known_hold(ACCOUNT_ID, SYMBOL)).state == orders.NO_STOP
 
-    async def test_a_hold_lapses_with_its_day(self, world, watch, monkeypatch):
-        from sqlalchemy import text
-
-        from backend.database import get_async_session
-        broker, client = await self.over(monkeypatch)
-        await orders.set_hold(ACCOUNT_ID, SYMBOL, orders.NO_STOP, "yesterday", held_quantity=5)
-        async with get_async_session() as s:
-            await s.execute(text("UPDATE symbol_holds SET created_at = created_at - "
-                                 "interval '2 days'"))
-            await s.commit()
-        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
-
     async def test_the_monitor_looks_after_holds_with_no_open_position(
             self, world, watch, monkeypatch):
         broker, client = await self.over(monkeypatch)
@@ -643,6 +641,230 @@ class TestAnOversizedStopIsCancelled:
         await orders.set_hold(ACCOUNT_ID, "NSE:GONE-EQ", orders.NO_STOP, "x", held_quantity=3)
         await stop_watchdog.check_stops(ACCOUNT_ID, client, {}, act=False)
         assert await orders.get_hold(ACCOUNT_ID, "NSE:GONE-EQ") is not None
+
+
+@pytest.mark.database
+class TestTheStopMustBeTheOneWeExpect:
+    """Opposite side, our recorded trigger (tick rounding allowed), a protective limit."""
+
+    async def cycle(self, client, times=2):
+        for _ in range(times):
+            await stop_watchdog.check_stops(ACCOUNT_ID, client, {SYMBOL: 100.0})
+
+    async def test_a_buy_stop_on_a_long_position_is_cancelled_and_held(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.stop()["side"] = 1               # a buy stop with a limit above its trigger
+        broker.stop()["limitPrice"] = 99.5
+        await self.cycle(client, 1)             # at once: it would add to the position
+        assert any("NOT PROTECTED" in a for a in watch)
+        assert broker.stop()["status"] == 1
+        hold = await orders.get_hold(ACCOUNT_ID, SYMBOL)
+        assert (hold.state, hold.held_quantity) == (orders.NO_STOP, 10)
+        assert (await only_position()).sl_order_id is None
+        assert any("CANCELLED (confirmed)" in a for a in watch)
+        from tests.test_review6 import api
+        r = await api("GET", "/orders/unprotected", client=client)
+        assert any("NO STOP-LOSS" in p["warning"] for p in r.json()["positions"])
+
+    async def test_a_sell_stop_on_a_short_position_is_the_right_side(
+            self, world, watch, monkeypatch):
+        position = SimpleNamespace(direction="SHORT", symbol=SYMBOL, sl_price=102.0, id=1)
+        assert stop_watchdog._expected(position) == (1, 102.0)
+        position.direction = "LONG"
+        assert stop_watchdog._expected(position) == (-1, 102.0)
+
+    async def test_a_wrong_trigger_is_reported_with_the_banner_but_not_cancelled(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.stop()["stopPrice"] = 90.0       # we recorded 98
+        await self.cycle(client, 3)
+        assert any("NOT PROTECTED" in a and "trigger" in a for a in watch)
+        assert broker.stop()["status"] == 6 and await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+        from tests.test_review6 import api
+        r = await api("GET", "/orders/unprotected", client=client)
+        [shown] = r.json()["positions"]
+        assert "NO STOP-LOSS that protects" in shown["warning"] and shown["unresolved_order"]
+
+    async def test_a_wrong_trigger_needs_two_cycles_in_a_row(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.stop()["stopPrice"] = 90.0
+        await self.cycle(client, 1)
+        assert watch == [] and not stop_watchdog.not_protecting((await only_position()).id)
+        from tests.test_review6 import api
+        assert (await api("GET", "/orders/unprotected", client=client)).json()["positions"] == []
+        broker.stop()["stopPrice"] = 98.0       # a trail that was mid-update: right again
+        await self.cycle(client, 1)
+        broker.stop()["stopPrice"] = 90.0       # wrong once more: counts from one again
+        await self.cycle(client, 1)
+        assert watch == []
+        await self.cycle(client, 1)
+        assert any("NOT PROTECTED" in a for a in watch)
+
+    async def test_a_wrong_limit_needs_two_cycles_too(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.stop()["limitPrice"] = 99.0
+        await self.cycle(client, 1)
+        assert watch == []
+        await self.cycle(client, 1)
+        assert any("NOT PROTECTED" in a for a in watch)
+
+    async def test_a_trigger_rounded_to_the_tick_is_fine(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.stop()["stopPrice"] = 98.01      # one tick (0.01) from 98.00
+        await self.cycle(client, 3)
+        assert watch == []
+        r = await __import__("tests.test_review6", fromlist=["api"]).api(
+            "GET", "/orders/unprotected", client=client)
+        assert r.json()["positions"] == []
+
+    async def test_two_ticks_off_is_not(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.stop()["stopPrice"] = 98.05
+        await self.cycle(client, 2)
+        assert any("NOT PROTECTED" in a for a in watch)
+
+    async def test_the_recorded_trigger_follows_a_trail(self, world, watch, monkeypatch):
+        """We move the stop up and record it: the new trigger is the one expected."""
+        broker, client = await opened(monkeypatch)
+        broker.stop()["stopPrice"] = 99.0
+        position = await only_position()
+        from sqlalchemy import text
+
+        from backend.database import get_async_session
+        async with get_async_session() as s:
+            await s.execute(text("UPDATE positions SET sl_price = 99.0 WHERE id = :i"),
+                            {"i": position.id})
+            await s.commit()
+        await self.cycle(client, 3)
+        assert watch == []
+
+
+async def age_hold(days=2):
+    from sqlalchemy import text
+
+    from backend.database import get_async_session
+    async with get_async_session() as s:
+        await s.execute(text("UPDATE symbol_holds SET created_at = created_at - "
+                             "make_interval(days => :d)"), {"d": days})
+        await s.commit()
+
+
+@pytest.mark.database
+class TestAHoldFromAnEarlierDay:
+    """No lapse by date: released only when FYERS positively shows the symbol flat with no
+    working order; otherwise kept, alerted, and shown on the dashboard."""
+
+    async def held(self, monkeypatch, state=orders.NO_STOP, held=5):
+        broker, client = await opened(monkeypatch)
+        await orders.set_hold(ACCOUNT_ID, SYMBOL, state, "from yesterday", held_quantity=held)
+        await age_hold()
+        return broker, client
+
+    async def cycle(self, client, times=1):
+        for _ in range(times):
+            await stop_watchdog.check_stops(ACCOUNT_ID, client, {}, act=False)
+
+    async def test_it_still_blocks_after_midnight(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        order = {"symbol": SYMBOL, "qty": 5, "type": 2, "side": -1, "stopPrice": 0}
+        assert (await orders.send(client, ACCOUNT_ID, order, orders.CLOSE)).status == "not_sent"
+        assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+
+    async def test_a_position_still_at_fyers_keeps_it_and_alerts(
+            self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)       # FYERS still shows 10, with a stop
+        await self.cycle(client)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        assert any("STILL ON HOLD from an earlier day" in a for a in watch)
+
+    async def test_a_working_order_keeps_it_even_with_no_position(
+            self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        broker.net[SYMBOL] = 0                              # flat, but the stop still works
+        await self.cycle(client)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        assert any("STILL ON HOLD" in a for a in watch)
+
+    async def test_unreadable_positions_keep_it(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        broker.stop()["status"] = 1
+        broker.net[SYMBOL] = 0
+        broker.positions_up = False
+        await self.cycle(client, 2)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+
+    async def test_an_unreadable_order_book_keeps_it(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        broker.stop()["status"] = 1
+        broker.net[SYMBOL] = 0
+        broker.book_up = False
+        await self.cycle(client, 2)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+
+    async def test_flat_with_no_working_order_releases_it(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        broker.stop()["status"] = 1
+        broker.net[SYMBOL] = 0
+        await self.cycle(client)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+        assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+
+    async def test_no_row_at_all_is_not_proof_of_flat(self, world, watch, monkeypatch):
+        """FYERS lists no row for the symbol: that is not a positive reading of zero."""
+        broker, client = await self.held(monkeypatch)
+        broker.stop()["status"] = 1
+        broker.net.pop(SYMBOL)
+        await self.cycle(client, 2)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        assert any("STILL ON HOLD" in a for a in watch)
+
+    async def test_the_sweep_looks_after_an_account_with_no_position(
+            self, world, watch, monkeypatch):
+        """No open position or trade today: the monitor would never visit this account."""
+        broker, client = await self.held(monkeypatch)
+        broker.stop()["status"] = 1
+        broker.net[SYMBOL] = 0
+        await stop_watchdog.sweep_holds({ACCOUNT_ID: client})
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+
+    async def test_the_sweep_keeps_a_hold_whose_account_has_no_client(
+            self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        await stop_watchdog.sweep_holds({})
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        assert any("STILL ON HOLD" in a for a in watch)
+
+    async def test_the_monitor_runs_the_sweep_for_accounts_it_does_not_visit(
+            self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        broker.stop()["status"] = 1
+        broker.net[SYMBOL] = 0
+        from backend.services import loss_limit
+        monkeypatch.setattr(loss_limit, "accounts_to_monitor", AsyncMock(return_value=set()))
+        monkeypatch.setattr("backend.services.order_recovery.resolve_orders", AsyncMock())
+        await loss_limit.check_loss_limits()
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+
+    async def test_a_reversed_hold_needs_flat_even_today(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        await orders.set_hold(ACCOUNT_ID, SYMBOL, orders.REVERSED, "may be reversed",
+                              held_quantity=5)
+        broker.net[SYMBOL] = -5
+        broker.stop()["status"] = 1
+        await self.cycle(client, 2)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        broker.net[SYMBOL] = 0
+        await self.cycle(client)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+
+    async def test_the_dashboard_lists_it(self, world, watch, monkeypatch):
+        from tests.test_review6 import api
+        broker, client = await self.held(monkeypatch)
+        r = await api("GET", "/orders/unprotected", client=client)
+        [shown] = r.json()["holds"]
+        assert shown["symbol"] == SYMBOL and shown["from_an_earlier_day"] is True
+        assert "ON HOLD" in shown["warning"] and "earlier day" in shown["warning"]
 
 
 @pytest.mark.database
@@ -791,3 +1013,153 @@ class TestThePositionsList:
             sl_order_type=None, sl_limit_price=None)
         out = _position_to_dict(p, live_stop="O2")
         assert (out["stop_loss_type"], out["stop_loss_limit"]) == (None, None)
+
+
+def hold_lines():
+    return [line.split(" ")[0] for line in orders._journal_file().read_text().splitlines()]
+
+
+async def release_api(client, method="POST", **kw):
+    from tests.test_review6 import api
+    if method == "GET":
+        return await api("GET", f"/orders/holds/release?account_id={ACCOUNT_ID}&symbol={SYMBOL}",
+                         client=client)
+    return await api("POST", "/orders/holds/release", client=client, account_id=ACCOUNT_ID,
+                     symbol=SYMBOL, **kw)
+
+
+PHRASE = "RELEASE HOLD SIM"
+
+
+@pytest.mark.database
+class TestTheAdminReleaseOfAHold:
+    """A person lifts a hold, only when FYERS shows no position and no working order."""
+
+    async def held(self, monkeypatch, net=0, working=False):
+        broker, client = await opened(monkeypatch)
+        await orders.set_hold(ACCOUNT_ID, SYMBOL, orders.NO_STOP, "its stop was cancelled",
+                              held_quantity=5)
+        broker.net[SYMBOL] = net
+        if not working:
+            broker.stop()["status"] = 1
+        return broker, client
+
+    async def refused(self, client, broker, why):
+        sent = len(broker.sent)
+        r = await release_api(client, confirm=PHRASE)
+        assert r.status_code == 409 and why in r.json()["detail"], r.text
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+        assert "RELEASE" not in hold_lines() and len(broker.sent) == sent
+
+    async def test_the_preview_shows_what_fyers_holds(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch, net=0)
+        r = await release_api(client, "GET")
+        body = r.json()
+        assert r.status_code == 200 and body["confirm"] == PHRASE and body["problem"] is None
+        assert body["hold"]["state"] == "NO_STOP"
+        assert body["fyers"]["position_row"]["netQty"] == 0
+        assert body["fyers"]["holdings"] == [{"symbol": SYMBOL, "quantity": 3}]
+        assert body["fyers"]["orders"] is not None
+
+    async def test_a_position_at_fyers_refuses(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch, net=5)
+        await self.refused(client, broker, "a position in it (net 5)")
+        assert (await release_api(client, "GET")).json()["problem"]
+
+    async def test_a_working_order_refuses(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch, net=0, working=True)
+        await self.refused(client, broker, "working order")
+
+    async def test_unreadable_positions_refuse(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        broker.positions_up = False
+        await self.refused(client, broker, "positions can")
+
+    async def test_an_unreadable_order_book_refuses(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        broker.book_up = False
+        await self.refused(client, broker, "order book can")
+
+    async def test_a_position_row_without_a_quantity_refuses(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        real = broker.positions
+        broker.positions = lambda: {"s": "ok", "netPositions": [{"symbol": SYMBOL}]} \
+            if real() else real()
+        await self.refused(client, broker, "no quantity")
+
+    async def test_the_wrong_phrase_refuses(self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+        r = await release_api(client, confirm="RELEASE HOLD")
+        assert r.status_code == 400
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+
+    async def test_only_an_admin(self, world, watch, monkeypatch):
+        from tests.test_review6 import api
+        broker, client = await self.held(monkeypatch)
+        r = await api("POST", "/orders/holds/release", user="someone", client=client,
+                      account_id=ACCOUNT_ID, symbol=SYMBOL, confirm=PHRASE)
+        assert r.status_code in (401, 403)
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+
+    async def test_an_unknown_hold_is_not_found(self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        assert (await release_api(client, confirm=PHRASE)).status_code == 404
+
+    async def test_release_lifts_the_block_audits_it_and_sends_nothing(
+            self, world, watch, monkeypatch):
+        from sqlalchemy import text
+
+        from backend.database import get_async_session
+        broker, client = await self.held(monkeypatch)
+        sent = len(broker.sent)
+        r = await release_api(client, confirm=PHRASE)
+        assert r.status_code == 200 and r.json() == {"released": True}
+        assert len(broker.sent) == sent                         # an order is never sent
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+        assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+        assert hold_lines()[-1] == "RELEASE" and orders.journal_hold_state(
+            ACCOUNT_ID, SYMBOL) is None
+        line = orders._journal_file().read_text().splitlines()[-1].split(" ")
+        assert line[-1] == orders._checksum(" ".join(line[:-1]))     # checksummed
+        async with get_async_session() as s:
+            [row] = (await s.execute(text(
+                "SELECT username, action, symbol, fyers_shown, detail FROM order_decisions "
+                "WHERE action = 'RELEASE_HOLD'"))).all()
+        assert row[0] == "admin" and row[2] == SYMBOL
+        assert row[3]["position_row"]["netQty"] == 0 and row[4]["state"] == "NO_STOP"
+
+    async def test_a_journal_that_cannot_be_written_releases_nothing(
+            self, world, watch, monkeypatch):
+        broker, client = await self.held(monkeypatch)
+
+        def broken(*a):
+            raise OSError("disk full")
+        monkeypatch.setattr(orders, "_journal_hold", broken)
+        r = await release_api(client, confirm=PHRASE)
+        assert r.status_code == 503
+        assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is not None
+
+    async def test_a_hold_only_the_journal_has_can_be_released(self, world, watch, monkeypatch):
+        """Its database write failed: the dashboard lists it and the admin lifts it."""
+        broker, client = await opened(monkeypatch)
+        orders._journal_hold(ACCOUNT_ID, SYMBOL, orders.REVERSED)      # no database row
+        broker.net[SYMBOL] = 0
+        broker.stop()["status"] = 1
+        r = await release_api(client, "GET")
+        assert r.json()["hold"]["journal_only"] is True
+        from tests.test_review6 import api
+        listed = (await api("GET", "/orders/unprotected", client=client)).json()["holds"]
+        assert [(h["symbol"], h["journal_only"]) for h in listed] == [(SYMBOL, True)]
+        assert (await release_api(client, confirm=PHRASE)).status_code == 200
+        assert orders.journal_hold_state(ACCOUNT_ID, SYMBOL) is None
+        assert (await api("GET", "/orders/unprotected", client=client)).json()["holds"] == []
+
+    async def test_the_sweep_brings_a_journal_only_hold_into_the_database(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        orders._journal_hold(ACCOUNT_ID, SYMBOL, orders.REVERSED)
+        broker.net[SYMBOL] = 5                  # still held at FYERS: stays
+        await stop_watchdog.sweep_holds({ACCOUNT_ID: client})
+        hold = await orders.get_hold(ACCOUNT_ID, SYMBOL)
+        assert hold is not None and hold.state == orders.REVERSED
+        assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)

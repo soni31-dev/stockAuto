@@ -441,6 +441,29 @@ export interface UnprotectedPosition {
   held_quantity?: number
   // That stop-loss filled during the cancel: the position may be reversed.
   reversed?: boolean
+  // Its stop-loss at FYERS is not the one we expect (wrong side or trigger): why.
+  not_protecting?: string
+}
+
+/** A symbol nothing is sent in until FYERS shows it settled. */
+export interface HeldSymbol {
+  account_id: string
+  symbol: string
+  state: 'OVERSIZED' | 'NO_STOP' | 'REVERSED'
+  why: string
+  since: string | null
+  from_an_earlier_day: boolean
+  // Only the order journal has it (its database row was never written).
+  journal_only: boolean
+  warning: string
+}
+
+/** What FYERS shows for a held symbol, and why its hold may not be released (or null). */
+export interface HoldReleasePreview {
+  hold: HeldSymbol
+  fyers: FyersSnapshot & { holdings: Record<string, unknown>[] | null }
+  problem: string | null
+  confirm: string
 }
 
 /** What FYERS showed for a stock. Information only: its books can lag. */

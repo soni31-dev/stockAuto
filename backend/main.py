@@ -101,6 +101,15 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("Crash recovery failed (non-fatal): %s", e)
 
+        # Symbol holds outlive their day: re-read FYERS for each now, and keep (and alert
+        # on) every hold FYERS doesn't positively show settled.
+        try:
+            from backend.api.routes.paper_trading import _get_all_fyers_clients
+            from backend.services.stop_watchdog import sweep_holds
+            await sweep_holds(_get_all_fyers_clients())
+        except Exception as e:
+            logger.warning("Symbol hold check failed (non-fatal): %s", e)
+
         # Initialize trading orchestrator
         try:
             import asyncio as _asyncio

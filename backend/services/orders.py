@@ -79,7 +79,7 @@ class OrderPathViolation(RuntimeError):
 
 READ_METHODS = frozenset({
     "quotes", "history", "depth", "orderbook", "tradebook", "positions", "funds",
-    "get_profile",
+    "get_profile", "holdings",
 })
 
 
@@ -199,6 +199,9 @@ class ReadOnlyFyers:
 
     def get_profile(self, *a, **kw):
         return _read(self._owner, "get_profile", a, kw)
+
+    def holdings(self, *a, **kw):
+        return _read(self._owner, "holdings", a, kw)
 
 
 def hold_sdk(owner, model) -> None:
@@ -961,11 +964,15 @@ def new_tag() -> str:
 
 # --- Symbol holds (migration 061) ---------------------------------------------------
 #
-# A working stop-loss LARGER than the position FYERS shows held would, if it triggered,
-# open the opposite position. stop_watchdog cancels it (confirmed at FYERS) and holds
-# the symbol. The hold is a database row: it is in force after a restart, before any
-# order path runs, and every gate below reads it from the database. It lapses with the
-# trading day and is released only on FYERS' word (stop_watchdog).
+# A working stop-loss that is not the right one for its position (larger than it, or on
+# the wrong side) could, if it triggered, open or add to a position. stop_watchdog
+# cancels it (confirmed at FYERS) and holds the symbol. The hold is a database row, so
+# it is in force after a restart, before any order path runs, and every gate reads it
+# from the database. It is also written to the order journal (HOLD / RELEASE lines), so
+# that with the database down the fallback still sees it, and the journal's rotation
+# carries it on. A hold never lapses by date: it is released only on FYERS' word, by
+# stop_watchdog, and a hold from an earlier day only when FYERS shows the symbol flat
+# with no working order.
 
 OVERSIZED, NO_STOP, REVERSED = "OVERSIZED", "NO_STOP", "REVERSED"
 
@@ -979,24 +986,40 @@ class Hold:
     stop_quantity: int | None
     held_quantity: int | None   # what FYERS showed held when last read
     why: str
+    since: datetime | None = None
+
+    @property
+    def from_an_earlier_day(self) -> bool:
+        return self.since is not None and self.since.astimezone(IST).date() < \
+            datetime.now(IST).date()
 
 
-_HOLD_COLUMNS = "account_id, symbol, state, stop_order_id, stop_quantity, held_quantity, why"
+_HOLD_COLUMNS = ("account_id, symbol, state, stop_order_id, stop_quantity, held_quantity, "
+                 "why, created_at")
 # The last answer for each symbol, used ONLY when the database can't be read.
 _hold_seen: dict[tuple[str, str], Hold | None] = {}
 
 
 def _as_hold(row) -> Hold:
-    return Hold(str(row[0]), row[1], row[2], row[3], row[4], row[5], row[6])
+    return Hold(str(row[0]), row[1], row[2], row[3], row[4], row[5], row[6], row[7])
+
+
+def _is_uuid(value) -> bool:
+    try:
+        uuid.UUID(str(value))
+        return True
+    except ValueError:
+        return False
 
 
 async def get_hold(account_id, symbol: str) -> Hold | None:
-    """Today's hold on this symbol, if any. Raises if the database can't be read."""
+    """The hold on this symbol, if any. Raises if the database can't be read."""
+    if not _is_uuid(account_id):
+        return None         # no account like that can have a hold
     async with get_async_session() as s:
         row = (await s.execute(text(
-            f"SELECT {_HOLD_COLUMNS} FROM symbol_holds WHERE account_id = :a AND symbol = :s "
-            f"AND created_at >= :midnight"),
-            {"a": str(account_id), "s": symbol, "midnight": _midnight()})).first()
+            f"SELECT {_HOLD_COLUMNS} FROM symbol_holds WHERE account_id = :a AND symbol = :s"),
+            {"a": str(account_id), "s": symbol})).first()
     hold = _as_hold(row) if row else None
     _hold_seen[(str(account_id), symbol)] = hold
     return hold
@@ -1004,27 +1027,63 @@ async def get_hold(account_id, symbol: str) -> Hold | None:
 
 async def known_hold(account_id, symbol: str) -> Hold | None:
     """The hold on this symbol: from the database, or if that can't be read, what was
-    last known (nothing, in a process that never read it)."""
+    last known (nothing, in a process that never read it: see symbol_in_doubt, which
+    then asks the journal)."""
     try:
         return await get_hold(account_id, symbol)
     except Exception as exc:
         logger.error("Could not read %s's hold from the database: %s", symbol, exc)
-        return _hold_seen.get((str(account_id), symbol))
+        seen = _hold_seen.get((str(account_id), symbol))
+        if seen is not None:
+            return seen
+        state = journal_hold_state(account_id, symbol)
+        if state is None:
+            return None
+        return Hold(str(account_id), symbol, state, None, None, None,
+                    "the order journal shows it held, and the database can't be read")
 
 
 async def holds_for(account_id) -> list[Hold]:
+    if not _is_uuid(account_id):
+        return []
     async with get_async_session() as s:
         rows = (await s.execute(text(
-            f"SELECT {_HOLD_COLUMNS} FROM symbol_holds WHERE account_id = :a "
-            f"AND created_at >= :midnight ORDER BY symbol"),
-            {"a": str(account_id), "midnight": _midnight()})).all()
+            f"SELECT {_HOLD_COLUMNS} FROM symbol_holds WHERE account_id = :a ORDER BY symbol"),
+            {"a": str(account_id)})).all()
+    return [_as_hold(r) for r in rows]
+
+
+async def all_holds() -> list[Hold]:
+    """Every hold, every account."""
+    async with get_async_session() as s:
+        rows = (await s.execute(text(
+            f"SELECT {_HOLD_COLUMNS} FROM symbol_holds ORDER BY account_id, symbol"))).all()
     return [_as_hold(r) for r in rows]
 
 
 async def set_hold(account_id, symbol: str, state: str, why: str, *, stop_order_id=None,
                    stop_quantity: int | None = None, held_quantity: int | None = None,
                    session=None) -> None:
-    """Hold the symbol, or change the hold's state. What is not given is kept."""
+    """Hold the symbol, or change the hold's state. What is not given is kept.
+
+    A new hold, or a new state, goes to the journal first (durably, as an order does
+    before it is sent); a journal that can't be written is logged loudly, and the
+    database row (which is what the gates read) is written regardless."""
+    account_id = str(account_id)
+    try:
+        before = await get_hold(account_id, symbol)
+    except Exception:
+        before = None
+    if before is None or before.state != state:
+        try:
+            _journal_hold(account_id, symbol, state)
+        except OSError as exc:
+            logger.error("Order journal: could not record the hold on %s: %s", symbol, exc)
+            await send_critical_alert(
+                f"hold-journal:{account_id}:{symbol}",
+                f"{symbol} (account {account_id}): its hold is recorded in the database but "
+                f"the order journal can't be written. With the database down it would not "
+                f"show as held.")
     sql = text(
         "INSERT INTO symbol_holds (account_id, symbol, state, stop_order_id, stop_quantity, "
         "held_quantity, why) VALUES (:a, :s, :st, :o, :q, :h, :w) "
@@ -1033,7 +1092,7 @@ async def set_hold(account_id, symbol: str, state: str, why: str, *, stop_order_
         "stop_quantity = COALESCE(EXCLUDED.stop_quantity, symbol_holds.stop_quantity), "
         "held_quantity = COALESCE(EXCLUDED.held_quantity, symbol_holds.held_quantity), "
         "why = EXCLUDED.why, updated_at = NOW()")
-    params = {"a": str(account_id), "s": symbol, "st": state,
+    params = {"a": account_id, "s": symbol, "st": state,
               "o": None if stop_order_id is None else str(stop_order_id),
               "q": stop_quantity, "h": held_quantity, "w": why}
     if session is not None:
@@ -1042,23 +1101,39 @@ async def set_hold(account_id, symbol: str, state: str, why: str, *, stop_order_
         async with get_async_session() as s:
             await s.execute(sql, params)
             await s.commit()
-    _hold_seen.pop((str(account_id), symbol), None)
+    _hold_seen.pop((account_id, symbol), None)
+
+
+async def release_hold_by_user(account_id, symbol: str) -> None:
+    """A person's release (the admin route): the journal's RELEASE line first (durably; if
+    it can't be written nothing is released), then the database row, if there is one.
+    Never sends an order. Raises OSError."""
+    account_id = str(account_id)
+    _journal_hold(account_id, symbol, None)
+    async with get_async_session() as s:
+        await s.execute(text("DELETE FROM symbol_holds WHERE account_id = :a AND symbol = :s"),
+                        {"a": account_id, "s": symbol})
+        await s.commit()
+    _hold_seen[(account_id, symbol)] = None
 
 
 async def release_hold(account_id, symbol: str) -> None:
+    """The database first: if the journal line then can't be written, the journal keeps
+    saying "held", the safe side."""
+    account_id = str(account_id)
     async with get_async_session() as s:
         await s.execute(text("DELETE FROM symbol_holds WHERE account_id = :a AND symbol = :s"),
-                        {"a": str(account_id), "s": symbol})
+                        {"a": account_id, "s": symbol})
         await s.commit()
-    _hold_seen[(str(account_id), symbol)] = None
-
-
-async def expire_holds() -> None:
-    """A hold lapses with its trading day (positions and day orders don't outlive it)."""
-    async with get_async_session() as s:
-        await s.execute(text("DELETE FROM symbol_holds WHERE created_at < :midnight"),
-                        {"midnight": _midnight()})
-        await s.commit()
+    _hold_seen[(account_id, symbol)] = None
+    try:
+        _journal_hold(account_id, symbol, None)
+    except OSError as exc:
+        logger.error("Order journal: could not record the release of %s: %s", symbol, exc)
+        await send_critical_alert(
+            f"hold-release-journal:{account_id}:{symbol}",
+            f"{symbol} (account {account_id}): its hold is released, but the order journal "
+            f"can't be written. With the database down it would still show as held.")
 
 
 def hold_blocks(hold: Hold, purpose: str | None, quantity: int | None = None) -> str | None:
@@ -1185,6 +1260,12 @@ def _journal_file() -> Path:
 #     MODIFY <order id> <trigger> <time> <sum>
 #                                 before a cancel, or a stop-loss change to
 #                                 that trigger price
+#     HOLD <account> <symbol> <state> <time> <sum>
+#     RELEASE <account> <symbol> <time> <sum>
+#                                 a symbol hold (see symbol_holds) was made, or
+#                                 changed state, or ended. The fallback treats a
+#                                 HOLD with no later RELEASE as blocking, and
+#                                 rotation carries each unreleased one over.
 # Lines are only ever appended. Nothing in it is rewritten, truncated or
 # deleted; a journal whose orders are all finished is moved to archive/.
 #
@@ -1200,6 +1281,7 @@ def _journal_file() -> Path:
 _BEGIN, _SEND_ENTRY, _MARK = "BEGIN", "SEND", "MARK"
 _CANCEL, _MODIFY = "CANCEL", "MODIFY"
 _CLEAR, _DOUBT = "CLEAR", "DOUBT"
+_HOLD_ENTRY, _RELEASE = "HOLD", "RELEASE"
 
 
 def _checksum(body: str) -> str:
@@ -1271,6 +1353,12 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
             elif fields[0] in (_CLEAR, _DOUBT) and len(fields) == 4:
                 at = datetime.fromisoformat(fields[2])
                 events.append((fields[0], fields[1], None, None, at, lineno))
+            elif fields[0] == _HOLD_ENTRY and len(fields) == 6:
+                at = datetime.fromisoformat(fields[4])
+                events.append((_HOLD_ENTRY, fields[3], fields[1], fields[2], at, lineno))
+            elif fields[0] == _RELEASE and len(fields) == 5:
+                at = datetime.fromisoformat(fields[3])
+                events.append((_RELEASE, None, fields[1], fields[2], at, lineno))
             elif fields[0] == _MARK and len(fields) == 3:
                 at = datetime.fromisoformat(fields[1])
             elif fields[0] == _CANCEL and len(fields) == 4:
@@ -1406,6 +1494,42 @@ def _journal_event(kind: str, tag: str) -> None:
         logger.error("Order journal: could not record %s for %s: %s", kind, tag, exc)
 
 
+def _journal_hold(account_id: str, symbol: str, state: str | None) -> None:
+    """HOLD (with its state) or, with ``state`` None, RELEASE: durably, like a SEND.
+    Raises OSError."""
+    now = datetime.now(timezone.utc).isoformat()
+    entry = (_entry(_HOLD_ENTRY, account_id, symbol, state, now) if state
+             else _entry(_RELEASE, account_id, symbol, now))
+    with _locked_journal() as (fd, path):
+        _append(fd, path, entry)
+
+
+def journal_holds() -> dict[tuple[str, str], str]:
+    """(account, symbol) -> state, for every unreleased HOLD the journal (the rotation day's
+    archives, then the file in use) shows; empty if it can't be read."""
+    try:
+        files = [*(_parse_journal(p.read_bytes()) for p in _day_archives()), _journaled()]
+    except OSError:
+        return {}
+    return _unreleased_holds([event for journal in files for event in journal.events])
+
+
+def journal_hold_state(account_id, symbol: str) -> str | None:
+    """The state of an unreleased HOLD the journal shows for this symbol, if any."""
+    return journal_holds().get((str(account_id), symbol))
+
+
+def _unreleased_holds(events) -> dict[tuple[str, str], str]:
+    """(account, symbol) -> state, for each HOLD with no RELEASE after it."""
+    held: dict[tuple[str, str], str] = {}
+    for kind, tag, acct, sym, _at, _line in events:
+        if kind == _HOLD_ENTRY:
+            held[(acct, sym)] = tag
+        elif kind == _RELEASE:
+            held.pop((acct, sym), None)
+    return held
+
+
 def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) -> str | None:
     """What the journal says when the database can't be read: None only if it
     POSITIVELY shows no order in doubt for this account and symbol; else why not.
@@ -1440,8 +1564,13 @@ def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) ->
         lines += journal.lines
     mine = {}           # tag -> pending, for the SENDs that may be this symbol's
     latest = 0
+    holding = None
     for kind, tag, acct, sym, at, line in events:
-        if kind == _SEND_ENTRY:
+        if kind in (_HOLD_ENTRY, _RELEASE):
+            if sym == symbol and acct == str(account_id):
+                holding = tag if kind == _HOLD_ENTRY else None
+                latest = max(latest, line)
+        elif kind == _SEND_ENTRY:
             if sym is not None and (sym != symbol or acct != str(account_id)):
                 continue
             mine[tag] = True
@@ -1453,6 +1582,8 @@ def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) ->
                           or latest == 0 or damaged_lines[0] <= latest):
         return ("the order journal is damaged where it can't be told apart from an "
                 f"order in {symbol}")
+    if holding is not None:
+        return (f"the order journal shows {symbol} on hold ({holding}) and not released")
     pending = [tag for tag, doubt in mine.items() if doubt and tag != exclude_tag]
     if pending:
         return (f"the order journal shows order {pending[0]} in {symbol} as sent and "
@@ -1591,6 +1722,11 @@ async def rotate_journal() -> bool:
     except Exception as exc:
         logger.warning("Order journal not rotated: the database can't be asked: %s", exc)
         return False
+    try:
+        kept = await all_holds()
+    except Exception as exc:
+        logger.warning("Order journal not rotated: the holds can't be read: %s", exc)
+        return False
     archive = path.parent / "archive"
     archive.mkdir(exist_ok=True)
     with _locked_journal() as (fd, path):
@@ -1598,6 +1734,16 @@ async def rotate_journal() -> bool:
         if not data.startswith(snapshot):
             return False    # another process rotated it meanwhile
         late = data[len(snapshot):].lstrip(b"\n")
+        if late and not late.endswith(b"\n"):
+            late += b"\n"          # (a torn line stays torn: it doesn't swallow the next)
+        # Every hold not yet released goes into the new journal: from this file's own
+        # lines and from the database (which also covers a hold whose line was damaged).
+        carried = {(a, sy): st for (a, sy), st in
+                   _unreleased_holds(_parse_journal(data).events).items()}
+        carried.update({(h.account_id, h.symbol): h.state for h in kept})
+        now = datetime.now(timezone.utc).isoformat()
+        late += b"".join(_entry(_HOLD_ENTRY, a, sy, st, now)
+                         for (a, sy), st in sorted(carried.items()))
         number = max((n for n, _, _ in _archives()), default=0) + 1
         target = archive / f"{path.stem}.{datetime.now(IST):%Y%m%d}.r{number:05d}{path.suffix}"
         os.link(path, target)           # fails, rather than replaces, if the name is taken
@@ -1671,7 +1817,17 @@ async def symbol_in_doubt(account_id, symbol: str, exclude_tag: str | None = Non
     doubt for this account and symbol (see journal_in_doubt). Never "go ahead"
     on a guess.
     """
-    hold = await known_hold(account_id, symbol)
+    try:
+        hold = await get_hold(account_id, symbol)
+    except Exception as exc:
+        # The hold can't be read: what this process last knew, and the journal's HOLD
+        # and RELEASE lines for what it can't know (a fresh process knows nothing).
+        logger.error("Could not read %s's hold from the database: %s", symbol, exc)
+        hold = _hold_seen.get((str(account_id), symbol))
+        held = journal_in_doubt(account_id, symbol, exclude_tag)
+        if held is not None:
+            return (f"the hold on {symbol} can't be read from the database, and {held}: "
+                    f"nothing is sent in {symbol}. Stop-losses at the broker stay in place"), True
     if hold is not None:
         why = hold_blocks(hold, purpose, quantity)
         if why is not None:
@@ -1945,6 +2101,22 @@ def _stop_row(o: dict) -> StopRow:
         trigger=float(o.get("stopPrice") or 0), limit=float(o.get("limitPrice") or 0))
 
 
+def working_orders_in(client, symbol: str) -> int | None:
+    """How many orders of any kind are working in this symbol at FYERS; None if the
+    order book can't be read. Read only."""
+    try:
+        book = client._fyers_model.orderbook()
+        if not isinstance(book, dict) or book.get("s") != "ok":
+            return None
+        rows = book.get("orderBook") or []
+        return sum(1 for o in rows if o.get("symbol") == symbol
+                   and o.get("status") in ORDER_LIVE
+                   and int(o.get("filledQty") or 0) < int(o.get("qty") or 0))
+    except Exception as exc:
+        logger.warning("Order book unreadable (orders in %s): %s", symbol, exc)
+        return None
+
+
 def working_stops_in(client, symbol: str) -> list[StopRow] | None:
     """Every working stop order (SL-M or stop-limit) the order book shows in this symbol,
     ours or not; None if it can't be read. Read only."""
@@ -1979,18 +2151,20 @@ def traded_quantities(client, order_ids) -> dict[str, int] | None:
         return None
 
 
-def stop_protects(row: StopRow, trigger: float, quantity: int, side: int) -> tuple[bool, str]:
+def stop_protects(row: StopRow, trigger: float, quantity: int, side: int,
+                  tolerance: float = 0.005) -> tuple[bool, str]:
     """Is this order a working stop-loss that does its job? Yes if FYERS shows SL-M, or
     a stop-limit with the same trigger and quantity whose limit is on the protective
     side (a sell: limit at or below the trigger; a buy: at or above). ``side`` is the
-    stop order's own side (-1 sell, 1 buy)."""
+    stop order's own side (-1 sell, 1 buy). ``tolerance``: how far the trigger FYERS shows
+    may be from ``trigger`` (tick rounding)."""
     if not row.working:
         return False, f"FYERS shows it not working (status {row.status}, filled {row.filled})"
     if row.side != side:
         return False, f"FYERS shows side {row.side}, not {side}"
     if row.quantity != quantity:
         return False, f"FYERS shows quantity {row.quantity}, not {quantity}"
-    if abs(row.trigger - trigger) >= 0.005:
+    if abs(row.trigger - trigger) >= tolerance:
         return False, f"FYERS shows trigger {row.trigger:g}, not {trigger:g}"
     if row.type == SL_MARKET:
         return True, "SL-M"

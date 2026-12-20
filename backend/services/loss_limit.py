@@ -115,6 +115,9 @@ async def check_loss_limits() -> None:
             await send_critical_alert(
                 f"loss-limit:{account_id}:{mode}",
                 f"Loss limit check failed for account {account_id} ({mode}): {exc}")
+    # A symbol hold outlives its day: accounts with no position today are looked after too.
+    from backend.services.stop_watchdog import sweep_holds
+    await sweep_holds(clients, {a for a, mode in todo if mode == LIVE})
 
 
 async def _check(account_id: str, mode: str, manager) -> None:

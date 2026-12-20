@@ -21,7 +21,7 @@ from backend.services import orders
 from backend.services.account_auth_manager import get_account_auth_manager
 from backend.services.order_recovery import (
     broker_positions, fyers_snapshot, live_stop_ids, log_decision, no_stop_text,
-    resolve_by_user, unprotected_positions, manual_stops, never_arrived_problems,
+    resolve_by_user, unprotected_positions, held_symbols, hold_release_snapshot, manual_stops, never_arrived_problems,
     wait_left_seconds,
     LOST_ORDER_WARNING, lost_order_phrase,
 )
@@ -77,8 +77,9 @@ async def list_unprotected(username: str = Depends(get_current_user)):
     return {"positions": [
         {**p, "warning": no_stop_text(p["symbol"], p["unresolved_order"],
                                       p.get("uncovered_quantity"), p.get("stop_too_large", False),
-                                      p.get("reversed", False))}
-        for p in await unprotected_positions()]}
+                                      p.get("reversed", False), p.get("not_protecting"))}
+        for p in await unprotected_positions()],
+        "holds": await held_symbols()}
 
 
 @router.get("/{tag}/fyers")
@@ -152,6 +153,63 @@ def _plan(position: Position, client, sized_from_fyers: bool = False) -> dict:
         problem = (f"FYERS has {abs(net)}, our records {position.quantity}: "
                    f"fix it in FYERS first")
     return {"fyers_quantity": net, "quantity": abs(net) if net else 0, "problem": problem}
+
+
+class ReleaseHoldRequest(BaseModel):
+    account_id: str
+    symbol: str
+    confirm: str
+
+
+async def _hold_for_release(account_id: str, symbol: str) -> dict:
+    """The hold (in the database, or only in the order journal) as a dict; 404 if none."""
+    for h in await held_symbols():
+        if h["account_id"] == account_id and h["symbol"] == symbol:
+            return h
+    raise HTTPException(status_code=404, detail="That symbol is not on hold")
+
+
+@router.get("/holds/release")
+async def hold_release_preview(account_id: str, symbol: str,
+                               username: str = Depends(require_admin)):
+    """Step 1 of releasing a symbol hold: the hold, and what FYERS shows for the symbol
+    (positions, order book, holdings), read now. Information; step 2 re-reads it."""
+    hold = await _hold_for_release(account_id, symbol)
+    shown = hold_release_snapshot(_client(account_id), symbol)
+    return {"hold": hold, "fyers": shown, "problem": shown["problem"],
+            "confirm": f"RELEASE HOLD {short(symbol)}"}
+
+
+@router.post("/holds/release")
+async def hold_release(body: ReleaseHoldRequest, username: str = Depends(require_admin)):
+    """Step 2: release the hold. Refused unless FYERS positively shows no position and no
+    working order in the symbol. Never sends an order: it lifts the block, nothing more."""
+    from backend.api.routes.paper_trading import _position_lock
+    if body.confirm != f"RELEASE HOLD {short(body.symbol)}":
+        raise HTTPException(status_code=400,
+                            detail=f"Requires confirm='RELEASE HOLD {short(body.symbol)}'")
+    async with _position_lock:
+        hold = await _hold_for_release(body.account_id, body.symbol)
+        shown = hold_release_snapshot(_client(body.account_id), body.symbol)      # read again
+        if shown["problem"]:
+            raise HTTPException(status_code=409, detail=(
+                f"Not released: {shown['problem']}. A hold is lifted only when FYERS shows no "
+                f"position and no working order in {short(body.symbol)}"))
+        try:
+            await orders.release_hold_by_user(body.account_id, body.symbol)
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=(
+                f"Not released: the order journal can't be written ({exc})"))
+        async with get_async_session() as session:
+            await log_decision(session, "RELEASE_HOLD", f"release {hold['state']} hold",
+                               username, shown, account_id=body.account_id,
+                               symbol=body.symbol,
+                               detail={"state": hold["state"], "why": hold["why"],
+                                       "journal_only": hold["journal_only"]})
+            await session.commit()
+    logger.warning("Hold on %s (account %s) released by %s", body.symbol, body.account_id,
+                   username)
+    return {"released": True}
 
 
 @router.get("/positions/{position_id}/manual")
