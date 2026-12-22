@@ -1001,7 +1001,10 @@ class TestTheLiveTestOrder:
 
     async def test_a_row_without_a_quantity_is_not_flat(self, world, monkeypatch):
         broker = StopLimitBroker()
-        broker.positions = lambda: {"s": "ok", "netPositions": [{"symbol": SYMBOL}]}
+        real = broker.positions         # (the row is damaged only once something is sold)
+        broker.positions = lambda: (
+            {"s": "ok", "netPositions": [{"symbol": SYMBOL}]}
+            if any(o["side"] < 0 and o["filledQty"] for o in broker.orders) else real())
         result = await self._run(monkeypatch, broker)
         flat = self.step(result, "FYERS shows it flat")
         assert not flat["ok"] and "no quantity" in flat["message"]
@@ -1284,11 +1287,10 @@ class TestEveryWorkingStopInTheOrderBook:
         extra = put_stop(broker, SYMBOL, side=-1, qty=10, trigger=97.0)
         broker.place_order({"symbol": SYMBOL, "qty": 10, "side": -1, "type": 2, "stopPrice": 0,
                             "orderTag": "SA" + "cd" * 12})         # the position is sold
-        broker.net[SYMBOL] = 10                  # (and the positions still lag, showing it)
         sent = len(broker.sent)
         await self.cycle(client)
         assert extra["status"] == 1
-        assert any("fully exited" in a and "CANCELLED (confirmed)" in a for a in watch)
+        assert any("nothing to protect" in a and "CANCELLED (confirmed)" in a for a in watch)
         assert len(broker.sent) == sent
         assert any(line.startswith("HOLD ") and f" {SYMBOL} NO_STOP " in line
                    for line in orders._journal_file().read_text().splitlines())
@@ -1302,7 +1304,7 @@ class TestEveryWorkingStopInTheOrderBook:
         stray = put_stop(broker, STRAY, side=-1)
         await self.cycle(client)
         assert stray["status"] == 1
-        assert any("no filled entry" in a for a in watch)
+        assert any("nothing to protect" in a for a in watch)
 
     async def test_an_unreadable_trade_book_keeps_the_stop_and_alerts(
             self, world, watch, monkeypatch):
@@ -1311,7 +1313,7 @@ class TestEveryWorkingStopInTheOrderBook:
         broker.tradebook = lambda data=None: {"s": "error", "message": "down"}
         await self.cycle(client, 2)
         assert stray["status"] == 6 and await orders.get_hold(ACCOUNT_ID, STRAY) is None
-        assert any("trade book can't be read" in a and "NOT cancelled" in a for a in watch)
+        assert any("can't be confirmed" in a for a in watch)         # one stop of ours: kept
 
     async def test_a_position_carried_in_with_no_trade_today_keeps_its_stop(
             self, world, watch, monkeypatch):
@@ -1388,11 +1390,13 @@ class TestEveryWorkingStopInTheOrderBook:
         assert stray["status"] == 6 and await orders.get_hold(ACCOUNT_ID, STRAY) is None
         assert any("order book can't be read" in a for a in watch)
 
-    async def test_unreadable_positions_do_not_stop_the_trade_book_judging(
+    async def test_a_stray_needs_the_positions_to_be_readable_too(
             self, world, watch, monkeypatch):
+        """No position shown is proof only if FYERS' positions are read and show none."""
         broker, client = await opened(monkeypatch)
         kept = broker.stop()                                             # a filled entry
         stray = put_stop(broker, STRAY, side=-1)                         # none
         broker.positions_up = False
-        await self.cycle(client)
-        assert kept["status"] == 6 and stray["status"] == 1
+        await self.cycle(client, 2)
+        assert kept["status"] == 6 and stray["status"] == 6
+        assert any("can't be confirmed" in a for a in watch)

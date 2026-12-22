@@ -2090,8 +2090,38 @@ async def send(
 async def send_stop(client, account_id, payload: dict, **kwargs) -> OrderResponse:
     """How every path places a stop-loss: `send`, refused (status NO_ROOM) unless FYERS'
     trade book and order book show room for it beside the stops already working. A guard
-    test fails if other code sends a STOP_LOSS through `send` itself."""
-    return await send(client, account_id, payload, STOP_LOSS, check_room=True, **kwargs)
+    test fails if other code sends a STOP_LOSS through `send` itself.
+
+    The check and the send happen under the symbol's stop lock, which is kept until FYERS'
+    order book shows the new stop (so the next caller counts it): two callers can't both pass
+    the room check. If the stop does not show in time, it is alerted and the lock released."""
+    symbol = payload["symbol"]
+    try:
+        async with stop_lock(account_id, symbol):
+            resp = await send(client, account_id, payload, STOP_LOSS, check_room=True, **kwargs)
+            if resp.success and resp.order_id:
+                for attempt in range(_VISIBLE_POLLS):
+                    if isinstance(order_by_id(client, resp.order_id), dict):
+                        break
+                    if attempt < _VISIBLE_POLLS - 1:
+                        await asyncio.sleep(_VISIBLE_PAUSE)
+                else:
+                    await send_critical_alert(
+                        f"stop-not-shown:{account_id}:{symbol}",
+                        f"{symbol} (account {account_id}): the stop-loss {resp.order_id} was "
+                        f"accepted but FYERS' order book does not show it yet. Check FYERS "
+                        f"before another stop is placed.")
+            return resp
+    except StopLockBusy as exc:
+        await withdraw(kwargs.get("tag"))
+        await send_critical_alert(
+            f"order-not-sent:{account_id}:{symbol}:{STOP_LOSS}",
+            f"stop_loss order for {symbol} (account {account_id}) NOT sent: {exc}.")
+        return OrderResponse(status=NO_ROOM, message=f"not sent: {exc}")
+
+
+_VISIBLE_POLLS = 6
+_VISIBLE_PAUSE = 0.5
 
 
 # --- The other order calls: cancel, and moving a stop-loss ---------------------
@@ -2308,23 +2338,107 @@ def traded_net_by_symbol(client) -> dict[str, int] | None:
         return None
 
 
-def held_from_fyers(client, symbol: str) -> int | None:
-    """Signed shares held, as FYERS' trade book shows today's fills (it updates before the
-    positions do). A symbol it shows no trade for is a position carried in, or none: the
-    positions say. None if that can't be told. Read only."""
-    traded = traded_net_by_symbol(client)
-    if traded is None:
-        return None
-    if symbol in traded:
+def judged_held(positions: dict[str, int] | None, traded: dict[str, int] | None,
+                symbol: str) -> int | None:
+    """Signed shares held. FYERS' positions row for the symbol, when it can be read and has
+    one: it includes a position carried in, which today's trades don't. Only when the row is
+    missing (a position just opened may not show yet) the trade book's net for today. Both
+    readable and neither showing the symbol: none held. None: can't be told."""
+    if positions is not None and symbol in positions:
+        return positions[symbol]
+    if traded is not None and symbol in traded:
         return traded[symbol]
+    if positions is not None and traded is not None:
+        return 0
+    return None
+
+
+def held_from_fyers(client, symbol: str) -> int | None:
+    """Signed shares held by `judged_held`, read now. Read only."""
     from backend.services.order_recovery import broker_positions
-    positions = broker_positions(client)
-    return None if positions is None else positions.get(symbol, 0)
+    return judged_held(broker_positions(client), traded_net_by_symbol(client), symbol)
 
 
 # send's and modify_stop's refusal of a stop-loss that FYERS does not show room for.
 # Not a rejection by FYERS: nothing was sent.
 NO_ROOM = "no_room"
+
+
+# One stop-loss decision at a time per account and symbol: the room check, the send (or the
+# change) and the wait for FYERS to show it. Without that, two callers can both see the same
+# free room before either stop appears in the order book. A Postgres advisory lock covers
+# several processes; this process's own lock covers the case that the database can't be
+# reached. Taken after `_position_lock` where both are needed, never before it.
+STOP_LOCK_WAIT_SECONDS = 15.0
+_STOP_LOCK_SPACE = 61017            # the first key of the advisory lock's pair
+_stop_locks: dict[tuple, asyncio.Lock] = {}
+_stop_locks_held: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
+    "stop_locks_held", default=frozenset())
+
+
+class StopLockBusy(Exception):
+    """Another stop-loss decision for this symbol did not finish in time."""
+
+
+@asynccontextmanager
+async def _advisory_lock(key: tuple[str, str]):
+    """A Postgres transaction-level advisory lock for the key, held while its session is
+    open. The database not being reachable is logged and goes on without it."""
+    from contextlib import AsyncExitStack
+    stack = AsyncExitStack()
+    locked = False
+    try:
+        session = await stack.enter_async_context(get_async_session())
+        deadline = clock.monotonic() + STOP_LOCK_WAIT_SECONDS
+        while not (await session.execute(
+                text("SELECT pg_try_advisory_xact_lock(:space, hashtext(:key))"),
+                {"space": _STOP_LOCK_SPACE, "key": "|".join(key)})).scalar():
+            if clock.monotonic() >= deadline:
+                await stack.aclose()
+                raise StopLockBusy(f"another stop-loss change for {key[1]} did not finish "
+                                   f"in {STOP_LOCK_WAIT_SECONDS:.0f}s")
+            await asyncio.sleep(0.1)
+        locked = True
+    except StopLockBusy:
+        raise
+    except Exception as exc:
+        logger.error("Stop-loss lock for %s: the database can't be reached (%s); using "
+                     "this process's lock alone", key[1], exc)
+        try:
+            await stack.aclose()
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        if locked:
+            await stack.aclose()
+
+
+@asynccontextmanager
+async def stop_lock(account_id, symbol: str):
+    """Hold the stop-loss lock for this account and symbol. Re-entrant for the task that
+    already holds it (a replacement placed from inside a cancel)."""
+    key = (str(account_id), symbol)
+    if key in _stop_locks_held.get():
+        yield
+        return
+    # (A lock belongs to one event loop; tests and restarts make new ones.)
+    lock = _stop_locks.setdefault((id(asyncio.get_running_loop()), *key), asyncio.Lock())
+    try:
+        await asyncio.wait_for(lock.acquire(), STOP_LOCK_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        raise StopLockBusy(f"another stop-loss change for {symbol} did not finish in "
+                           f"{STOP_LOCK_WAIT_SECONDS:.0f}s") from None
+    try:
+        async with _advisory_lock(key):
+            token = _stop_locks_held.set(_stop_locks_held.get() | {key})
+            try:
+                yield
+            finally:
+                _stop_locks_held.reset(token)
+    finally:
+        lock.release()
 
 
 def stop_room(client, symbol: str, side: int, quantity: int) -> str | None:
@@ -2512,29 +2626,34 @@ async def modify_stop(client, account_id, order_id, stop_price: float) -> StopCh
     if floor is None or not tighter(intent, stop_price, floor):
         return refuse(f"{stop_price:.2f} would not be tighter than {floor}", synced)
 
-    why = stop_room(client, intent.symbol, int((intent.payload or {}).get("side") or 0), 0)
-    if why is not None:
-        await send_critical_alert(
-            f"stop-not-moved:{account_id}:{intent.symbol}",
-            f"{intent.symbol} (account {account_id}): its stop-loss {order_id} was NOT "
-            f"changed: {why}. Check FYERS.")
-        return refuse(why, synced)
+    try:
+        # The room check and the change under the symbol's stop lock (see send_stop).
+        async with stop_lock(account_id, intent.symbol):
+            why = stop_room(client, intent.symbol, int((intent.payload or {}).get("side") or 0), 0)
+            if why is not None:
+                await send_critical_alert(
+                    f"stop-not-moved:{account_id}:{intent.symbol}",
+                    f"{intent.symbol} (account {account_id}): its stop-loss {order_id} was NOT "
+                    f"changed: {why}. Check FYERS.")
+                return refuse(why, synced)
 
-    try:
-        await store.trigger_sending(intent.tag, stop_price)     # tighter than all before
-        _journal_call(_MODIFY, order_id, f"{stop_price:.4f}")
-    except Exception as exc:
-        return refuse(f"it can't be recorded first ({exc})", synced)
-    logger.info("Moving stop-loss %s (%s) to %.2f", order_id, intent.symbol, stop_price)
-    gate = _gate_open()
-    try:
-        resp = await client.modify_order(
-            {"id": str(order_id), "type": 3, "stopPrice": stop_price})
-    except Exception as exc:
-        resp = OrderResponse(order_id=str(order_id), status="unknown", message=str(exc),
-                             unknown=True)
-    finally:
-        _gate_close(gate)
+            try:
+                await store.trigger_sending(intent.tag, stop_price)     # tighter than all before
+                _journal_call(_MODIFY, order_id, f"{stop_price:.4f}")
+            except Exception as exc:
+                return refuse(f"it can't be recorded first ({exc})", synced)
+            logger.info("Moving stop-loss %s (%s) to %.2f", order_id, intent.symbol, stop_price)
+            gate = _gate_open()
+            try:
+                resp = await client.modify_order(
+                    {"id": str(order_id), "type": 3, "stopPrice": stop_price})
+            except Exception as exc:
+                resp = OrderResponse(order_id=str(order_id), status="unknown", message=str(exc),
+                                     unknown=True)
+            finally:
+                _gate_close(gate)
+    except StopLockBusy as exc:
+        return refuse(str(exc), synced)
     if is_unknown(resp):
         logger.error("Stop-loss %s (%s): no answer to the change to %.2f; nothing more is "
                      "sent until FYERS shows its trigger", order_id, intent.symbol, stop_price)
