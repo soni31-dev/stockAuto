@@ -66,35 +66,37 @@ one client method above.
 | Entry | Path | → | Tests |
 |---|---|---|---|
 | Scan (each candle) `_execute_paper_scan` `paper_trading.py:1726` | → `_place_trade` → `_place_live` `:1652` (preflight: master switch, kill switch, …) → `execute_live_trade` `live_executor.py:151` | `send(ENTRY)` | 1 · `test_order_paths_e2e::test_a_live_day_sends_everything_through_orders`; 120 more call `execute_live_trade` directly (`test_live_trading_path`, `test_order_safety`) |
-| | … → `execute_live_trade` → `protect_entry` `:215` | `send(STOP_LOSS)` | 1 (live day) + 100 direct |
+| | … → `execute_live_trade` → `protect_entry` `:272` | `send_stop` | 1 (live day) + 100 direct |
+| | … → `protect_entry` → `_cancel_the_rest` (stop refused, entry only partly filled: cancel the remainder, ONE stop for the filled quantity; cancel not shown ended: hold + alert, no stop) | `cancel` via `cancel_and_confirm`, then `send_stop` | `test_stop_room::TestAnEntryStillFillingAtStopTime` |
 | | … → `protect_entry` → `_emergency_exit` `:117` (stop refused) | `send(CLOSE)` | 6 direct · `test_live_trading_path::test_sl_rejected_triggers_emergency_exit` |
 | | → `_close_live_position` `:1052` → `_close_live` `:1082` (stop hit, 2R target, partial) | `send(CLOSE)` | 3 · `test_order_paths_e2e::test_the_live_scan_manages_a_position_through_orders[stop hit / 2R / partial]` |
 | | … → `_close_live` → `clear_standing_exit` (its stop first) | `cancel` | 3 (same) |
-| | … → `_finish_partial_exit` → `_replace_protective_sl` `:1418` (stop for the rest) | `send(STOP_LOSS)` | 1 (same, partial) |
+| | … → `_finish_partial_exit` → `_replace_protective_sl` `:1418` (stop for the rest) | `send_stop` | 1 (same, partial) |
 | | → `_trail_live_stop` `:1028` | `modify_stop` | 1 · `…[trailing]`; 5 direct · `test_order_paths::TestTrailingStop` |
 | Square-off 15:20 `_execute_auto_squareoff` `:2807` | → `close_live_positions` `:639` → `_close_live_position` → `_close_live` | `send(CLOSE)` | 5 · live day; `test_order_safety::test_loss_quote_and_1520_closes_racing_leave_one_working_order`; `test_order_safety::test_square_off_at_1520` |
 | | … → `clear_standing_exit` | `cancel` | 5 (same) |
 | Safety monitor (20 s) `check_loss_limits` `loss_limit.py:96` | → `_check` → `close_live_positions` (via alias `close = …` `:122`) → … → `_close_live` | `send(CLOSE)` | 12 · `test_quote_outage::test_configurable`, `test_default_is_half[10-True]`, `test_loss_limit` |
 | (loss limit, whole-feed outage) | … → `clear_standing_exit` | `cancel` | 12 |
 | (quote outage, one stock) | → `_check` → `_drop_symbol` → `close_live_positions` → … → `_close_live` | `send(CLOSE)` | 8 · `test_quote_outage::test_default_is_half[1-False]` |
-| | … → `_replace_protective_sl` (close failed: stop back) | `send(STOP_LOSS)` | 3 · `test_quote_outage::test_keeps_its_stop_loss_and_alerts` |
+| | … → `_replace_protective_sl` (close failed: stop back) | `send_stop` | 3 · `test_quote_outage::test_keeps_its_stop_loss_and_alerts` |
 | | … → `clear_standing_exit` | `cancel` | 8 |
-| (order recovery, every 20 s) | → `resolve_orders` `order_recovery.py:82` → `_resolve_entry` → `protect_entry` | `send(STOP_LOSS)` | 1 · `test_order_paths_e2e::test_the_20_second_monitor_recovers_through_orders`; 5 via `resolve_orders` directly |
+| (order recovery, every 20 s) | → `resolve_orders` `order_recovery.py:82` → `_resolve_entry` → `protect_entry` | `send_stop` | 1 · `test_order_paths_e2e::test_the_20_second_monitor_recovers_through_orders`; 5 via `resolve_orders` directly |
 | | → `resolve_orders` → `_resolve_exit` → `_cancel_leftover_stop` | `cancel` | 2 · `test_order_safety::test_leftover_stop_is_kept_unless_the_position_is_known_to_be_closed` |
 | | → `resolve_orders` → `_resolve_exit` → `settle_exit` (two exit orders) | `cancel` | 1 · `test_order_safety::test_restart_after_close_ack_recovers_working_close_before_retry` |
-| | → `resolve_orders` → `_resolve_exit` → `_restore_stop` → `_replace_protective_sl` | `send(STOP_LOSS)` | 1 · `test_order_safety::test_unknown_then_found` |
+| | → `resolve_orders` → `_resolve_exit` → `_restore_stop` → `_replace_protective_sl` | `send_stop` | 1 · `test_order_safety::test_unknown_then_found` |
 | | → `resolve_orders` → `_resolve_exit` → `_close_live_position` → `clear_standing_exit` | `cancel` | 2 · `test_order_safety::test_close_that_turns_up_late[filled]` |
 | | → `resolve_orders` → `_watch_quarantined` → `_close_live_position` (records a close FYERS shows filled; sends nothing new) | — | `test_review6::TestResolveDecidesNothingItself::test_late_close_after_resolve` |
 
 | Safety monitor (20 s), live accounts · `stop_watchdog.check_stops` | → `_check` → `check_stops` → a limit gone through (stop-limit) → `close_live_positions` → … → `_close_live` | `send(CLOSE)`, `cancel` | `test_stop_limit::TestTheSafetyMonitor` |
-| | → `check_stops` → `_cancel_oversized` (a working stop larger than the position FYERS shows held, seen in two cycles; or on the wrong side of it, at once, also when FYERS' positions have no row for it) and `_sweep_strays` (every working stop in the order book that no open position of ours owns: a tagged one with no filled entry, or whose position the trade book shows exited, or that adds to a position: at once; a stop the user placed by hand is alert only) → `orders.cancel_and_confirm` → `cancel`. Cancels are never held back by a symbol hold or the kill switch (they cannot open a position); the hold is written (database + journal `HOLD`) first | `cancel` | `test_stop_limit::TestAnOversizedStopIsCancelled`, `TestTheStopMustBeTheOneWeExpect`, `TestEveryWorkingStopInTheOrderBook` |
+| | → `check_stops` → `_cancel_oversized` for a wrong-side stop (at once) and `_sweep_stops` (all working stops of a symbol against the trade book's net: ours that don't fit, would add or protect nothing; the user's are alert only) → `orders.cancel_and_confirm` → `cancel`. Cancels are never held back by a symbol hold or the kill switch (they cannot open a position); the hold is written (database + journal `HOLD`) first | `cancel` | `test_stop_limit::TestAnOversizedStopIsCancelled`, `TestTheStopMustBeTheOneWeExpect`, `TestEveryWorkingStopInTheOrderBook`, `test_stop_room::TestTheSweepNeverLeavesMoreStopThanShares` |
+| | → `_sweep_stops` → `_cancel_oversized` → `_place_again` (only after FYERS shows the position's own oversized stop CANCELLED and the trade book shows shares held) | `send_stop` | `test_stop_room::TestOneNewStopAfterAnOversizedOne` |
 | | → `check_stops` / `sweep_holds` → `_settle_holds` → `release_hold` (FYERS shows the hold settled: journal `RELEASE` + database delete) | **none** | `test_stop_limit::TestAHoldFromAnEarlierDay`, `test_hold_journal` |
 
 ### Startup (`main.py` lifespan → `CrashRecoveryManager.run_startup_recovery`)
 
 | Path | → | Tests |
 |---|---|---|
-| → `resolve_orders` → `_resolve_entry` → `protect_entry` | `send(STOP_LOSS)` | 2 · `test_order_safety::test_after_the_entry_was_sent[entry-after]` |
+| → `resolve_orders` → `_resolve_entry` → `protect_entry` | `send_stop` | 2 · `test_order_safety::test_after_the_entry_was_sent[entry-after]` |
 | → `resolve_orders` → `_resolve_exit` → … → `clear_standing_exit` | `cancel` | 1 · `test_order_safety::test_mid_close` |
 | → `_reconcile` → `close_orphan` `order_recovery.py:557` → `_close_orphan` (crash_recovery `:180`) | `cancel` (its stop) | 1 · `test_order_safety::test_orphans_own_stop_is_cancelled_first` |
 | | `send(CLOSE)` | 3 · `test_order_safety::test_ordinary_orphan_is_still_closed`, `test_crash_recovery::test_reconcile_detects_orphans` |
@@ -104,8 +106,8 @@ one client method above.
 | Route | Path | → | Tests |
 |---|---|---|---|
 | `POST /orders/positions/{id}/close` (admin, typed phrase) | `manual_close` → `_manual` `orders.py:166` → `_close_live_position` → `_close_live` | `send(CLOSE)`, `cancel` | 1 · `test_review6::TestManualClose::test_needs_admin_the_phrase_and_fyers_unchanged`; refusals: `test_still_one_close_at_a_time`, `test_refused_if_fyers_now_shows_the_did_not_fill_close` |
-| `POST /orders/positions/{id}/stop` (admin, typed phrase) | `manual_stop` → `_manual` → `_replace_protective_sl` | `send(STOP_LOSS)` | 4 · `test_order_safety::test_close_that_never_arrived_is_neither_sent_again_nor_given_a_stop` |
-| `POST /orders/live-test` (admin, typed phrase) | `live_test_order` `orders.py:250` → `live_test_order.run` → `_cycle` `live_test_order.py:122` | `send(ENTRY)`, `send(STOP_LOSS)`, `cancel`, `send(CLOSE)` | `test_review6::TestLiveTestOrder::test_the_whole_cycle`, `test_a_failed_stop_leaves_a_managed_position_flagged`; `test_order_paths_e2e::test_test_order_whose_buy_never_fills_is_cancelled_through_orders` |
+| `POST /orders/positions/{id}/stop` (admin, typed phrase) | `manual_stop` → `_manual` → `_replace_protective_sl` | `send_stop` | 4 · `test_order_safety::test_close_that_never_arrived_is_neither_sent_again_nor_given_a_stop` |
+| `POST /orders/live-test` (admin, typed phrase) | `live_test_order` `orders.py:250` → `live_test_order.run` → `_cycle` `live_test_order.py:122` | `send(ENTRY)`, `send_stop`, `cancel`, `send(CLOSE)` | `test_review6::TestLiveTestOrder::test_the_whole_cycle`, `test_a_failed_stop_leaves_a_managed_position_flagged`; `test_order_paths_e2e::test_test_order_whose_buy_never_fills_is_cancelled_through_orders` |
 | `POST /accounts/{id}/trading/kill` (Accounts page; closes that account) | `kill_account_trading` `accounts.py:359` → `close_live_positions` → … → `_close_live` | `send(CLOSE)`, `cancel` | 1 · `test_order_paths_e2e::test_accounts_page_kill_closes_that_account_through_orders` |
 | | → `sweep_account` `order_recovery.py:625` → `close_orphan` → `_close_orphan` | `send(CLOSE)` | 1 (same) + `test_order_safety::TestKillSwitchSweep::test_closes_what_is_not_ours_once` |
 | `POST /orders/holds/release` (admin, typed phrase `RELEASE HOLD <SYMBOL>`; the preview is `GET /orders/holds/release`) | `hold_release` → `hold_release_snapshot` (FYERS positions, order book, holdings: reads) → refused unless FYERS shows no position and no working order → `release_hold` (journal `RELEASE_PENDING`, then the database row, then `RELEASE_CONFIRMED`; the hold counts as held until the CONFIRMED) → `order_decisions` audit row | **none**: it lifts a block, sends nothing | `test_stop_limit::TestTheAdminReleaseOfAHold` |
@@ -175,7 +177,14 @@ then cancelled: only the rest is closed.
 `_close_live` `paper_trading.py:1294` (`_replace_protective_sl(...,
 quantity=)`), `restore_stop_after_rejection` `order_recovery.py:330` (live
 test `live_test_order.py:174`, orphan close `order_recovery.py:694`), all
-through `orders.send`. A lost answer gets no stop.
+through `orders.send_stop`. A lost answer gets no stop.
+
+**Rule 4: stops never exceed what is held** (REVIEW_16). Every stop-loss is
+placed through `orders.send_stop` (`send` with the room check) and changed only
+by `orders.modify_stop`: working exit-side stops plus it must fit inside the
+trade book's net for the symbol, else `no_room` (alert, log, nothing sent). A
+guard test fails if a stop-loss goes through `send` itself. Tests:
+`tests/test_stop_room.py`.
 
 **Rule 3: stops only tighten,** in `orders.modify_stop` `:1402`: each
 attempt is saved (`trigger_attempted`, `trigger_unknown`, migration 056) and
@@ -195,7 +204,7 @@ FYERS id and isn't in FYERS' books, so Rule 1 can't confirm it gone. `_manual`
 read shows the whole position held and no working order of any kind in the
 symbol; (4) the second typed confirmation (`BOTH COULD FILL <SYMBOL>`, warning
 "If the lost order turns up later, both could fill."); (5) the stop-loss goes
-for exactly the held quantity, through `orders.send`. Else 409 with the reason.
+for exactly the held quantity, through `orders.send_stop`. Else 409 with the reason.
 The order then stops holding the close slot but is watched for good
 (`order_intents.lost_watch`, migration 057): `_watch_lost` raises a CRITICAL
 alert if it ever appears, and cancels the new stop through `cancel_and_confirm`

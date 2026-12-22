@@ -20,7 +20,7 @@ Failure modes handled:
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -148,6 +148,63 @@ async def _emergency_exit(
         f"did not go through ({why}). Will keep trying; check FYERS now.")
 
 
+def _other_stops(fyers_client, symbol: str, side: int) -> bool:
+    """Does FYERS show a stop-loss working on the exit side?"""
+    return any(r.side == side for r in orders.working_stops_in(fyers_client, symbol) or [])
+
+
+def _still_filling(fyers_client, entry_tag: str) -> bool:
+    """Does FYERS show the entry order itself still working (not yet completely filled)?"""
+    found = orders.find(fyers_client, entry_tag)
+    return isinstance(found, dict) and found["status"] in orders.ORDER_LIVE
+
+
+async def _cancel_the_rest(fyers_client, request: LiveTradeRequest, entry_tag: str,
+                           entry_order_id: str):
+    """The entry is only partly filled, so a stop for all of it is refused. Cancel the
+    unfilled remainder, and place ONE stop for what FYERS shows filled.
+
+    Returns ``(request for the filled quantity, the stop's response)``, or a failed
+    LiveExecutionResult when no stop is placed: nothing filled (nothing is held), or FYERS
+    did not positively show the entry ended (held, CRITICAL alert, recovery and the user
+    settle it)."""
+    where = f"{request.symbol} (account {request.account_id})"
+    ended = await orders.cancel_and_confirm(
+        fyers_client, request.account_id, entry_order_id,
+        "entry only partly filled; no stop-loss fits yet", quantity=request.quantity)
+    if ended is None:
+        try:
+            await orders.store.cancel_unconfirmed(request.account_id, entry_order_id, True)
+        except Exception as exc:
+            logger.error("Could not mark %s's cancel unconfirmed: %s", entry_order_id, exc)
+        held = orders.held_from_fyers(fyers_client, request.symbol)
+        await orders.set_hold(
+            request.account_id, request.symbol, orders.OVERSIZED,
+            f"its entry {entry_order_id} is only partly filled and FYERS does not show the "
+            f"rest cancelled", stop_order_id=entry_order_id, held_quantity=abs(held or 0))
+        await send_critical_alert(
+            f"entry-partial:{request.account_id}:{request.symbol}",
+            f"{where}: the entry is only partly filled and FYERS does not show the rest "
+            f"cancelled, so it has NO STOP-LOSS and may still fill. It is held; nothing more "
+            f"is sent. Check FYERS now.")
+        return _failed("ENTRY_CANCEL_UNCLEAR", "its cancel is not confirmed", entry_order_id)
+    filled = int(ended["filled"] or 0)
+    if filled <= 0:
+        logger.warning("Entry for %s cancelled with nothing filled: no stop-loss needed",
+                       request.symbol)
+        return _failed("ENTRY_CANCELLED", "cancelled before any fill", entry_order_id)
+    side = FYERS_SIDE_BUY if request.direction.upper() == "LONG" else FYERS_SIDE_SELL
+    entry = replace(request, quantity=filled)
+    payload = _build_sl_order(entry)
+    await orders.wait_until_held(fyers_client, request.symbol, side, filled)
+    await send_critical_alert(
+        f"entry-partial-cancelled:{request.account_id}:{request.symbol}",
+        f"{where}: the entry filled {filled} of {request.quantity}. The rest is cancelled "
+        f"(confirmed by FYERS) and one stop-loss for {filled} is being placed.")
+    return entry, await orders.send_stop(
+        fyers_client, request.account_id, payload, parent=entry_tag)
+
+
 async def execute_live_trade(
     fyers_client: Any,
     request: LiveTradeRequest,
@@ -242,15 +299,34 @@ async def protect_entry(
             except Exception as exc:
                 return _failed("NOT_SAVED", str(exc), entry_order_id)
         try:
-            sl_resp = await orders.send(
-                fyers_client, request.account_id, sl_payload, orders.STOP_LOSS,
+            await orders.wait_until_held(
+                fyers_client, request.symbol, -sl_payload["side"], sl_payload["qty"])
+            sl_resp = await orders.send_stop(
+                fyers_client, request.account_id, sl_payload,
                 tag=sl_tag, prepared=True)
+
+            if sl_resp.status == orders.NO_ROOM and _still_filling(fyers_client, entry_tag):
+                # Not all of it is filled: cancel the rest, protect what is held.
+                outcome = await _cancel_the_rest(
+                    fyers_client, request, entry_tag, entry_order_id)
+                if isinstance(outcome, LiveExecutionResult):
+                    return outcome
+                request, sl_resp = outcome
 
             if orders.is_unknown(sl_resp):
                 # It may be there. Exiting now could leave it behind to open the
                 # opposite side, so record the position; recovery attaches the
                 # stop-loss when it shows up.
                 logger.critical("SL for %s in an unknown state", request.symbol)
+            elif sl_resp.status == orders.NO_ROOM and _other_stops(
+                    fyers_client, request.symbol, sl_payload["side"]):
+                # A stop is already working: an exit beside it could sell twice. The
+                # position is recorded and the user is told.
+                await send_critical_alert(
+                    f"unprotected:{request.account_id}:{request.symbol}",
+                    f"{request.symbol} (account {request.account_id}): the entry's stop-loss "
+                    f"was not placed ({sl_resp.message}) and nothing was closed. Check FYERS "
+                    f"now.")
             elif not sl_resp.success or not sl_resp.order_id:
                 logger.critical(
                     "Live SL order REJECTED for %s after entry placed: %s — emergency-exiting",

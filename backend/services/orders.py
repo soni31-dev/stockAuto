@@ -565,6 +565,7 @@ def steps_to(old: str, new: str) -> list[str]:
 # FYERS order-book statuses.
 ORDER_LIVE = frozenset({4, 6})      # in transit, pending
 ORDER_DEAD = frozenset({1, 5, 7})   # cancelled, rejected, expired
+CANCELLED_AT_FYERS = 1
 ORDER_FILLED = 2
 
 # After a cancel: how often to look for FYERS showing the order ended (for up
@@ -1958,7 +1959,7 @@ def new_orders_blocked(account_id) -> str | None:
 async def send(
     client, account_id, payload: dict, purpose: str, *,
     tag: str | None = None, parent: str | None = None, request: dict | None = None,
-    prepared: bool = False,
+    prepared: bool = False, check_room: bool = False,
 ) -> OrderResponse:
     """Place one order: exactly one attempt, ever.
 
@@ -1999,6 +2000,15 @@ async def send(
     if why is not None:
         await withdraw(tag)
         return await refuse(why)
+
+    # A stop-loss (see send_stop): never more at FYERS than is held.
+    if check_room:
+        why = stop_room(client, symbol, int(payload["side"]), int(payload["qty"]))
+        if why is not None:
+            await withdraw(tag)
+            logger.warning("%s NOT sent: %s", what, why)
+            refused = await refuse(why)
+            return OrderResponse(status=NO_ROOM, message=refused.message)
 
     tag = tag or new_tag()
     _scope[tag] = (account_id, symbol)
@@ -2075,6 +2085,13 @@ async def send(
         await note(tag, REJECTED, response.order_id, response.message)
     return response
 
+
+
+async def send_stop(client, account_id, payload: dict, **kwargs) -> OrderResponse:
+    """How every path places a stop-loss: `send`, refused (status NO_ROOM) unless FYERS'
+    trade book and order book show room for it beside the stops already working. A guard
+    test fails if other code sends a STOP_LOSS through `send` itself."""
+    return await send(client, account_id, payload, STOP_LOSS, check_room=True, **kwargs)
 
 
 # --- The other order calls: cancel, and moving a stop-loss ---------------------
@@ -2291,6 +2308,56 @@ def traded_net_by_symbol(client) -> dict[str, int] | None:
         return None
 
 
+def held_from_fyers(client, symbol: str) -> int | None:
+    """Signed shares held, as FYERS' trade book shows today's fills (it updates before the
+    positions do). A symbol it shows no trade for is a position carried in, or none: the
+    positions say. None if that can't be told. Read only."""
+    traded = traded_net_by_symbol(client)
+    if traded is None:
+        return None
+    if symbol in traded:
+        return traded[symbol]
+    from backend.services.order_recovery import broker_positions
+    positions = broker_positions(client)
+    return None if positions is None else positions.get(symbol, 0)
+
+
+# send's and modify_stop's refusal of a stop-loss that FYERS does not show room for.
+# Not a rejection by FYERS: nothing was sent.
+NO_ROOM = "no_room"
+
+
+def stop_room(client, symbol: str, side: int, quantity: int) -> str | None:
+    """Why ``quantity`` more shares of stop-loss on ``side`` may not be put at FYERS:
+    with every working stop there on that side (ours or the user's) they must not exceed
+    what is held. None if they don't. ``quantity`` 0: the stops as they are (for a change)."""
+    held = held_from_fyers(client, symbol)
+    if held is None:
+        return ("what FYERS holds can't be read (its trade book, or its positions for a "
+                "carried position)")
+    stops = working_stops_in(client, symbol)
+    if stops is None:
+        return "FYERS' order book can't be read, so its working stops can't be counted"
+    existing = sum(r.quantity - r.filled for r in stops if r.side == side)
+    room = max(-side * held, 0)         # a sell stop needs shares held long
+    if existing + int(quantity) > room:
+        return (f"working stop-losses would cover {existing + int(quantity)} "
+                f"({existing} already at FYERS) but FYERS shows only {room} to protect")
+    return None
+
+
+async def wait_until_held(client, symbol: str, side: int, quantity: int,
+                          polls: int = 6, pause: float = 0.5) -> None:
+    """Give a market entry a moment to show in the trade book, before its stop-loss is
+    checked against it. ``side``: the entry's (1 bought, -1 sold)."""
+    for attempt in range(polls):
+        held = held_from_fyers(client, symbol)
+        if held is not None and held * side >= quantity:
+            return
+        if attempt < polls - 1:
+            await asyncio.sleep(pause)
+
+
 def stop_protects(row: StopRow, trigger: float, quantity: int, side: int,
                   tolerance: float = 0.005) -> tuple[bool, str]:
     """Is this order a working stop-loss that does its job? Yes if FYERS shows SL-M, or
@@ -2444,6 +2511,14 @@ async def modify_stop(client, account_id, order_id, stop_price: float) -> StopCh
             floor = p
     if floor is None or not tighter(intent, stop_price, floor):
         return refuse(f"{stop_price:.2f} would not be tighter than {floor}", synced)
+
+    why = stop_room(client, intent.symbol, int((intent.payload or {}).get("side") or 0), 0)
+    if why is not None:
+        await send_critical_alert(
+            f"stop-not-moved:{account_id}:{intent.symbol}",
+            f"{intent.symbol} (account {account_id}): its stop-loss {order_id} was NOT "
+            f"changed: {why}. Check FYERS.")
+        return refuse(why, synced)
 
     try:
         await store.trigger_sending(intent.tag, stop_price)     # tighter than all before

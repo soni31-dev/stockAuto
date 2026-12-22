@@ -37,6 +37,8 @@ def _client(close_ok=True, message="", ltp=101.0):
         "s": "ok", "netPositions": [{"symbol": "NSE:IDEA-EQ", "netQty": 4}]}
     c._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": [
         {"id": "X1", "status": 2, "filledQty": 4, "tradedPrice": ltp}]}
+    # No trade to count: the positions say what a stop-loss may cover.
+    c._fyers_model.tradebook.return_value = {"s": "ok", "tradeBook": []}
     return cancels_show_in_book(c)
 
 

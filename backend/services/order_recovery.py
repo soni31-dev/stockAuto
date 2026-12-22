@@ -497,7 +497,7 @@ async def restore_stop_after_rejection(client, account_id, symbol: str, directio
         "stopPrice": float(round_stop(symbol, trigger, direction.upper())),
         "validity": "DAY", "disclosedQty": 0, "offlineOrder": False,
     }
-    resp = await orders.send(client, account_id, payload, orders.STOP_LOSS, parent=parent)
+    resp = await orders.send_stop(client, account_id, payload, parent=parent)
     if resp.success and resp.order_id:
         logger.critical("%s: stop-loss put back for %s (%d at %.2f), order %s", why, symbol,
                         quantity, payload["stopPrice"], resp.order_id)

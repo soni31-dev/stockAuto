@@ -142,8 +142,9 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
                                "stop_loss_price": price * (1 - STOP_BELOW)})
     sl_payload = _build_sl_order(stop)
     sl_tag = await orders.prepare(account_id, sl_payload, orders.STOP_LOSS, parent=entry_tag)
-    resp = await orders.send(client, account_id, sl_payload, orders.STOP_LOSS,
-                             tag=sl_tag, prepared=True)
+    await orders.wait_until_held(client, symbol, 1, sl_payload["qty"])
+    resp = await orders.send_stop(client, account_id, sl_payload,
+                                  tag=sl_tag, prepared=True)
     if not step("stop-loss placed", resp.success, tag=sl_tag, order_id=resp.order_id,
                 trigger=sl_payload["stopPrice"], message=resp.message):
         return bought, price, None

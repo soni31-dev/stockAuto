@@ -283,6 +283,8 @@ def _client(*, cancel_ok=True, close_ok=True, sl_ok=True, net_qty=4, fill=11.70)
     c._fyers_model.orderbook.return_value = {
         "s": "ok", "orderBook": [{"id": "CL1", "filledQty": 4, "tradedPrice": fill}],
     }
+    # No trade to count: the positions say what a stop-loss may cover.
+    c._fyers_model.tradebook.return_value = {"s": "ok", "tradeBook": []}
     return cancels_show_in_book(c)
 
 

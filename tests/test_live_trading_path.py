@@ -92,6 +92,9 @@ class _FakeFyers:
         self._fyers_model = MagicMock()
         self._fyers_model.positions.return_value = {
             "s": "ok", "netPositions": [{"symbol": _req("LONG").symbol, "netQty": 10**6}]}
+        # A stop-loss goes on only where FYERS' books show room for it.
+        self._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": []}
+        self._fyers_model.tradebook.return_value = {"s": "ok", "tradeBook": []}
 
     async def place_order(self, payload):
         self._calls.append(payload)

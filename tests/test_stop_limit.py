@@ -297,10 +297,21 @@ class TestTheSafetyMonitor:
         calls.assert_not_awaited()
 
 
+def set_held(broker, held, symbol=SYMBOL):
+    """FYERS holds ``held``: what was bought or sold outside the app is in its trade book."""
+    filled = sum(o["side"] * o["filledQty"] for o in broker.orders if o["symbol"] == symbol)
+    if held != filled:
+        broker._accept({"symbol": symbol, "qty": abs(held - filled), "type": 2,
+                        "side": 1 if held > filled else -1, "stopPrice": 0})
+        broker.stale_reads = 0
+    broker.net[symbol] = held
+
+
 def new_process(monkeypatch):
     """What a restart loses: the monitor's memory and the order module's caches. The
     database (the symbol holds among it) stays."""
     monkeypatch.setattr(stop_watchdog, "_seen", {})
+    monkeypatch.setattr(stop_watchdog, "_seen_over", {})
     monkeypatch.setattr(stop_watchdog, "_uncovered", {})
     monkeypatch.setattr(stop_watchdog, "_cancel_attempts", {})
     monkeypatch.setattr(orders, "_hold_seen", {})
@@ -364,15 +375,15 @@ class TestTheStopQuantityInTheMonitor:
     async def test_equal_after_a_partial_exit(self, world, watch, monkeypatch):
         """5 of the 10 sold, and the stop for the rest is for 5."""
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 5
+        set_held(broker, 5)
         broker.stop()["qty"] = 5
         await self.cycle(client, 3)
         assert watch == [] and not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
 
     async def test_a_partly_filled_stop_covers_what_is_left(self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 6
         broker.stop()["filledQty"] = 4          # 4 of its 10 sold; 6 held, 6 still covered
+        set_held(broker, 6)
         await self.cycle(client, 3)
         assert watch == []
 
@@ -404,18 +415,18 @@ class TestTheStopQuantityInTheMonitor:
     async def test_a_larger_stop_holds_the_symbol_and_alerts(self, world, watch, monkeypatch):
         """Half sold, but the stop is still for 10: it would open a short of 5."""
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 5
-        await self.cycle(client, 1)
-        assert watch == [] and not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
+        set_held(broker, 5)
+        own = broker.stop()
+        broker.answers = ["reject"]                  # (the new one for 5 is refused)
         await self.cycle(client, 1)
         assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
-        assert any("for 10 but FYERS shows only 5" in a for a in watch)
-        assert len(broker.sent) == 2                              # nothing resized or sent
-        assert broker.stop()["status"] == 1 and broker.stop()["qty"] == 10   # cancelled, not resized
+        assert any("is for 10" in a and "FYERS shows 5 held" in a for a in watch)
+        assert own["status"] == 1 and own["qty"] == 10   # cancelled, not resized
 
     async def test_nothing_is_sent_in_a_held_symbol(self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 5
+        set_held(broker, 5)
+        broker.answers = ["reject"]
         await self.cycle(client, 2)
         sent = len(broker.sent)
         order = {"symbol": SYMBOL, "qty": 5, "type": 2, "side": -1, "stopPrice": 0}
@@ -430,7 +441,8 @@ class TestTheStopQuantityInTheMonitor:
     async def test_the_hold_ends_when_fyers_shows_the_stop_equal_to_what_is_held(
             self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 5
+        set_held(broker, 5)
+        broker.answers = ["reject"]
         await self.cycle(client, 2)
         assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
         stop = {"symbol": SYMBOL, "qty": 5, "type": 3, "side": -1, "stopPrice": 98.0}
@@ -441,7 +453,8 @@ class TestTheStopQuantityInTheMonitor:
     async def test_it_stays_while_the_stop_does_not_cover_what_is_held(
             self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 5
+        set_held(broker, 5)
+        broker.answers = ["reject"]
         await self.cycle(client, 2)
         await self.cycle(client, 3)
         assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
@@ -450,7 +463,7 @@ class TestTheStopQuantityInTheMonitor:
             self, world, watch, monkeypatch):
         """Nothing held, and once its stop is cancelled nothing working: nothing to guard."""
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 0                  # closed elsewhere; the stop still waited
+        set_held(broker, 0)                  # closed elsewhere; the stop still waited
         await self.cycle(client, 2)
         assert broker.stop()["status"] == 1
         assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
@@ -458,7 +471,7 @@ class TestTheStopQuantityInTheMonitor:
     async def test_a_difference_seen_once_is_not_acted_on(self, world, watch, monkeypatch):
         """FYERS' positions trail its order book: the next read agrees."""
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 5
+        broker.net[SYMBOL] = 5                   # the positions only: no such trade
         await self.cycle(client, 1)
         broker.net[SYMBOL] = 10
         await self.cycle(client, 3)
@@ -476,7 +489,8 @@ class TestTheStopQuantityInTheMonitor:
 
     async def test_a_hold_stays_while_fyers_cannot_be_read(self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = 5
+        set_held(broker, 5)
+        broker.answers = ["reject"]
         await self.cycle(client, 2)
         broker.positions_up = False
         await self.cycle(client, 2)
@@ -490,19 +504,33 @@ class TestTheStopQuantityInTheMonitor:
 class TestAnOversizedStopIsCancelled:
     """A stop larger than the position (seen twice) is cancelled, confirmed at FYERS."""
 
-    async def over(self, monkeypatch, held=5):
+    async def over(self, monkeypatch, held=5, replaced=False):
         broker, client = await opened(monkeypatch)
-        broker.net[SYMBOL] = held           # 10 sold... no: 5 left, the stop still for 10
+        set_held(broker, held)           # 5 left, the stop still for 10
+        if not replaced:
+            broker.answers = ["reject"]  # no new stop goes on: the NO_STOP state
         return broker, client
 
     async def cycle(self, client, times=2):
         for _ in range(times):
             await stop_watchdog.check_stops(ACCOUNT_ID, client, {SYMBOL: 100.0})
 
-    async def test_once_is_not_enough(self, world, watch, monkeypatch):
+    async def test_the_trade_book_is_enough_at_once(self, world, watch, monkeypatch):
         broker, client = await self.over(monkeypatch)
+        own = broker.stop()
         await self.cycle(client, 1)
-        assert broker.stop()["status"] == 6 and await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+        assert own["status"] == 1
+
+    async def test_positions_alone_need_two_sights(self, world, watch, monkeypatch):
+        """Carried in (no trade today): only the positions say the stop is too large."""
+        broker, client = await opened(monkeypatch)
+        own = broker.stop()
+        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        broker.net[SYMBOL] = 5
+        await self.cycle(client, 1)
+        assert own["status"] == 6 and await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
+        await self.cycle(client, 1)
+        assert own["status"] == 1
 
     async def test_confirmed_cancelled_leaves_no_stop_and_says_so(
             self, world, watch, monkeypatch):
@@ -519,7 +547,7 @@ class TestAnOversizedStopIsCancelled:
         [shown] = r.json()["positions"]
         assert shown["position_id"] == position.id and shown["held_quantity"] == 5
         assert "NO STOP-LOSS" in shown["warning"]
-        assert len(broker.sent) == 2                         # entry + the stop: nothing new
+        assert len(broker.sent) == 3                         # entry + the stop: nothing new
 
     async def test_only_a_stop_no_larger_than_what_is_held_may_follow(
             self, world, watch, monkeypatch):
@@ -937,10 +965,17 @@ class TestTheLiveTestOrder:
         assert flat["ok"] and flat["fyers_row"] == {} and sorted(flat["trade_book"].values()) == [1, 1]
         assert "trade book shows 1 bought and sold" in flat["message"]
 
+    @staticmethod
+    def after_the_sell(broker, answer):
+        """The trade book answers ``answer`` once something has been sold."""
+        real = broker.tradebook
+        broker.tradebook = lambda data=None: answer if any(
+            o["side"] < 0 and o["filledQty"] for o in broker.orders) else real()
+
     async def test_no_row_and_no_trade_book_proof_fails_loudly(self, world, monkeypatch):
         broker = StopLimitBroker()
         self.without_a_row(broker)
-        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        self.after_the_sell(broker, {"s": "ok", "tradeBook": []})
         result = await self._run(monkeypatch, broker)
         flat = self.step(result, "FYERS shows it flat")
         assert not flat["ok"] and flat["fyers_row"] == {}
@@ -959,7 +994,7 @@ class TestTheLiveTestOrder:
     async def test_no_row_and_an_unreadable_trade_book_fails(self, world, monkeypatch):
         broker = StopLimitBroker()
         self.without_a_row(broker)
-        broker.tradebook = lambda data=None: {"s": "error"}
+        self.after_the_sell(broker, {"s": "error"})
         result = await self._run(monkeypatch, broker)
         flat = self.step(result, "FYERS shows it flat")
         assert not flat["ok"] and flat["trade_book"] is None
@@ -1239,10 +1274,9 @@ class TestEveryWorkingStopInTheOrderBook:
         """The entry filled (the trade book shows it); the positions have no row yet."""
         broker, client = await opened(monkeypatch)
         own = broker.stop()
-        extra = put_stop(broker, SYMBOL, side=-1, qty=10, trigger=97.0)    # ours, unattached
         broker.net.pop(SYMBOL)
         await self.cycle(client, 3)
-        assert extra["status"] == 6 and own["status"] == 6
+        assert own["status"] == 6
         assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
 
     async def test_a_stop_after_a_full_exit_is_cancelled_at_once(self, world, watch, monkeypatch):
@@ -1320,18 +1354,18 @@ class TestEveryWorkingStopInTheOrderBook:
         await self.cycle(client)
         assert broker.stop()["status"] == 1
         hold = await orders.get_hold(ACCOUNT_ID, SYMBOL)
-        assert hold is not None and hold.held_quantity == 0
+        assert hold is not None and hold.held_quantity == 10       # the trade book's 10
         assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
-        for purpose in (orders.CLOSE, orders.STOP_LOSS, orders.ENTRY):
+        for purpose in (orders.CLOSE, orders.ENTRY):
             assert (await orders.symbol_in_doubt(ACCOUNT_ID, SYMBOL, None, purpose, 5))[0]
         assert len(broker.sent) == sent
 
     async def test_a_manual_protective_stop_is_untouched(self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
-        own = broker.stop()
+        broker.stop()["status"] = 1                      # only the user's own covers it
         mine = put_stop(broker, SYMBOL, side=-1, qty=10, trigger=97.0, tag=None)
         await self.cycle(client, 3)
-        assert mine["status"] == 6 and own["status"] == 6
+        assert mine["status"] == 6
         assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None and watch == []
 
     async def test_a_manual_stray_stop_is_only_alerted(self, world, watch, monkeypatch):
@@ -1357,7 +1391,7 @@ class TestEveryWorkingStopInTheOrderBook:
     async def test_unreadable_positions_do_not_stop_the_trade_book_judging(
             self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
-        kept = put_stop(broker, SYMBOL, side=-1, qty=10, trigger=97.0)   # a filled entry
+        kept = broker.stop()                                             # a filled entry
         stray = put_stop(broker, STRAY, side=-1)                         # none
         broker.positions_up = False
         await self.cycle(client)

@@ -45,6 +45,11 @@ def _make_fyers_client(acct_id: str, entry_ok: bool = True, sl_ok: bool = True):
     """Return a mock FyersModel that records calls and returns canned responses."""
     client = MagicMock()
     client._acct_id = acct_id
+    # A stop-loss goes on only where FYERS' books show the entry's shares.
+    client._fyers_model.orderbook.return_value = {"s": "ok", "orderBook": []}
+    client._fyers_model.tradebook.return_value = {"s": "ok", "tradeBook": []}
+    client._fyers_model.positions.return_value = {
+        "s": "ok", "netPositions": [{"symbol": "NSE:RELIANCE-EQ", "netQty": 15}]}
     call_log = []
 
     async def place_order(payload):

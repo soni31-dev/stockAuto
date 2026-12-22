@@ -1473,8 +1473,8 @@ async def _replace_protective_sl(
         payload["qty"] = quantity
         await orders.withdraw(tag)          # saved for the row's quantity
         tag = None
-    resp = await orders.send(
-        fyers_client, position.account_id, payload, orders.STOP_LOSS,
+    resp = await orders.send_stop(
+        fyers_client, position.account_id, payload,
         tag=tag, prepared=tag is not None)
     if orders.is_unknown(resp):
         return      # already alerted; recovery attaches it or places another
