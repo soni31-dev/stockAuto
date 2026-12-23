@@ -173,7 +173,8 @@ async def reset_db(settings: dict | None = SETTINGS) -> None:
     async with get_async_session() as s:
         for table in ("paper_positions", "signal_claims", "positions", "trading_halts",
                       "settings_audit", "trading_settings", "account_config",
-                      "order_intents", "order_decisions", "quote_outages", "symbol_halts"):
+                      "order_intents", "order_decisions", "quote_outages", "symbol_halts",
+                      "carried_in_snapshots"):
             await s.execute(text(f"DELETE FROM {table}"))
         await s.execute(text(
             "UPDATE system_config SET parameter_value='false' "
