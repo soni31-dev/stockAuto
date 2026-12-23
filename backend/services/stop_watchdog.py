@@ -33,16 +33,18 @@ Each cycle, for each open live position that has a stop-loss order:
   through the normal safe-close path.
 
 The order book is also read from its own side (`_sweep_stops`), all of a symbol's working
-stops together, against what FYERS' POSITIONS row shows held (it includes a position carried
-in; only when the row is missing, the trade book's net for today: `orders.judged_held`).
+stops together, against what is held: the day's snapshot of what the account carried in plus
+today's net fills from the trade book (`orders.judge_held`); FYERS' positions row is only a
+cross-check (`orders.cross_check`: 2 cycles apart, an alert, the smaller of the two used).
 Exit-side stops, ours and the user's, must not exceed it: ours that don't fit are cancelled
 at once (the position's own is kept first), as is one that would ADD; the symbol is held,
 CRITICAL alert. One with nothing to protect needs positions AND trade book both read and
 both showing nothing. A position left with less stop than it holds, its cancel shown
 CANCELLED by FYERS, gets ONE new stop at the same trigger for the part no other working
 stop (the user's included) covers. A stop the user placed by hand is never cancelled (alert
-only). If neither book says what is held, more than one stop of OURS on a side: all but the
-attached one are cancelled, an alert.
+only). If what is held can't be told, more than one stop of OURS on a side: all but the
+attached one are cancelled (with none attached, the one whose quantity equals what our
+records show still open is kept, if exactly one does), an alert.
 
 No stop-loss is placed or changed (`orders.send_stop`, `orders.modify_stop`) unless the
 working exit-side stops plus it fit inside what FYERS shows held, and each is decided
@@ -58,16 +60,17 @@ earlier day, and listed on the dashboard). A hold never lapses by date alone.
 
 Nothing is done on a price that wasn't fetched in this cycle, or when FYERS' order book
 can't be read or shows the stop ended (the no-stop-loss alert covers those). A stop too
-SMALL, or a position's own stop too large where only the POSITIONS say so (the trade book
-shows another net, none, or can't be read), must be seen in two cycles in a row: FYERS'
-positions can trail its order book by a moment after a fill. When the trade book shows the
-same quantity, one cycle is enough. A symbol FYERS
+SMALL, or a position's own stop too large where only the snapshot or the POSITIONS say so
+(no fill in the symbol today, or the trade book can't be read), must be seen in two cycles
+in a row: FYERS' positions can trail its order book by a moment after a fill. When today's
+fills in the trade book make it too large, one cycle is enough. A symbol FYERS
 doesn't list among its positions, or positions that can't be read, say nothing.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 from sqlalchemy import select
 
@@ -119,13 +122,12 @@ async def check_stops(account_id: str, client, prices: dict[str, float],
     account is being closed out already; only the holds are looked after."""
     if client is None or getattr(client, "_fyers_model", None) is None:
         return
-    from backend.services.order_recovery import broker_positions
     try:
         held_symbols = {h.symbol for h in await orders.holds_for(account_id)}
     except Exception as exc:
         logger.error("Holds can't be read: %s", exc)
         return          # nothing can be decided, and nothing is sent
-    positions = broker_positions(client)                # None: unreadable, says nothing
+    positions = orders.positions_net(client)            # None: unreadable, says nothing
     net_by_symbol = positions or {}
     to_close: list[tuple[int, str, orders.StopRow, float]] = []
     to_cancel: list[tuple[int, str, orders.StopRow, int, str]] = []     # wrong side
@@ -193,23 +195,40 @@ async def check_stops(account_id: str, client, prices: dict[str, float],
         logger.warning("%s: %s closed %d/%d", REASON, symbol, closed, total)
 
 
+async def take_snapshots(clients: dict) -> None:
+    """Every account's snapshot of what it carried into the day, from 09:15 IST: at startup
+    (if later) and every cycle of the monitor, flat accounts included, until it exists. No
+    new entry is opened for a live account without it (`paper_trading._load_books`,
+    `live_test_order.run`)."""
+    if datetime.now(orders.IST).time() < orders.SNAPSHOT_FROM:
+        return
+    for account_id, client in clients.items():
+        if client is None or getattr(client, "_fyers_model", None) is None:
+            continue
+        try:
+            await orders.ensure_snapshot(client, account_id)
+        except Exception as exc:
+            logger.error("Carried-in snapshot for account %s: %s", account_id, exc)
+
+
 async def _sweep_stops(account_id, client, positions: dict[str, int] | None,
                        attached: dict[str, int]) -> None:
     """Start from the order book, not from our positions: every working stop there, per
     symbol, together. ``attached``: stop order id -> the open position that owns it.
 
-    What is held is FYERS' positions row for the symbol (`orders.judged_held`; it includes a
-    position carried in); only when the row is missing (a position just opened may not show
-    yet) the trade book's net for today; with the positions unreadable nothing is judged from
-    the trade book alone. Working stops on the exit side, ours and the user's
-    together, must not exceed it: ours that don't fit are cancelled at once (the attached
-    one is kept first; it takes a second sight when only the positions say it is too large,
-    as they can trail), as is one that would ADD. One with nothing to protect is cancelled
-    only if the positions are read and show no position AND the trade book is read and
-    shows no unexited fill; otherwise an alert. A stop the user placed by hand is never
-    touched: alert only. What is held can't be told (neither book says): when more than one
-    of OUR stops is working on a side, all but the attached one are cancelled and a CRITICAL
-    alert goes out (`_held_unconfirmed`). An order book that can't be read: an alert.
+    What is held is the day's snapshot of what the account carried in plus today's net fills
+    from the trade book (`orders.judge_held`); FYERS' positions row is a cross-check
+    (`orders.cross_check`, once per cycle here). Working stops on the exit side, ours and the
+    user's together, must not exceed it: ours that don't fit are cancelled at once (the
+    attached one is kept first; it takes a second sight unless today's fills in the trade
+    book make it too large), as is one that would ADD. One with nothing to protect is
+    cancelled only if the positions are read and show no position AND the trade book is read
+    and shows no unexited fill; otherwise an alert. A stop the user placed by hand is never
+    touched: alert only. What is held can't be told (the trade book is down and the row is
+    missing): when more than one of OUR stops is working on a side, all but the attached one
+    are cancelled (with none attached, the one equal to our recorded open quantity is kept
+    if exactly one is) and a CRITICAL alert goes out (`_held_unconfirmed`). An order book
+    that can't be read: an alert.
 
     Each cancel (and the replacement after it) runs under the position lock and the
     symbol's stop lock, in that order."""
@@ -225,9 +244,12 @@ async def _sweep_stops(account_id, client, positions: dict[str, int] | None,
     for row, raw in book:
         if raw.get("symbol"):
             by_symbol.setdefault(raw["symbol"], []).append((row, raw))
+    traded = orders.traded_net_by_symbol(client)        # None: unreadable
+    carried = await orders.carried_in(account_id)       # None: no snapshot (yet)
+    # (also with no stop working: the next stop placed must see the disagreement)
+    await orders.cross_check(account_id, positions, traded, carried)
     if not by_symbol:
         return
-    traded = orders.traded_net_by_symbol(client)        # None: unreadable
 
     for symbol, found in by_symbol.items():
         ours: set[str] = set()
@@ -241,9 +263,7 @@ async def _sweep_stops(account_id, client, positions: dict[str, int] | None,
             except Exception as exc:
                 logger.error("Stop %s: our records can't be read: %s", row.id, exc)
         rows = [row for row, _ in found]
-        # Positions unreadable: the trade book alone (today's trades, not what was carried
-        # in) is not the word on what is held, so nothing is judged from it.
-        held = None if positions is None else orders.judged_held(positions, traded, symbol)
+        held, basis = orders.held_judgement(account_id, symbol, positions, traded, carried)
         if held is None:
             await _held_unconfirmed(account_id, client, symbol, rows, ours, attached)
             continue
@@ -269,9 +289,13 @@ async def _sweep_stops(account_id, client, positions: dict[str, int] | None,
                 f"position shown), but FYERS' positions and trade book don't BOTH show that "
                 f"nothing is held. It was NOT cancelled. Check FYERS.")
         for row, kind in excess:
-            # The position's own stop is cancelled on a second sight when only the
-            # positions say it is too large: they can trail the order book after a fill.
-            if row.id in attached and _positions_alone(positions, traded, symbol, held):
+            # The position's own stop is the one thing between it and a loss. It is cancelled
+            # at once when today's fills in the trade book make it too large (they are exact);
+            # when only the snapshot or the positions say so (no fill in the symbol today, or
+            # the trade book is down: the row can trail the order book), on a second sight
+            # (the same stop and the same held, a cycle apart). The others at once.
+            if row.id in attached and not (
+                    basis == orders.BOOKS and traded is not None and symbol in traded):
                 sight = (row.quantity - row.filled, held)
                 if _seen_over.get(row.id) != sight:
                     _seen_over[row.id] = sight
@@ -287,42 +311,69 @@ def _flat_proven(positions, traded, symbol: str) -> bool:
             and traded is not None and traded.get(symbol, 0) == 0)
 
 
-def _positions_alone(positions, traded, symbol: str, held: int) -> bool:
-    """Is ``held`` the positions row's word, with the trade book not saying the same (it
-    shows a different net, can't be read, or there is a position carried in with no trade
-    today)?"""
-    if positions is None or symbol not in positions:
-        return False
-    return traded is None or traded.get(symbol, 0) != held
+async def _recorded_remaining(account_id, symbol: str) -> dict[int, int]:
+    """The shares our records say are still open in the symbol, by the side of the stop that
+    protects them (-1 for a long, 1 for a short): quantity less what was exited in part.
+    Empty if there is none, or the database can't be read."""
+    try:
+        async with get_async_session() as session:
+            rows = (await session.execute(select(Position).where(
+                Position.account_id == account_id, Position.symbol == symbol,
+                Position.status == "OPEN"))).scalars().all()
+    except Exception as exc:
+        logger.error("Open positions in %s can't be read: %s", symbol, exc)
+        return {}
+    out: dict[int, int] = {}
+    for pos in rows:
+        side = -1 if pos.direction.upper() == "LONG" else 1
+        out[side] = out.get(side, 0) + pos.quantity - (pos.partial_exit_qty or 0)
+    return out
 
 
 async def _held_unconfirmed(account_id, client, symbol: str, rows: list, ours: set[str],
                             attached: dict[str, int]) -> None:
-    """FYERS' positions and trade book don't tell what is held in the symbol. More than one
-    of OUR stops on the same side may together be more than the position, which could
-    REVERSE it, so all of ours but the position's own are cancelled (a cancel can't open
-    anything; unprotected and visible is better than possibly reversed), with a CRITICAL
-    alert. With none attached, all of them. Stops placed by hand are never touched."""
+    """Neither the snapshot with the trade book, nor FYERS' positions, tell what is held in
+    the symbol. More than one of OUR stops on the same side may together be more than the
+    position, which could REVERSE it, so all of ours but the position's own are cancelled (a
+    cancel can't open anything; unprotected and visible is better than possibly reversed),
+    with a CRITICAL alert. With none attached: the ONE stop whose quantity equals what our
+    records say is still open is kept (if exactly one does), the rest cancelled; if none
+    matches, or two do, all of ours. Stops placed by hand are never touched."""
     if not any(r.id in ours and r.id not in attached for r in rows):
         return              # only positions' own stops: nothing to judge, nothing to say
-    await send_critical_alert(
-        f"stop-held-unknown:{account_id}:{symbol}",
-        f"{symbol} (account {account_id}): what FYERS holds can't be confirmed (its positions "
-        f"and trade book don't tell), so its stop-losses can't be checked against it.")
     by_side: dict[int, list] = {}
     for row in rows:
         if row.id in ours:
             by_side.setdefault(row.side, []).append(row)
-    for mine in by_side.values():
+    recorded = await _recorded_remaining(account_id, symbol)
+    kept_text = []
+    batch = []
+    for side, mine in by_side.items():
         if len(mine) < 2:
             continue
-        for row in mine:
-            if row.id not in attached:
-                await _cancel_oversized(
-                    account_id, client, None, symbol, row, None,
-                    "is one of several of our stops on the same side, and what FYERS holds "
-                    "can't be confirmed", quantity_ours=ours, attached=attached,
-                    unconfirmed=True)
+        keep = [r for r in mine if r.id in attached]
+        if not keep:
+            same = [r for r in mine if r.quantity - r.filled == recorded.get(side)]
+            keep = same if len(same) == 1 else []
+            kept_text.append(
+                f"kept {same[0].id} ({recorded.get(side)}, the quantity our records show "
+                f"open)" if keep else
+                f"none of our {len(mine)} stops matches the {recorded.get(side, 0)} our "
+                f"records show open, or several do, so all of ours are cancelled")
+        batch += [r for r in mine if r not in keep]
+    await send_critical_alert(
+        f"stop-held-unknown:{account_id}:{symbol}",
+        f"{symbol} (account {account_id}): what FYERS holds can't be confirmed (neither its "
+        f"trade book with today's carried-in snapshot, nor its positions, tell), so its "
+        f"stop-losses can't be checked against it."
+        + (f" Several stops of ours on a side: {'; '.join(kept_text)}." if kept_text else
+           (" The extra stops of ours are cancelled, the position's own is kept."
+            if batch else "")))
+    for row in batch:
+        await _cancel_oversized(
+            account_id, client, None, symbol, row, None,
+            "is one of several of our stops on the same side, and what FYERS holds "
+            "can't be confirmed", quantity_ours=ours, attached=attached, unconfirmed=True)
 
 
 def _excess(rows: list, ours: set[str], attached: dict[str, int], net: int,
@@ -439,14 +490,13 @@ async def _cancel_oversized_locked(account_id, client, pos_id: int | None, symbo
                 or not fresh.working:
             return              # it changed while this waited: the next cycle decides
         if quantity_ours is not None:
-            from backend.services.order_recovery import broker_positions
-            positions = broker_positions(client)
+            positions = orders.positions_net(client)
             traded = orders.traded_net_by_symbol(client)
             stops = orders.working_stops_in(client, symbol)
             if stops is None:
                 return
-            # (Only the positions row is the word; the trade book alone is not.)
-            now = None if positions is None else orders.judged_held(positions, traded, symbol)
+            carried = await orders.carried_in(account_id)
+            now, _ = orders.held_judgement(account_id, symbol, positions, traded, carried)
             if unconfirmed:
                 # The batch was decided together by `_held_unconfirmed`; each is cancelled
                 # while it is still unknown what is held.
@@ -494,10 +544,10 @@ async def _cancel_oversized_locked(account_id, client, pos_id: int | None, symbo
             return
         await orders.store.finish_order(account_id, row.id, orders.CANCELLED, session)
         _cancel_attempts.pop(row.id, None)
-        # What is held now, not before the cancel (the positions row, else the trade book).
-        from backend.services.order_recovery import broker_positions
-        net = orders.judged_held(broker_positions(client),
-                                 orders.traded_net_by_symbol(client), symbol)
+        # What is held now, not before the cancel (`orders.judge_held`).
+        net, _ = orders.held_judgement(
+            account_id, symbol, orders.positions_net(client),
+            orders.traded_net_by_symbol(client), await orders.carried_in(account_id))
         if net is not None:
             held = abs(net)
         held_text = "an unconfirmed number of shares" if held is None else str(held)
@@ -712,6 +762,6 @@ def _wrong_side_held(pos: Position, net_by_symbol) -> int:
     """The held quantity, for a wrong-side stop (acted on at once: it would add to the
     position, and the order book shows it). A positions response with no row for the
     symbol (lagging, partial) is no reason to leave it working: 0 held for now. This is only
-    what the hold records first; after the cancel it is read again (`orders.judged_held`),
+    what the hold records first; after the cancel it is read again (`orders.judge_held`),
     which is what limits a stop placed afterwards."""
     return max(net_by_symbol.get(pos.symbol, 0) * (1 if pos.direction.upper() == "LONG" else -1), 0)

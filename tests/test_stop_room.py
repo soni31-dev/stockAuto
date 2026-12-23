@@ -5,11 +5,15 @@ cancels what does not fit, and the one new stop that follows an oversized one.
 """
 
 import ast
+import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 
 from backend.api.routes import paper_trading as pt
+from backend.database import get_async_session
 from backend.services import orders, stop_watchdog
 from tests.fake_broker import client_for
 from tests.market_sim import ACCOUNT_ID
@@ -40,6 +44,20 @@ def sl(qty, side=-1, trigger=97.0):
     return {"symbol": SYMBOL, "qty": qty, "side": side, "type": 3, "stopPrice": trigger,
             "limitPrice": 0, "productType": "INTRADAY", "validity": "DAY",
             "disclosedQty": 0, "offlineOrder": False}
+
+
+async def carry(quantity, symbol=SYMBOL):
+    """The account carried ``quantity`` of the symbol into the day: today's snapshot says so
+    (from now on, taken in the journal in use)."""
+    async with get_async_session() as s:
+        await s.execute(
+            text("INSERT INTO carried_in_snapshots (account_id, trade_date, positions) "
+                 "VALUES (:a, :d, CAST(:p AS jsonb)) "
+                 "ON CONFLICT (account_id, trade_date) DO UPDATE SET positions = EXCLUDED.positions, "
+                 "taken_at = NOW()"),
+            {"p": json.dumps({symbol: quantity}), "a": ACCOUNT_ID,
+             "d": datetime.fromisoformat(orders._day()).date()})
+        await s.commit()
 
 
 def hide_the_entry(broker):
@@ -121,34 +139,92 @@ class TestTheSweepNeverLeavesMoreStopThanShares:
         await cycle(client)
         assert extra["status"] == 1 and own["status"] == 6 and covered(broker) == 10
 
-    @pytest.mark.parametrize("down", ["trade book", "positions"])
+    @pytest.mark.parametrize("down", ["row missing", "positions down"])
     async def test_held_unknown_two_of_ours_all_but_the_attached_are_cancelled(
             self, world, watch, monkeypatch, down):
-        """Nothing says what is held: more than one of OUR stops on a side could reverse it."""
+        """Nothing says what is held (the trade book is down and so is the positions row):
+        more than one of OUR stops on a side could reverse it."""
         broker, client = await opened(monkeypatch)
         own = broker.stop()
         extras = [put_stop(broker, SYMBOL, side=-1, qty=10) for _ in range(2)]
         mine = put_stop(broker, SYMBOL, side=-1, qty=3, tag=None)         # the user's
-        if down == "trade book":
-            no_trade_book(broker)
-            broker.net.pop(SYMBOL)                      # and no positions row either
+        no_trade_book(broker)
+        if down == "row missing":
+            broker.net.pop(SYMBOL)
         else:
             broker.positions_up = False
-            broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
         await cycle(client)
         assert [o["status"] for o in extras] == [1, 1] and own["status"] == 6
         assert mine["status"] == 6                                   # never the user's
         assert any("can't be confirmed" in a for a in watch)
 
+    async def unattached(self, broker, quantity=None, partial=None):
+        """Nothing owns the stops any more: the position's own is forgotten (and the recorded
+        position is for ``quantity``, with ``partial`` of it exited)."""
+        async with get_async_session() as s:
+            await s.execute(text(
+                "UPDATE positions SET sl_order_id = NULL, "
+                "quantity = COALESCE(:q, quantity), partial_exit_qty = :p"),
+                {"q": quantity, "p": partial})
+            await s.commit()
+        broker.net.pop(SYMBOL)
+        no_trade_book(broker)
+
+    async def test_held_unknown_none_attached_the_stop_matching_our_record_is_kept(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        own = broker.stop()                                      # 10: what our record says
+        extra = put_stop(broker, SYMBOL, side=-1, qty=4)
+        user = put_stop(broker, SYMBOL, side=-1, qty=3, tag=None)
+        await self.unattached(broker)
+        await cycle(client)
+        assert own["status"] == 6 and extra["status"] == 1 and user["status"] == 6
+        assert any("kept" in a and "can't be confirmed" in a for a in watch)
+
+    async def test_held_unknown_none_attached_after_a_partial_exit_the_record_is_what_is_left(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.stop()["status"] = 1
+        right = put_stop(broker, SYMBOL, side=-1, qty=6)
+        wrong = put_stop(broker, SYMBOL, side=-1, qty=10)
+        await self.unattached(broker, partial=4)                 # 10 less 4: 6 open
+        await cycle(client)
+        assert right["status"] == 6 and wrong["status"] == 1
+
+    @pytest.mark.parametrize("quantities", [(7, 4), (10, 10)])
+    async def test_held_unknown_none_attached_no_single_match_all_of_ours_go(
+            self, world, watch, monkeypatch, quantities):
+        """Nothing of ours is the record's size, or two are: all of ours are cancelled."""
+        broker, client = await opened(monkeypatch)
+        broker.stop()["status"] = 1
+        mine = [put_stop(broker, SYMBOL, side=-1, qty=q) for q in quantities]
+        user = put_stop(broker, SYMBOL, side=-1, qty=3, tag=None)
+        await self.unattached(broker)
+        await cycle(client)
+        assert [o["status"] for o in mine] == [1, 1] and user["status"] == 6
+        assert any("all of ours are cancelled" in a for a in watch)
+
+    async def test_positions_down_the_snapshot_and_trade_book_still_judge(
+            self, world, watch, monkeypatch):
+        """No positions at all: what was carried in plus today's fills is still exact."""
+        broker, client = await opened(monkeypatch)
+        own = broker.stop()
+        extra = put_stop(broker, SYMBOL, side=-1, qty=10)
+        broker.positions_up = False
+        await cycle(client)
+        assert extra["status"] == 1 and own["status"] == 6
+        assert not any("can't be confirmed" in a for a in watch)
+
     async def test_a_carried_in_position_with_a_partial_exit_keeps_its_stop(
             self, world, watch, monkeypatch):
         """10 carried in, 4 sold today: the trade book shows only -4, the positions show 6."""
         broker, client = await opened(monkeypatch)
+        await carry(10)
         own = broker.stop()
         own["qty"] = 6
         set_held(broker, 6)
         hide_the_entry(broker)
-        assert orders.held_from_fyers(client, SYMBOL) == 6          # the positions row
+        assert await orders.held_from_fyers(client, ACCOUNT_ID, SYMBOL) == 6   # 10 - 4
         await cycle(client, 3)
         assert own["status"] == 6 and covered(broker) == 6
         assert await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
@@ -156,34 +232,35 @@ class TestTheSweepNeverLeavesMoreStopThanShares:
     async def test_a_carried_in_position_with_a_net_zero_day_keeps_its_stop(
             self, world, watch, monkeypatch):
         broker, client = await opened(monkeypatch)
+        await carry(10)
         own = broker.stop()
         hide_the_entry(broker)
         for side in (1, -1):                       # bought 5 and sold 5 today: net 0
             broker._accept({"symbol": SYMBOL, "qty": 5, "type": 2, "side": side,
                             "stopPrice": 0})
         assert orders.traded_net_by_symbol(client)[SYMBOL] == 0
-        assert orders.held_from_fyers(client, SYMBOL) == 10
+        assert await orders.held_from_fyers(client, ACCOUNT_ID, SYMBOL) == 10
         await cycle(client, 3)
         assert own["status"] == 6 and await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
 
-    @pytest.mark.parametrize("down", ["trade book", "positions"])
+    @pytest.mark.parametrize("down", ["trade book", "both"])
     async def test_held_unknown_and_none_attached_all_of_ours_go(
             self, world, watch, monkeypatch, down):
         """No position of ours owns them: with more than one of ours on a side, all go."""
         broker, client = await opened(monkeypatch)
         strays = [put_stop(broker, STRAY, side=-1) for _ in range(2)]
         mine = put_stop(broker, STRAY, side=-1, qty=3, tag=None)          # the user's
-        if down == "trade book":
-            no_trade_book(broker)
-        else:
+        no_trade_book(broker)
+        if down == "both":
             broker.positions_up = False
         await cycle(client)
         assert [o["status"] for o in strays] == [1, 1] and mine["status"] == 6
 
     async def test_a_carried_in_partial_exit_with_the_positions_unreadable_keeps_its_stop(
             self, world, watch, monkeypatch):
-        """The trade book alone (-4) is not what is held: nothing is judged from it."""
+        """10 carried in, 4 sold today: the snapshot and the trade book say 6 on their own."""
         broker, client = await opened(monkeypatch)
+        await carry(10)
         own = broker.stop()
         own["qty"] = 6
         set_held(broker, 6)
@@ -309,15 +386,84 @@ class TestTheCheckBeforePlacing:
         await self.refused(broker, client, sl(1), "would cover 11")
         assert any("NOT sent" in a for a in world)
 
-    async def test_a_carried_in_position_is_sized_from_the_positions_row(
+    async def test_a_carried_in_position_is_sized_from_the_snapshot_and_the_trade_book(
             self, world, watch, monkeypatch):
-        """10 carried in, 4 sold today: the trade book shows -4, the positions show 6."""
+        """10 carried in, 4 sold today: the trade book shows -4, so 6 are held."""
         broker, client = await opened(monkeypatch)
+        await carry(10)
         broker.stop()["status"] = 1
         set_held(broker, 6)
         hide_the_entry(broker)
         await self.refused(broker, client, sl(7), "only 6")
         assert (await orders.send_stop(client, ACCOUNT_ID, sl(6))).success
+
+    async def test_stale_high_positions_after_a_partial_exit_do_not_make_room(
+            self, world, watch, monkeypatch):
+        """Sold 4 of 10 and the positions still say 10: the trade book is the word, so a
+        stop for 7 is refused and one for 6 goes."""
+        broker, client = await opened(monkeypatch)
+        broker.stop()["status"] = 1
+        broker._accept({"symbol": SYMBOL, "qty": 4, "type": 2, "side": -1, "stopPrice": 0})
+        broker.net[SYMBOL] = 10                     # the positions have not caught up
+        await self.refused(broker, client, sl(7), "only 6")
+        assert (await orders.send_stop(client, ACCOUNT_ID, sl(6))).success
+
+    async def test_the_oversized_stop_after_that_partial_exit_is_resized_at_once(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        own = broker.stop()
+        broker._accept({"symbol": SYMBOL, "qty": 4, "type": 2, "side": -1, "stopPrice": 0})
+        broker.net[SYMBOL] = 10                     # stale-high positions
+        await cycle(client)                         # one cycle: the books are exact
+        assert own["status"] == 1 and covered(broker) == 6
+
+    async def test_a_same_day_re_entry_with_the_row_still_at_zero(
+            self, world, watch, monkeypatch):
+        """Bought and sold 10 earlier today, bought 10 again: the positions row still says 0
+        for more than a moment, and the stop for 10 is still placed."""
+        broker, client = await opened(monkeypatch)
+        broker.stop()["status"] = 1
+        broker._accept({"symbol": SYMBOL, "qty": 10, "type": 2, "side": -1, "stopPrice": 0})
+        broker._accept({"symbol": SYMBOL, "qty": 10, "type": 2, "side": 1, "stopPrice": 0})
+        broker.net[SYMBOL] = 0
+        assert (await orders.send_stop(client, ACCOUNT_ID, sl(10))).success
+
+    async def test_a_book_down_uses_the_smaller_of_the_positions_and_the_last_held(
+            self, world, watch, monkeypatch):
+        """The trade book fails after the books last said 10 held; the positions say 12."""
+        broker, client = await opened(monkeypatch)
+        broker.stop()["status"] = 1
+        assert await orders.held_from_fyers(client, ACCOUNT_ID, SYMBOL) == 10
+        no_trade_book(broker)
+        broker.net[SYMBOL] = 12
+        await self.refused(broker, client, sl(11), "only 10")
+        assert (await orders.send_stop(client, ACCOUNT_ID, sl(10))).success
+
+    async def test_two_checks_that_disagree_use_the_smaller_and_alert(
+            self, world, watch, monkeypatch):
+        """The positions say 6, the books 10: one cycle is a lag, the second is an alert,
+        and from then on 6 is all there is room for."""
+        broker, client = await opened(monkeypatch)
+        broker.stop()["status"] = 1
+        broker.net[SYMBOL] = 6
+        await cycle(client)
+        assert not any("positions show 6" in a for a in watch)
+        assert await orders.held_from_fyers(client, ACCOUNT_ID, SYMBOL) == 10
+        await cycle(client)
+        assert any("positions show 6" in a and "smaller" in a for a in watch)
+        assert await orders.held_from_fyers(client, ACCOUNT_ID, SYMBOL) == 6
+        broker.net[SYMBOL] = 10                     # they agree again
+        await cycle(client)
+        assert await orders.held_from_fyers(client, ACCOUNT_ID, SYMBOL) == 10
+
+    async def test_a_missing_positions_row_is_no_disagreement(
+            self, world, watch, monkeypatch):
+        broker, client = await opened(monkeypatch)
+        broker.stop()["status"] = 1
+        broker.net.pop(SYMBOL)
+        await cycle(client, 3)
+        assert await orders.held_from_fyers(client, ACCOUNT_ID, SYMBOL) == 10
+        assert not any("positions show" in a for a in watch)
 
     async def test_a_row_still_missing_is_sized_from_the_trade_book(
             self, world, watch, monkeypatch):

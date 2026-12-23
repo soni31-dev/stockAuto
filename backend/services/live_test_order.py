@@ -77,6 +77,10 @@ async def run(client, account_id: str, symbol: str, username: str) -> dict:
         raise TestOrderRefused("FYERS' positions can't be read")
     if held.get(symbol, 0):
         raise TestOrderRefused(f"FYERS already holds {held[symbol]} of {symbol}")
+    # Like every new entry: not before today's snapshot of what the account carried in exists.
+    if not await orders.ensure_snapshot(client, account_id):
+        raise TestOrderRefused("today's snapshot of what the account carried in is not taken "
+                               "yet (FYERS' positions or trade book can't be read)")
 
     steps: list[dict] = []
 
@@ -142,7 +146,7 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
                                "stop_loss_price": price * (1 - STOP_BELOW)})
     sl_payload = _build_sl_order(stop)
     sl_tag = await orders.prepare(account_id, sl_payload, orders.STOP_LOSS, parent=entry_tag)
-    await orders.wait_until_held(client, symbol, 1, sl_payload["qty"])
+    await orders.wait_until_held(client, account_id, symbol, 1, sl_payload["qty"])
     resp = await orders.send_stop(client, account_id, sl_payload,
                                   tag=sl_tag, prepared=True)
     if not step("stop-loss placed", resp.success, tag=sl_tag, order_id=resp.order_id,

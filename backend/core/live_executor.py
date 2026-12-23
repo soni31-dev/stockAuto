@@ -177,7 +177,7 @@ async def _cancel_the_rest(fyers_client, request: LiveTradeRequest, entry_tag: s
             await orders.store.cancel_unconfirmed(request.account_id, entry_order_id, True)
         except Exception as exc:
             logger.error("Could not mark %s's cancel unconfirmed: %s", entry_order_id, exc)
-        held = orders.held_from_fyers(fyers_client, request.symbol)
+        held = await orders.held_from_fyers(fyers_client, request.account_id, request.symbol)
         await orders.set_hold(
             request.account_id, request.symbol, orders.OVERSIZED,
             f"its entry {entry_order_id} is only partly filled and FYERS does not show the "
@@ -196,7 +196,8 @@ async def _cancel_the_rest(fyers_client, request: LiveTradeRequest, entry_tag: s
     side = FYERS_SIDE_BUY if request.direction.upper() == "LONG" else FYERS_SIDE_SELL
     entry = replace(request, quantity=filled)
     payload = _build_sl_order(entry)
-    await orders.wait_until_held(fyers_client, request.symbol, side, filled)
+    await orders.wait_until_held(fyers_client, request.account_id, request.symbol, side,
+                                 filled)
     await send_critical_alert(
         f"entry-partial-cancelled:{request.account_id}:{request.symbol}",
         f"{where}: the entry filled {filled} of {request.quantity}. The rest is cancelled "
@@ -300,7 +301,8 @@ async def protect_entry(
                 return _failed("NOT_SAVED", str(exc), entry_order_id)
         try:
             await orders.wait_until_held(
-                fyers_client, request.symbol, -sl_payload["side"], sl_payload["qty"])
+                fyers_client, request.account_id, request.symbol, -sl_payload["side"],
+                sl_payload["qty"])
             sl_resp = await orders.send_stop(
                 fyers_client, request.account_id, sl_payload,
                 tag=sl_tag, prepared=True)

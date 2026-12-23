@@ -156,6 +156,7 @@ async def opened(monkeypatch, price=100.0, **kw):
     """10 long from 100, its stop trigger 98 held by FYERS as a stop-limit, limit 96.53."""
     broker = StopLimitBroker(price=price, **kw)
     client = client_for(broker)
+    assert await orders.ensure_snapshot(client, ACCOUNT_ID)     # the day's opening snapshot
     assert (await enter(client)).success
     monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: {ACCOUNT_ID: client})
     assert broker.stop()["limitPrice"] == 96.53
@@ -315,6 +316,9 @@ def new_process(monkeypatch):
     monkeypatch.setattr(stop_watchdog, "_uncovered", {})
     monkeypatch.setattr(stop_watchdog, "_cancel_attempts", {})
     monkeypatch.setattr(orders, "_hold_seen", {})
+    monkeypatch.setattr(orders, "_last_good", {})
+    monkeypatch.setattr(orders, "_disagree", {})
+    monkeypatch.setattr(orders, "_late_pending", {})
     monkeypatch.setattr(orders, "_sent", set())
     monkeypatch.setattr(orders, "_in_progress", set())
 
@@ -335,13 +339,14 @@ async def fresh_state(request, monkeypatch):
 
 
 async def no_holds():
-    """The shared reset_db does not know the symbol_holds table."""
+    """The shared reset_db does not know the symbol_holds or the carried_in_snapshots table."""
     from sqlalchemy import text
 
     from backend.database import get_async_session
     try:
         async with get_async_session() as s:
             await s.execute(text("DELETE FROM symbol_holds"))
+            await s.execute(text("DELETE FROM carried_in_snapshots"))
             await s.commit()
     except Exception:       # no database: the unit tests need none
         pass
@@ -522,10 +527,11 @@ class TestAnOversizedStopIsCancelled:
         assert own["status"] == 1
 
     async def test_positions_alone_need_two_sights(self, world, watch, monkeypatch):
-        """Carried in (no trade today): only the positions say the stop is too large."""
+        """The trade book is down: the smaller of the positions (5) and the last held the
+        books gave (10) says the stop is too large, and only that."""
         broker, client = await opened(monkeypatch)
         own = broker.stop()
-        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        broker.tradebook = lambda data=None: {"s": "error", "message": "down"}
         broker.net[SYMBOL] = 5
         await self.cycle(client, 1)
         assert own["status"] == 6 and await orders.get_hold(ACCOUNT_ID, SYMBOL) is None
@@ -1399,4 +1405,4 @@ class TestEveryWorkingStopInTheOrderBook:
         broker.positions_up = False
         await self.cycle(client, 2)
         assert kept["status"] == 6 and stray["status"] == 6
-        assert any("can't be confirmed" in a for a in watch)
+        assert any("NOT cancelled" in a for a in watch)

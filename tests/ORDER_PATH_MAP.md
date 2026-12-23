@@ -88,7 +88,7 @@ one client method above.
 | | → `resolve_orders` → `_watch_quarantined` → `_close_live_position` (records a close FYERS shows filled; sends nothing new) | — | `test_review6::TestResolveDecidesNothingItself::test_late_close_after_resolve` |
 
 | Safety monitor (20 s), live accounts · `stop_watchdog.check_stops` | → `_check` → `check_stops` → a limit gone through (stop-limit) → `close_live_positions` → … → `_close_live` | `send(CLOSE)`, `cancel` | `test_stop_limit::TestTheSafetyMonitor` |
-| | → `check_stops` → `_cancel_oversized` for a wrong-side stop (at once) and `_sweep_stops` (all working stops of a symbol against the positions row (trade book only while it is missing): ours that don't fit, would add or protect nothing (both books read); the user's are alert only) → `orders.cancel_and_confirm` → `cancel`. Cancels are never held back by a symbol hold or the kill switch (they cannot open a position); the hold is written (database + journal `HOLD`) first | `cancel` | `test_stop_limit::TestAnOversizedStopIsCancelled`, `TestTheStopMustBeTheOneWeExpect`, `TestEveryWorkingStopInTheOrderBook`, `test_stop_room::TestTheSweepNeverLeavesMoreStopThanShares` |
+| | → `check_stops` → `_cancel_oversized` for a wrong-side stop (at once) and `_sweep_stops` (all working stops of a symbol against what `orders.judge_held` says is held (snapshot + today's fills; the positions row is a cross-check): ours that don't fit, would add or protect nothing (both books read); the user's are alert only; held unknown: all of ours but the attached one, or the one equal to our recorded quantity) → `orders.cancel_and_confirm` → `cancel`. Cancels are never held back by a symbol hold or the kill switch (they cannot open a position); the hold is written (database + journal `HOLD`) first | `cancel` | `test_stop_limit::TestAnOversizedStopIsCancelled`, `TestTheStopMustBeTheOneWeExpect`, `TestEveryWorkingStopInTheOrderBook`, `test_stop_room::TestTheSweepNeverLeavesMoreStopThanShares` |
 | | → `_sweep_stops` → `_cancel_oversized` → `_place_again` (only after FYERS shows the position's own oversized stop CANCELLED and shares are still held; sized to held less the others' stops) | `send_stop` | `test_stop_room::TestOneNewStopAfterAnOversizedOne` |
 | | → `check_stops` / `sweep_holds` → `_settle_holds` → `release_hold` (FYERS shows the hold settled: journal `RELEASE` + database delete) | **none** | `test_stop_limit::TestAHoldFromAnEarlierDay`, `test_hold_journal` |
 
@@ -182,8 +182,12 @@ through `orders.send_stop`. A lost answer gets no stop.
 **Rule 4: stops never exceed what is held** (REVIEW_16). Every stop-loss is
 placed through `orders.send_stop` (`send` with the room check) and changed only
 by `orders.modify_stop`: working exit-side stops plus it must fit inside the
-FYERS' positions row for the symbol (carried-in quantity included; the trade
-book's net only while the row is missing: `orders.judged_held`), else `no_room`
+what `orders.judge_held` says is held: the day's snapshot of what the account
+carried in (`orders.ensure_snapshot`, `carried_in_snapshots`, journal `CARRIED`)
+plus today's net fills from the trade book; FYERS' positions row is a cross-check
+(`orders.cross_check`: 2 cycles apart = alert, the smaller used; trade book down =
+the smaller of the row and the last held the books gave). No snapshot yet: the row
+as before. A live account takes no new entry until it has one (`_load_books`). Else `no_room`
 (alert, log, nothing sent). Each decision runs under `orders.stop_lock` (REVIEW_17:
 Postgres advisory lock, in-process fallback, re-entrant, after `_position_lock`),
 kept until FYERS' order book shows the new stop. A

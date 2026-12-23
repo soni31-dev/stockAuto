@@ -98,6 +98,11 @@ async def check_loss_limits() -> None:
     from backend.services.order_recovery import resolve_orders
     clients = _get_all_fyers_clients()
     try:
+        from backend.services.stop_watchdog import take_snapshots
+        await take_snapshots(clients)       # before anything judges what is held
+    except Exception as exc:
+        logger.error("Carried-in snapshots not taken: %s", exc)
+    try:
         await resolve_orders(clients, "Order check")
         todo = []
         for mode in MODES:

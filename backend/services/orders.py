@@ -1324,6 +1324,11 @@ _BEGIN, _SEND_ENTRY, _MARK = "BEGIN", "SEND", "MARK"
 _CANCEL, _MODIFY = "CANCEL", "MODIFY"
 _CLEAR, _DOUBT = "CLEAR", "DOUBT"
 _HOLD_ENTRY, _RELEASE = "HOLD", "RELEASE"
+#     CARRIED <account> <IST date> <late 0|1> <SYMBOL=qty,...|-> <time> <sum>
+#                                 what the account carried into that day (see
+#                                 `ensure_snapshot`); read back when the database can't be.
+#                                 It is not an order: nothing about holds or doubt.
+_CARRIED = "CARRIED"
 # A release is two lines: RELEASE_PENDING before the database row goes, RELEASE_CONFIRMED
 # after it has. A HOLD with only a PENDING after it is STILL HELD. (A plain RELEASE, from
 # an earlier journal, counts as confirmed.)
@@ -1408,6 +1413,11 @@ def _parse_journal(data: bytes, start: int = 0) -> JournalContents:
             elif fields[0] == _RELEASE_PENDING and len(fields) == 5:
                 at = datetime.fromisoformat(fields[3])
                 events.append((_RELEASE_PENDING, None, fields[1], fields[2], at, lineno))
+            elif fields[0] == _CARRIED and len(fields) == 7:
+                at = datetime.fromisoformat(fields[5])
+                _decode_carried(fields[4])
+                events.append((_CARRIED, fields[4], fields[1], f"{fields[2]}|{fields[3]}",
+                               at, lineno))
             elif fields[0] == _MARK and len(fields) == 3:
                 at = datetime.fromisoformat(fields[1])
             elif fields[0] == _CANCEL and len(fields) == 4:
@@ -1560,6 +1570,46 @@ def _journal_release_pending(account_id: str, symbol: str) -> None:
         _append(fd, path, entry)
 
 
+def _encode_carried(carried: dict[str, int]) -> str:
+    return ",".join(f"{s}={q}" for s, q in sorted(carried.items())) or "-"
+
+
+def _decode_carried(payload: str) -> dict[str, int]:
+    """Raises ValueError for a payload that is not one."""
+    if payload == "-":
+        return {}
+    out = {}
+    for part in payload.split(","):
+        symbol, _, quantity = part.rpartition("=")
+        if not symbol:
+            raise ValueError("bad carried-in payload")
+        out[symbol] = int(quantity)
+    return out
+
+
+def _journal_carried(account_id: str, day: str, late: bool, carried: dict[str, int]) -> None:
+    """The snapshot, durably, like a SEND. Raises OSError."""
+    entry = _entry(_CARRIED, account_id, day, "1" if late else "0", _encode_carried(carried),
+                   datetime.now(timezone.utc).isoformat())
+    with _locked_journal() as (fd, path):
+        _append(fd, path, entry)
+
+
+def journal_carried(account_id, day: str) -> dict[str, int] | None:
+    """What the journal (the rotation day's archives, then the file in use) says the account
+    carried into that IST day: the FIRST such line, as the database keeps the first. None if
+    it has none or can't be read."""
+    try:
+        files = [*(_parse_journal(p.read_bytes()) for p in _day_archives()), _journaled()]
+    except OSError:
+        return None
+    for journal in files:
+        for kind, payload, acct, when, _at, _line in journal.events:
+            if kind == _CARRIED and acct == str(account_id) and when.split("|")[0] == day:
+                return _decode_carried(payload)
+    return None
+
+
 def journal_holds() -> dict[tuple[str, str], str]:
     """(account, symbol) -> state, for every unreleased HOLD the journal (the rotation day's
     archives, then the file in use) shows; empty if it can't be read."""
@@ -1658,8 +1708,9 @@ def journal_in_doubt(account_id, symbol: str, exclude_tag: str | None = None) ->
     latest = 0
     holding = None
     for kind, tag, acct, sym, at, line in events:
-        if kind == _RELEASE_PENDING:
-            continue            # (a release begun: still held until it is confirmed)
+        if kind in (_RELEASE_PENDING, _CARRIED):
+            continue            # (a release begun: still held until it is confirmed; a
+            #                     carried-in snapshot is no order)
         if kind in (_HOLD_ENTRY, _RELEASE):
             if sym == symbol and acct == str(account_id):
                 holding = tag if kind == _HOLD_ENTRY else None
@@ -2003,7 +2054,8 @@ async def send(
 
     # A stop-loss (see send_stop): never more at FYERS than is held.
     if check_room:
-        why = stop_room(client, symbol, int(payload["side"]), int(payload["qty"]))
+        why = await stop_room(client, account_id, symbol, int(payload["side"]),
+                              int(payload["qty"]))
         if why is not None:
             await withdraw(tag)
             logger.warning("%s NOT sent: %s", what, why)
@@ -2338,25 +2390,246 @@ def traded_net_by_symbol(client) -> dict[str, int] | None:
         return None
 
 
-def judged_held(positions: dict[str, int] | None, traded: dict[str, int] | None,
-                symbol: str) -> int | None:
-    """Signed shares held. FYERS' positions row for the symbol, when it can be read and has
-    one: it includes a position carried in, which today's trades don't. Only when the row is
-    missing (a position just opened may not show yet) the trade book's net for today. Both
-    readable and neither showing the symbol: none held. None: can't be told."""
-    if positions is not None and symbol in positions:
-        return positions[symbol]
-    if traded is not None and symbol in traded:
-        return traded[symbol]
-    if positions is not None and traded is not None:
+def positions_net(client) -> dict[str, int] | None:
+    """What FYERS' positions show held per symbol, the rows of different products for one
+    symbol added up (the snapshot and the cross-check compare it with the trade book, which
+    has no product); None if it can't be read. Nothing is ever sized from this: an order
+    still takes its quantity from `order_recovery.broker_positions`. Read only."""
+    try:
+        resp = client._fyers_model.positions()
+        if not isinstance(resp, dict) or resp.get("s") != "ok":
+            return None
+        net: dict[str, int] = {}
+        for p in resp.get("netPositions") or []:
+            if p.get("symbol"):
+                net[p["symbol"]] = net.get(p["symbol"], 0) + int(p.get("netQty", p.get("qty", 0)))
+        return net
+    except Exception as exc:
+        logger.warning("Broker positions unreadable (net): %s", exc)
+        return None
+
+
+# --- What is held ------------------------------------------------------------
+#
+# FYERS' positions can trail its trade book after a fill (or a partial exit), in either
+# direction. So what is held is worked out from what is known exactly: what the account
+# carried into the day (a snapshot, `ensure_snapshot`) plus today's net fills from the trade
+# book. The positions row is only a cross-check (`cross_check`): when it disagrees in two
+# sweep cycles in a row, a CRITICAL alert goes out and the smaller of the two is used.
+BOOKS = "books"                 # the snapshot plus the trade book
+POSITIONS = "positions"         # the trade book is down: the smaller of the positions row and
+#                                 the last held that the books gave
+NO_SNAPSHOT = "no-snapshot"     # no snapshot exists yet: the positions row, else the trade book
+HELD_UNKNOWN = "held-unknown"   # (not the order status UNKNOWN)
+DISAGREE_CYCLES = 2             # sweep cycles in a row the positions row must differ
+
+_last_good: dict[tuple[str, str, str], int] = {}        # (account, day, symbol) -> held (books)
+_disagree: dict[tuple[str, str, str], int] = {}         # ... -> cycles in a row it differed
+
+
+def _day() -> str:
+    return datetime.now(IST).date().isoformat()
+
+
+def _smaller(a: int, b: int) -> int:
+    """Of two signed quantities the one with less in it; 0 if they point opposite ways."""
+    if a * b <= 0:
         return 0
-    return None
+    return a if abs(a) <= abs(b) else b
 
 
-def held_from_fyers(client, symbol: str) -> int | None:
-    """Signed shares held by `judged_held`, read now. Read only."""
-    from backend.services.order_recovery import broker_positions
-    return judged_held(broker_positions(client), traded_net_by_symbol(client), symbol)
+def judge_held(symbol: str, positions: dict[str, int] | None, traded: dict[str, int] | None,
+               carried: dict[str, int] | None, *, last_good: int | None = None,
+               disagree: bool = False) -> tuple[int | None, str]:
+    """(signed shares held, which way it was told). Pure.
+
+    With today's snapshot and the trade book: snapshot + today's net fills (BOOKS); if
+    ``disagree`` (the positions row has differed for two cycles) the smaller of that and the
+    row. Trade book down: the positions row, with the smaller of it and ``last_good`` if
+    there is one (POSITIONS). No snapshot yet: the positions row, else the trade book
+    (NO_SNAPSHOT). None: can't be told."""
+    row = None if positions is None else positions.get(symbol)
+    if carried is None:
+        if row is not None:
+            return row, NO_SNAPSHOT
+        if traded is not None and symbol in traded:
+            return traded[symbol], NO_SNAPSHOT
+        if positions is not None and traded is not None:
+            return 0, NO_SNAPSHOT
+        return None, HELD_UNKNOWN
+    if traded is not None:
+        books = carried.get(symbol, 0) + traded.get(symbol, 0)
+        if disagree and row is not None:
+            return _smaller(books, row), BOOKS
+        return books, BOOKS
+    if row is None:
+        return None, HELD_UNKNOWN
+    return (row if last_good is None else _smaller(row, last_good)), POSITIONS
+
+
+def held_judgement(account_id, symbol: str, positions, traded, carried
+                   ) -> tuple[int | None, str]:
+    """`judge_held` with this process's memory: the last held the books gave, and whether the
+    positions row has differed for `DISAGREE_CYCLES` cycles in a row."""
+    key = (str(account_id), _day(), symbol)
+    held, basis = judge_held(symbol, positions, traded, carried,
+                             last_good=_last_good.get(key),
+                             disagree=_disagree.get(key, 0) >= DISAGREE_CYCLES)
+    if basis == BOOKS:
+        _last_good[key] = carried.get(symbol, 0) + traded.get(symbol, 0)
+    return held, basis
+
+
+async def cross_check(account_id, positions, traded, carried) -> None:
+    """Once per sweep cycle: for each symbol, does FYERS' positions row say what the
+    snapshot and the trade book say? Two cycles in a row it does not: CRITICAL alert, and
+    from then on the smaller of the two is used (until they agree again). A missing row, an
+    unreadable book or no snapshot says nothing."""
+    if positions is None or traded is None or carried is None:
+        return
+    day = _day()
+    for symbol in set(positions) | set(traded) | set(carried):
+        key = (str(account_id), day, symbol)
+        row = positions.get(symbol)
+        if row is None:
+            _disagree.pop(key, None)
+            continue
+        books = carried.get(symbol, 0) + traded.get(symbol, 0)
+        if row == books:
+            _disagree.pop(key, None)
+            continue
+        _disagree[key] = _disagree.get(key, 0) + 1
+        if _disagree[key] == DISAGREE_CYCLES:
+            await send_critical_alert(
+                f"held-disagrees:{account_id}:{symbol}",
+                f"{symbol} (account {account_id}): FYERS' positions show {row} but the "
+                f"carried-in position ({carried.get(symbol, 0)}) and today's trades "
+                f"({traded.get(symbol, 0)}) make {books}, two checks in a row. The smaller is "
+                f"used for stop-losses until they agree. Check FYERS.")
+
+
+async def carried_in(account_id) -> dict[str, int] | None:
+    """What the account carried into today (IST): {symbol: signed net}, {} if it was flat.
+    The database first, else the order journal; None if neither has today's snapshot."""
+    day = _day()
+    try:
+        async with get_async_session() as s:
+            row = (await s.execute(
+                text("SELECT positions, taken_at FROM carried_in_snapshots "
+                     "WHERE account_id = :a AND trade_date = :d"),
+                {"a": str(account_id), "d": datetime.fromisoformat(day).date()})).first()
+        if row is not None and _row_is_current(row[1]):
+            raw = row[0]
+            return {k: int(v) for k, v in (json.loads(raw) if isinstance(raw, str)
+                                           else raw).items()}
+    except Exception as exc:
+        logger.warning("Carried-in snapshot not readable from the database: %s", exc)
+    return journal_carried(account_id, day)
+
+
+def _journal_begun() -> tuple[bool, datetime | None]:
+    """(can the journal's start be told, when the journal in use began)."""
+    try:
+        contents = _journaled()
+    except OSError:
+        return False, None
+    if contents.begun is None:
+        # (no journal at all is told: it began never; a damaged one can't be told)
+        return not contents.damaged, None
+    return True, contents.begun
+
+
+def _row_is_current(taken_at: datetime) -> bool:
+    """A snapshot row in the database is this journal's own only if it was taken after the
+    journal in use began (the journal has its line, or the line could not be written). A row
+    from before it is not vouched for, and the journal's own CARRIED line (here or in
+    today's archive) is looked for instead. A journal that can't be read leaves the
+    database's word standing."""
+    told, begun = _journal_begun()
+    if not told:
+        return True
+    return begun is not None and taken_at >= begun
+
+
+SNAPSHOT_FROM = time(9, 15)         # IST: when the monitor takes the day's snapshot
+_late_pending: dict[str, tuple[str, dict[str, int]]] = {}   # account -> (day, a late attempt)
+
+
+async def ensure_snapshot(client, account_id) -> bool:
+    """Today's snapshot of what the account carried in exists (taken now if it did not).
+    carried = FYERS' positions less today's net fills, per symbol, from one pass over both
+    (at the open there are no fills, so it is the positions; after a restart in the day the
+    fills are taken off). Both books must be readable, and a symbol with fills but no
+    positions row (it can trail) waits. Written to the journal, then the database. False:
+    no snapshot, and no new entry for the account until there is one."""
+    account_id = str(account_id)
+    if await carried_in(account_id) is not None:
+        return True
+    positions, traded = positions_net(client), traded_net_by_symbol(client)
+    if positions is None or traded is None:
+        logger.warning("Carried-in snapshot for account %s not taken: FYERS' %s can't be "
+                       "read", account_id, "positions" if positions is None else "trade book")
+        return False
+    carried = {}
+    for symbol in set(positions) | set(traded):
+        fills = traded.get(symbol, 0)
+        if symbol not in positions:
+            if fills:
+                logger.warning("Carried-in snapshot for account %s waits: %s has fills but "
+                               "no positions row yet", account_id, symbol)
+                return False
+            continue
+        if positions[symbol] - fills:
+            carried[symbol] = positions[symbol] - fills
+    late = bool(traded)
+    day = _day()
+    if late:
+        # Trading has begun, and the positions can trail the trade book (low or high): a
+        # wrong figure saved now would hold for the whole day. Two attempts, a cycle apart,
+        # must compute the same carried-in before it is saved.
+        if _late_pending.get(account_id) != (day, carried):
+            _late_pending[account_id] = (day, dict(carried))
+            logger.warning("Carried-in snapshot for account %s taken late: %s, saved when the "
+                           "next attempt agrees", account_id, carried or "nothing carried")
+            return False
+    saved = True
+    try:
+        _journal_carried(account_id, day, late, carried)
+    except OSError as exc:
+        saved = False
+        logger.error("Order journal: could not record the carried-in snapshot: %s", exc)
+    try:
+        # (A row from before the journal in use began is not current: replaced.)
+        _, begun = _journal_begun()
+        async with get_async_session() as s:
+            await s.execute(
+                text("INSERT INTO carried_in_snapshots (account_id, trade_date, positions, late) "
+                     "VALUES (:a, :d, CAST(:p AS jsonb), :l) "
+                     "ON CONFLICT (account_id, trade_date) DO UPDATE SET "
+                     "positions = EXCLUDED.positions, late = EXCLUDED.late, taken_at = NOW() "
+                     "WHERE carried_in_snapshots.taken_at < :begun"),
+                {"a": account_id, "d": datetime.fromisoformat(day).date(),
+                 "p": json.dumps(carried), "l": late,
+                 "begun": begun or datetime.min.replace(tzinfo=timezone.utc)})
+            await s.commit()
+        saved = True
+    except Exception as exc:
+        logger.error("Carried-in snapshot not saved in the database: %s", exc)
+    if not saved:
+        return False
+    if late:
+        logger.warning("Account %s: today's carried-in snapshot was taken after trading had "
+                       "begun, as FYERS' positions less today's fills (%s)",
+                       account_id, carried or "nothing carried")
+    return True
+
+
+async def held_from_fyers(client, account_id, symbol: str) -> int | None:
+    """Signed shares held (`judge_held`), read now. Read only."""
+    carried = await carried_in(account_id)
+    held, _ = held_judgement(account_id, symbol, positions_net(client),
+                             traded_net_by_symbol(client), carried)
+    return held
 
 
 # send's and modify_stop's refusal of a stop-loss that FYERS does not show room for.
@@ -2441,14 +2714,15 @@ async def stop_lock(account_id, symbol: str):
         lock.release()
 
 
-def stop_room(client, symbol: str, side: int, quantity: int) -> str | None:
+async def stop_room(client, account_id, symbol: str, side: int, quantity: int) -> str | None:
     """Why ``quantity`` more shares of stop-loss on ``side`` may not be put at FYERS:
     with every working stop there on that side (ours or the user's) they must not exceed
-    what is held. None if they don't. ``quantity`` 0: the stops as they are (for a change)."""
-    held = held_from_fyers(client, symbol)
+    what is held (`judge_held`). None if they don't. ``quantity`` 0: the stops as they are
+    (for a change)."""
+    held = await held_from_fyers(client, account_id, symbol)
     if held is None:
-        return ("what FYERS holds can't be read (its trade book, or its positions for a "
-                "carried position)")
+        return ("what FYERS holds can't be read (its trade book and positions, with today's "
+                "carried-in snapshot)")
     stops = working_stops_in(client, symbol)
     if stops is None:
         return "FYERS' order book can't be read, so its working stops can't be counted"
@@ -2460,12 +2734,12 @@ def stop_room(client, symbol: str, side: int, quantity: int) -> str | None:
     return None
 
 
-async def wait_until_held(client, symbol: str, side: int, quantity: int,
+async def wait_until_held(client, account_id, symbol: str, side: int, quantity: int,
                           polls: int = 6, pause: float = 0.5) -> None:
     """Give a market entry a moment to show in the trade book, before its stop-loss is
     checked against it. ``side``: the entry's (1 bought, -1 sold)."""
     for attempt in range(polls):
-        held = held_from_fyers(client, symbol)
+        held = await held_from_fyers(client, account_id, symbol)
         if held is not None and held * side >= quantity:
             return
         if attempt < polls - 1:
@@ -2629,7 +2903,8 @@ async def modify_stop(client, account_id, order_id, stop_price: float) -> StopCh
     try:
         # The room check and the change under the symbol's stop lock (see send_stop).
         async with stop_lock(account_id, intent.symbol):
-            why = stop_room(client, intent.symbol, int((intent.payload or {}).get("side") or 0), 0)
+            why = await stop_room(client, account_id, intent.symbol,
+                                  int((intent.payload or {}).get("side") or 0), 0)
             if why is not None:
                 await send_critical_alert(
                     f"stop-not-moved:{account_id}:{intent.symbol}",

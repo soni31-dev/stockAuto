@@ -105,8 +105,10 @@ async def lifespan(app: FastAPI):
         # on) every hold FYERS doesn't positively show settled.
         try:
             from backend.api.routes.paper_trading import _get_all_fyers_clients
-            from backend.services.stop_watchdog import sweep_holds
+            from backend.services.stop_watchdog import sweep_holds, take_snapshots
             await sweep_holds(_get_all_fyers_clients())
+            # What each account carried into the day, if it is past 09:15 and none was taken.
+            await take_snapshots(_get_all_fyers_clients())
         except Exception as e:
             logger.warning("Symbol hold check failed (non-fatal): %s", e)
 

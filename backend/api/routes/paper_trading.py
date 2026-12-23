@@ -1575,6 +1575,17 @@ async def _load_books(mode: str, clients: dict, scan_result: dict) -> dict[str, 
             async with get_async_session() as session:
                 settings = await load_settings(session, account_id, mode)
                 held = await open_positions(session, account_id, mode)
+            # What is held is worked out from what the account carried into the day: no new
+            # entry until that snapshot exists (the monitor takes it from 09:15 and retries;
+            # taken here too if it is missing and FYERS can be read).
+            if mode == LIVE and not await orders.ensure_snapshot(manager, account_id):
+                scan_result["errors"].append("carried-in snapshot not taken yet")
+                await send_critical_alert(
+                    f"carried-in:{account_id}",
+                    f"No new trades for account {account_id}: today's snapshot of what it "
+                    f"carried in is not taken yet (FYERS' positions or trade book can't be "
+                    f"read). It is retried every scan and every monitor cycle.")
+                continue
             books[account_id] = _Book(account_id, settings, manager, held)
         except Exception as exc:
             if not isinstance(exc, SettingsUnavailable):
