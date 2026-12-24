@@ -1,15 +1,15 @@
 # V1 core acceptance target
 
-Base commit `f5ace6b5` on `fix/live-test-findings`. The lock is `target-v1-core-locked`. The tests describe the desired behavior. All broker operations use fakes. No FYERS account is required.
+Base commit `f5ace6b5` on `fix/live-test-findings`. The revised lock is `target-v1-core-locked-2`. The original `target-v1-core-locked` remains at `abb7687`. The tests describe the desired behavior. All broker operations use fakes. No FYERS account is required.
 
 | Decision | Failing cases on the base | Passing controls |
 |---|---:|---:|
 | Entry switches and protection | 16 | 4 |
 | Ownership | 10 | 1 |
-| Exit decisions | 6 | 1 |
-| Strategy and settings | 6 | 1 |
+| Exit decisions | 12 | 3 |
+| Strategy and settings | 11 | 2 |
 | Backtest parity | 2 | 0 |
-| **Total** | **40** | **7** |
+| **Total** | **51** | **10** |
 
 Each row below names a test in [tests/acceptance/v1_core](../tests/acceptance/v1_core). A passing control protects something that already works. Parameterized cases give the counts above.
 
@@ -27,6 +27,8 @@ Each row below names a test in [tests/acceptance/v1_core](../tests/acceptance/v1
 | `test_account_kill_does_not_liquidate` | Account kill should leave the trade and stop intact. It currently cancels protection and sells. |
 | `test_switch_keeps_managing_both_modes` | Open matching trades before flipping each switch. A stop hit, target, partial and trail must still work. Global kill skips the scan. Live off skips live management. All eight combinations fail. |
 | `test_protective_close_with_entries_disabled` | With kill on and live off, both the loss-limit breach and square-off still close both modes when invoked. Both controls pass. |
+
+The `live_enabled` fixture turns on the dashboard switch in the test database and verifies it before opening live positions. The rejection test turns it off only for the live-off case, so the kill case must block entries on its own. The mixed-ownership square-off test enables it before buying the ten app-owned shares.
 
 The startup tests pause automatic clock ticks and invoke registered jobs directly. A separate control runs the same startup with kill off to distinguish disabled scheduling from a broken fixture.
 
@@ -54,6 +56,15 @@ The startup tests pause automatic clock ticks and invoke registered jobs directl
 | `test_partial_and_trail_on_same_candle` | Both modes must halve once and agree on the remaining stop. Today paper trails immediately to ₹101 while live stops at ₹100. |
 | `test_one_shared_stop_decision` | Observe the same core decision function returning a stop-loss reason for both positions. Today two inline branches produce the results independently. |
 
+### Entries outside the scan
+
+A rejected sell in the one-share test leaves a protected position for normal management. The tests exercise that handoff and a separate ten-share entry through the live executor. Both use the account’s LIVE profile, with the same ₹100 entry and ₹2 initial risk.
+
+| Test | What must happen and what fails today |
+|---|---|
+| `test_non_scan_entry_uses_live_target` | Both entry paths must close at ₹103 for 1.5R and stay open through ₹104 for a 3R target of ₹106. Both currently follow 2R. |
+| `test_non_scan_entry_respects_trailing_switch` | Count only changes after the test order's one-tick check and stop restoration. At ₹103, trailing off must preserve the existing trigger. Both paths move it to ₹99.50. The enabled controls pass. |
+
 ## 4. Keep only strategy inputs that affect real decisions
 
 [Strategy tests](../tests/acceptance/v1_core/test_strategy.py) use identical seeded candles and change one input at a time.
@@ -65,6 +76,13 @@ The startup tests pause automatic clock ticks and invoke registered jobs directl
 | Remove the ORB signal | The opening-range service can store data, but the running scheduler never calls its capture method. The dashboard route reads ranges. The paper-only branch at 2717 depends on a prepopulated range. `test_no_dead_scan_sources[orb_ranges]` still sees this dependency inside the old entry window. |
 | Remove retired settings | `test_retired_controls_absent_from_settings_api` and `test_retired_controls_absent_from_settings_ui` check the configuration feed and editor sources. The API still exposes ORB parameters and ConfigPanel still declares the category. |
 | Use saved scoring weights | The six-dimension engine accepts weights, but the scan creates it with defaults at 1853. `test_saved_weights_change_the_entry_decision` moves all weight from zero RSI to perfect EMA. Today the score distribution and decision stay the same. |
+
+### Remove the smart time-stop entirely
+
+- `test_no_smart_time_stop_calls` checks production Python call sites, including disabled branches. The paper scan still calls the evaluator.
+- `test_fading_momentum_is_not_an_exit` holds price near entry and supplies a negative MACD histogram as RSI falls. The current scan closes with `SMART_TIME_STOP`. Supplying the indicator isolates the rule from the scan's missing MACD period arguments, which otherwise raise a caught error.
+- `test_no_smart_time_stop_db_defaults` and `test_no_smart_time_stop_fallback` check the migrated database and Python defaults. Three database parameters and a fallback configuration remain.
+- `test_no_smart_time_stop_in_config_api` checks the feed that populates Safety Filters. It still exposes all three settings. `test_no_smart_time_stop_in_settings_ui` also checks for hardwired controls. That control passes because the editor generates fields from the API.
 
 ## 5. Make the backtest match a paper replay
 

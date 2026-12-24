@@ -197,13 +197,13 @@ async def test_switch_keeps_managing_both_modes(open_pair, monkeypatch, switch, 
 
 
 @pytest.mark.parametrize("switch", ["kill", "live_off"])
-async def test_switch_rejects_fresh_live_entry(world, switch):
+async def test_switch_rejects_fresh_live_entry(live_enabled, switch):
     """Even an entry reaching the final order gate must respect the operator switch."""
     if switch == "kill":
         kill_switch.get_kill_switch_manager().stop_all()
     else:
-        # reset_db leaves the dashboard toggle OFF and the test server permissive.
         async with get_async_session() as db:
+            await pt.toggle_live_trading(username="admin", db=db)
             assert not (await pt.load_preflight_config(db)).enabled
     broker = FakeBroker()
     await orders.send(client_for(broker), ACCOUNT_ID, MARKET, orders.ENTRY)

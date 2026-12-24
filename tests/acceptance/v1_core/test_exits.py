@@ -110,3 +110,80 @@ async def test_exit_settings_round_trip(world, monkeypatch):
     account = next(a for a in data["accounts"] if a["account_id"] == ACCOUNT_ID)
     for mode, values in wanted.items():
         assert {k: account[mode].get(k) for k in values} == values
+
+
+@pytest.fixture(params=["test_order", "executor"])
+def managed_live_position(request, live_enabled, monkeypatch):
+    """Enter outside the scan, including the real test-order handoff after a rejected sell."""
+    from backend.database import get_async_session
+    from backend.services import live_test_order
+    from backend.services.trading_account import save_settings
+    from tests.fake_broker import client_for
+    from tests.market_sim import ACCOUNT_ID, SETTINGS, SimulatedDay
+    from tests.test_order_paths_e2e import PricedBroker
+    from tests.test_order_safety import enter
+
+    async def open_trade(target_r, trailing_enabled):
+        settings = dict(SETTINGS, target_r=target_r, trailing_enabled=trailing_enabled,
+                        partial_exit_1r=False, min_net_rr=1)
+        async with get_async_session() as db:
+            await save_settings(db, ACCOUNT_ID, "LIVE", settings, "acceptance")
+
+        day = SimulatedDay({SYMBOL: []})
+        day.install(monkeypatch)
+        day.now = day.now.replace(hour=11, minute=0)
+        now = int(day.now.replace(hour=15).timestamp())
+        broker = PricedBroker(day, [
+            [now - 300, 101, 103, 99.5, 102, 1000],
+            [now, 103, 103, 103, 103, 10],
+        ])
+        client = client_for(broker)
+        monkeypatch.setattr(pt, "_get_fyers_client", lambda: broker)
+        monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: {ACCOUNT_ID: client})
+        if request.param == "test_order":
+            broker.answers = ["ok", "ok", "reject", "ok"]
+            result = await live_test_order.run(client, ACCOUNT_ID, SYMBOL, "admin")
+            assert not result["passed"]
+            assert any(s["step"] == "stop-loss put back" and s["ok"] for s in result["steps"])
+            assert broker.net[SYMBOL] == 1
+        else:
+            assert (await enter(client)).success
+            assert broker.net[SYMBOL] == 10
+
+        [position] = await positions()
+        [stop] = broker.working_stops
+        assert position.status == "OPEN" and position.sl_order_id == stop["id"]
+        assert position.entry_price == 100 and position.initial_sl_distance == 2
+        day.now = day.now.replace(hour=15)
+        return broker
+
+    return open_trade
+
+
+@pytest.mark.parametrize("target_r", [1.5, 3])
+async def test_non_scan_entry_uses_live_target(managed_live_position, target_r):
+    """With ₹2 initial risk, exit at the saved multiple on either side of the old 2R."""
+    broker = await managed_live_position(target_r, trailing_enabled=False)
+    quantity = broker.net[SYMBOL]
+    broker.price = 104 if target_r == 3 else 102
+    await pt._execute_paper_scan()
+    assert broker.net[SYMBOL] == quantity, "closed before the account target"
+    broker.price = 100 + 2 * target_r
+    await pt._execute_paper_scan()
+    assert broker.net[SYMBOL] == 0 and not broker.working_stops
+    [position] = await positions()
+    assert position.status == "CLOSED" and position.exit_price == broker.price
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_non_scan_entry_respects_trailing_switch(managed_live_position, enabled):
+    """The test order's own one-tick probe is separate from subsequent scan trailing."""
+    broker = await managed_live_position(target_r=3, trailing_enabled=enabled)
+    [stop] = broker.working_stops
+    trigger = stop["stopPrice"]
+    changes = len(broker.modified)
+    broker.price = 103
+    await pt._execute_paper_scan()
+    [current] = broker.working_stops
+    assert current["stopPrice"] == (99.5 if enabled else trigger)
+    assert len(broker.modified) == changes + int(enabled)
