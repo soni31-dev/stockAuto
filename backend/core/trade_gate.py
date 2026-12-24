@@ -14,9 +14,6 @@ from backend.core.trading_settings import TradingSettings
 
 D = Decimal
 
-# Trades exit in full at this multiple of the entry-to-stop distance.
-TARGET_R = 2
-
 # Which group of rules rejected a trade; these are the funnel stages.
 LIMITS, CHARGES, LOSS_LIMIT = "limits", "charges", "loss_limit"
 
@@ -61,9 +58,9 @@ def _rs(value: Decimal) -> str:
     return f"₹{value:,.2f}".removesuffix(".00")
 
 
-def target_price(direction: str, entry, stop) -> Decimal:
+def target_price(direction: str, entry, stop, target_r=TradingSettings.target_r) -> Decimal:
     entry, stop = D(str(entry)), D(str(stop))
-    reward = abs(entry - stop) * TARGET_R
+    reward = abs(entry - stop) * D(str(target_r))
     return entry + reward if direction.upper() == "LONG" else entry - reward
 
 
@@ -77,6 +74,7 @@ def net_pnl(direction: str, entry, exit_price, quantity: int) -> tuple[Decimal, 
 
 def outcome_at_target(
     direction: str, entry, stop, quantity: int, partial_exit: bool,
+    target_r=TradingSettings.target_r,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """(gross, charges, net) if the trade works out.
 
@@ -86,9 +84,10 @@ def outcome_at_target(
     entry, stop = D(str(entry)), D(str(stop))
     long = direction.upper() == "LONG"
     one_r = entry + abs(entry - stop) * (1 if long else -1)
-    half = quantity // 2 if partial_exit else 0
+    # A target at or before 1R is reached before there is anything to halve at.
+    half = quantity // 2 if partial_exit and target_r > 1 else 0
     exits = [(price, q) for price, q in (
-        (one_r, half), (target_price(direction, entry, stop), quantity - half)) if q]
+        (one_r, half), (target_price(direction, entry, stop, target_r), quantity - half)) if q]
     gross = sum((price - entry) * q for price, q in exits) * (1 if long else -1)
     charges = costs_with_exits(entry, exits, direction).charges
     return gross, charges, gross - charges
@@ -156,9 +155,9 @@ def plan_trade(
                     f"{_rs(settings.max_risk_per_trade)}, even at the minimum trade value")
 
     # --- Worth it after charges? ---
-    target = target_price(direction, entry, stop)
+    target = target_price(direction, entry, stop, settings.target_r)
     _, charges, profit = outcome_at_target(
-        direction, entry, stop, quantity, settings.partial_exit_1r)
+        direction, entry, stop, quantity, settings.partial_exit_1r, settings.target_r)
     loss = loss_at_stop(quantity)
     rr = (profit / loss).quantize(D("0.01")) if loss > 0 else D(0)
 

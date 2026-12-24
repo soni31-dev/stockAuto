@@ -3,7 +3,7 @@
 Story 17.1: Paper Trading Mode with Realistic Fills and Slippage
 """
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Double, Integer, String, event, func
+from sqlalchemy import Numeric, BigInteger, Boolean, DateTime, Double, Integer, String, event, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -41,6 +41,11 @@ class PaperPosition(Base):
     # Set when the trade closes (see record_closed_trade_costs). pnl is gross.
     charges: Mapped[float | None] = mapped_column(Double, nullable=True)
     net_pnl: Mapped[float | None] = mapped_column(Double, nullable=True)
+    # The exit settings when this was opened (core/exit_decision.py).
+    target_r: Mapped[float] = mapped_column(Numeric(6, 2), default=2, server_default="2")
+    trailing_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    # 1R per share, fixed at entry (older rows: from the target).
+    initial_sl_distance: Mapped[float | None] = mapped_column(Numeric(12, 4), nullable=True)
     # The "partial exit at 1R" setting when this was opened.
     partial_exit_1r: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false"

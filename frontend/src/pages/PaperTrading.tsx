@@ -488,7 +488,7 @@ export default function PaperTrading() {
                       <td className="px-3 py-2">
                         <span className={`px-1.5 py-0.5 rounded text-xs ${
                           p.exit_reason === 'STOP_LOSS' ? 'bg-loss/20 text-loss' :
-                          p.exit_reason === 'TARGET_2R' ? 'bg-profit/20 text-profit' :
+                          p.exit_reason?.startsWith('TARGET_') ? 'bg-profit/20 text-profit' :
                           p.exit_reason === 'PARTIAL_1R' ? 'bg-blue-500/20 text-blue-400' :
                           p.exit_reason === 'AUTO_SQUAREOFF' ? 'bg-yellow-500/20 text-yellow-400' :
                           'bg-muted text-muted-foreground'

@@ -9,7 +9,7 @@ from sqlalchemy import or_, select, text
 
 from backend.core.charges import trade_charges
 from backend.core.trade_gate import AccountState
-from backend.core.trading_settings import ALL_NAMES, PAPER, TradingSettings, parse_settings
+from backend.core.trading_settings import ALL_NAMES, DEFAULTED_NAMES, PAPER, TradingSettings, parse_settings
 from backend.models.paper_position import PaperPosition
 from backend.models.position import Position
 
@@ -53,8 +53,11 @@ async def save_settings(
     available_funds: Decimal | None = None,
 ) -> TradingSettings:
     """Validate, store, and audit every changed field, all in one transaction."""
-    new = parse_settings(values, available_funds)
     old = await _settings_row(session, account_id, mode)
+    # A setting with a default, left out of the request, keeps its saved value.
+    kept = {name: old[name] for name in DEFAULTED_NAMES
+            if name in (old or {}) and name not in values}
+    new = parse_settings({**values, **kept}, available_funds)
 
     columns = ", ".join(ALL_NAMES)
     await session.execute(

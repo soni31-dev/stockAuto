@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.api.dependencies import get_current_user, get_db
 from backend.core.config import get_settings
 from backend.core.trading_settings import (
-    DEFAULT_CONFIDENCE_THRESHOLD, FIELD_NAMES, FLAG_NAMES, LABELS, LIVE, MODES, PAPER, InvalidSettings,
+    DEFAULT_CONFIDENCE_THRESHOLD, FLAG_NAMES, LABELS, LIVE, MODES, NUMBER_NAMES, PAPER, InvalidSettings,
 )
 from backend.models.account import Account
 from backend.services.trading_account import (
@@ -58,7 +58,7 @@ def _profile(row: dict | None) -> dict | None:
     if row is None:
         return None
     return {
-        **{f: float(row[f]) for f in FIELD_NAMES},
+        **{f: float(row[f]) for f in NUMBER_NAMES},
         **{f: bool(row[f]) for f in FLAG_NAMES},
         "updated_by": row["updated_by"], "updated_at": row["updated_at"].isoformat(),
     }

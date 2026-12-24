@@ -19,6 +19,7 @@ const FIELDS: { name: string; unit: string; hint: string }[] = [
   { name: 'max_open_positions', unit: '', hint: 'Open at the same time' },
   { name: 'max_trades_per_day', unit: '', hint: 'New trades per day' },
   { name: 'min_net_profit', unit: '₹', hint: 'At the target, after charges' },
+  { name: 'target_r', unit: 'R', hint: 'Exit all at this multiple of the risk to the stop' },
   { name: 'min_net_rr', unit: ': 1', hint: 'Net profit at target ÷ net loss at stop' },
   { name: 'confidence_threshold', unit: '/ 100', hint: 'Lowest score that is traded' },
 ]
@@ -47,10 +48,12 @@ export default function SettingsForm({
       name,
       saved
         ? String(saved[name as keyof TradingProfile])
-        : name === 'confidence_threshold' ? String(defaultConfidence) : '',
+        : name === 'confidence_threshold' ? String(defaultConfidence)
+          : name === 'target_r' ? '2' : '',
     ]))
   )
   const [partialExit, setPartialExit] = useState(saved?.partial_exit_1r ?? false)
+  const [trailing, setTrailing] = useState(saved?.trailing_enabled ?? true)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [message, setMessage] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -63,7 +66,7 @@ export default function SettingsForm({
     setMessage(null)
     try {
       await api.put(`/api/v1/trading-settings/${accountId}/${mode}`, {
-        values: { ...values, partial_exit_1r: partialExit },
+        values: { ...values, partial_exit_1r: partialExit, trailing_enabled: trailing },
         confirm: mode === 'LIVE' ? LIVE_CONFIRM_PHRASE : undefined,
       })
       toast.success(`${mode} settings saved for ${accountName}`)
@@ -168,6 +171,27 @@ export default function SettingsForm({
                 charges. Set the minimum reward:risk below 1.5.
               </p>
             )}
+          </div>
+
+          <div>
+            <label htmlFor={`${mode}-trailing_enabled`} className="text-sm font-medium flex items-center gap-2">
+              <input
+                id={`${mode}-trailing_enabled`}
+                type="checkbox"
+                className="h-4 w-4 accent-primary"
+                checked={trailing}
+                disabled={readOnly || saving}
+                aria-describedby={`${mode}-trailing_enabled-help`}
+                onChange={(e) => {
+                  setTrailing(e.target.checked)
+                  setConfirming(false)
+                }}
+              />
+              {labels.trailing_enabled}
+            </label>
+            <p id={`${mode}-trailing_enabled-help`} className="text-xs text-muted-foreground mt-1">
+              On: once the profit equals the risk, move the stop to the previous candle.
+            </p>
           </div>
 
           {confirming ? (

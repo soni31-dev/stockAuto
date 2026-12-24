@@ -59,6 +59,8 @@ class LiveTradeRequest:
     pattern_name: str
     confidence_score: int
     partial_exit_1r: bool = False
+    target_r: float = 2.0
+    trailing_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -363,6 +365,8 @@ async def protect_entry(
             initial_sl_distance=Decimal(str(sl_distance)),
             opened_at=datetime.now(timezone.utc),
             partial_exit_1r=request.partial_exit_1r,
+            target_r=Decimal(str(request.target_r)),
+            trailing_enabled=request.trailing_enabled,
         )
         db.add(position)
         await db.commit()

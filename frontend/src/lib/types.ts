@@ -372,6 +372,8 @@ export interface TradingProfile {
   min_net_rr: number
   confidence_threshold: number
   partial_exit_1r: boolean
+  target_r: number
+  trailing_enabled: boolean
   updated_by: string
   updated_at: string
 }

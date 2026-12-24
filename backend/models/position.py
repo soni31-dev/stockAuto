@@ -58,6 +58,9 @@ class Position(Base):
     # Set when the trade closes (see record_closed_trade_costs). pnl is gross.
     charges: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
     net_pnl: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
+    # The exit settings when this was opened (core/exit_decision.py).
+    target_r: Mapped[float] = mapped_column(Numeric(6, 2), default=2, server_default="2")
+    trailing_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     # The "partial exit at 1R" setting when this was opened.
     partial_exit_1r: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false"

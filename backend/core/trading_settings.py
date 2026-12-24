@@ -25,6 +25,8 @@ LABELS = {
     "min_net_rr": "Minimum reward:risk",
     "confidence_threshold": "Confidence threshold",
     "partial_exit_1r": "Partial exit at 1R",
+    "target_r": "Target (R)",
+    "trailing_enabled": "Trail the stop after 1R",
 }
 _INTEGERS = {"max_open_positions", "max_trades_per_day", "confidence_threshold"}
 _MAX_VALUE = Decimal("1000000000")  # Rs 100 crore: well inside the columns
@@ -45,11 +47,21 @@ class TradingSettings:
     confidence_threshold: int = DEFAULT_CONFIDENCE_THRESHOLD
     # Sell half at 1R and run the rest to the target, or run it all.
     partial_exit_1r: bool = False
+    # The whole position exits at this multiple of the entry-to-stop distance.
+    target_r: Decimal = Decimal("2")
+    # Once 1R up, the stop follows the previous candle.
+    trailing_enabled: bool = True
 
 
-FLAG_NAMES = ("partial_exit_1r",)
-FIELD_NAMES = tuple(f.name for f in fields(TradingSettings) if f.name not in FLAG_NAMES)
-ALL_NAMES = FIELD_NAMES + FLAG_NAMES
+FLAG_NAMES = ("partial_exit_1r", "trailing_enabled")
+_FLAG_DEFAULTS = {"partial_exit_1r": False, "trailing_enabled": True}
+# Numbers that have a default; the rest must be entered.
+_OPTIONAL = {"target_r": Decimal("2")}
+FIELD_NAMES = tuple(f.name for f in fields(TradingSettings)
+                    if f.name not in FLAG_NAMES and f.name not in _OPTIONAL)
+NUMBER_NAMES = FIELD_NAMES + tuple(_OPTIONAL)
+ALL_NAMES = NUMBER_NAMES + FLAG_NAMES
+DEFAULTED_NAMES = tuple(_OPTIONAL) + tuple(_FLAG_DEFAULTS)
 _FLAG_VALUES = {"true": True, "false": False}
 
 
@@ -73,10 +85,11 @@ def parse_settings(values: dict, available_funds: Decimal | None = None) -> Trad
     errors: dict[str, str] = {}
     parsed: dict = {}
 
-    for name in FIELD_NAMES:
+    for name in NUMBER_NAMES:
         label = LABELS[name]
         try:
-            value = Decimal(str(values[name]).strip())
+            raw = values.get(name, _OPTIONAL[name]) if name in _OPTIONAL else values[name]
+            value = Decimal(str(raw).strip())
         except (KeyError, InvalidOperation):
             errors[name] = f"{label} is required and must be a number"
             continue
@@ -87,7 +100,7 @@ def parse_settings(values: dict, available_funds: Decimal | None = None) -> Trad
                 errors[name] = f"{label} must be between 0 and 100"
         elif value <= 0:
             errors[name] = f"{label} must be greater than 0"
-        elif value > (_MAX_RR if name == "min_net_rr" else _MAX_VALUE):
+        elif value > (_MAX_RR if name in ("min_net_rr", "target_r") else _MAX_VALUE):
             errors[name] = f"{label} is too large"
         if name in errors:
             continue
@@ -103,7 +116,7 @@ def parse_settings(values: dict, available_funds: Decimal | None = None) -> Trad
             parsed[name] = round(value, 2)  # "35000" and "35000.00" read the same
 
     for name in FLAG_NAMES:
-        value = _FLAG_VALUES.get(str(values.get(name, False)).strip().lower())
+        value = _FLAG_VALUES.get(str(values.get(name, _FLAG_DEFAULTS[name])).strip().lower())
         if value is None:
             errors[name] = f"{LABELS[name]} must be on or off"
         else:

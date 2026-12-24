@@ -37,9 +37,9 @@ from backend.core.sector_flow import (
     fetch_latest_sector_flow,
 )
 from backend.core.sector_limits import check_sector_limits
-from backend.core.smart_time_stop import evaluate_smart_time_stop
 from backend.core.tick_size import round_stop, round_to_tick
-from backend.core.trade_gate import CHARGES, LIMITS, TARGET_R, Skip, plan_trade
+from backend.core.exit_decision import PARTIAL_1R, ExitDecision, decide_exit, trail_level
+from backend.core.trade_gate import CHARGES, LIMITS, Skip, plan_trade
 from backend.core.trading_settings import LIVE, PAPER, TradingSettings
 from backend.core.symbol_cooldown import (
     evaluate_cooldown,
@@ -1025,19 +1025,105 @@ def record_closed(position: Position, price: float | None, why: str) -> None:
             sign * (price - float(position.entry_price)) * position.quantity, 2)
 
 
+def _today_candles(client, symbol: str) -> list:
+    """Today's 5-minute candles; none if they can't be read (stops still work)."""
+    try:
+        resp = client.history(data={
+            "symbol": symbol, "resolution": "5", "date_format": "1",
+            "range_from": str(date.today()), "range_to": str(date.today()),
+            "cont_flag": "1",
+        })
+        return resp.get("candles", []) or []
+    except Exception as exc:
+        logger.debug("No candles for %s: %s", symbol, exc)
+        return []
+
+
+def _exit_decision(
+    client, position, price: float, *, stop, risk, partial_done: bool,
+) -> ExitDecision:
+    """Gather a paper or live position's facts and ask the one exit decision."""
+    return decide_exit(
+        symbol=position.symbol, direction=position.direction, entry=position.entry_price,
+        stop=stop, risk=risk, target_r=position.target_r, price=price,
+        quantity=int(position.quantity), partial_exit=position.partial_exit_1r,
+        partial_done=partial_done, trailing=position.trailing_enabled,
+        candles=lambda: _today_candles(client, position.symbol),
+    )
+
+
+def _paper_risk(pos) -> float:
+    """1R per share, fixed at entry. Older rows have only the target, or the stop."""
+    if pos.initial_sl_distance:
+        return float(pos.initial_sl_distance)
+    if pos.target_price:
+        return abs(pos.target_price - pos.entry_price) / float(pos.target_r)
+    return abs(pos.entry_price - pos.stop_loss)
+
+
+def _apply_paper_exit(session, pos, decision: ExitDecision, scan_result: dict) -> None:
+    """Simulated fills for the exit decision."""
+    sign = 1 if pos.direction == "LONG" else -1
+    per_share = sign * (decision.price - pos.entry_price)
+
+    if decision.reason == PARTIAL_1R:
+        half = decision.quantity
+        pos.quantity -= half
+        pos.slippage_applied = 1.0  # Mark partial taken
+        pos.earlier_exits = [*(pos.earlier_exits or []), [float(decision.price), half]]
+        pos.stop_loss = decision.new_stop
+        # Record the partial exit as a separate closed trade
+        session.add(PaperPosition(
+            account_id=pos.account_id, owner_account_id=pos.owner_account_id,
+            symbol=pos.symbol, timeframe=pos.timeframe, direction=pos.direction,
+            quantity=half, entry_price=pos.entry_price, current_price=decision.price,
+            exit_price=decision.price, stop_loss=decision.new_stop,
+            confidence_score=pos.confidence_score, pattern_name=pos.pattern_name,
+            status="CLOSED", pnl=round(per_share * half, 2),
+            pnl_percent=round(per_share / pos.entry_price * 100, 2) if pos.entry_price > 0 else 0,
+            exit_reason=PARTIAL_1R, exit_time=datetime.now(IST), slippage_applied=1.0,
+        ))
+        scan_result["positions_closed"] += 1
+        logger.info("PARTIAL 1R: %s %s closed %d, SL→breakeven", pos.symbol, pos.direction, half)
+    elif decision.reason:
+        pos.status = "CLOSED"
+        pos.exit_time = datetime.now(IST)
+        pos.exit_price = float(decision.price)
+        pos.exit_reason = decision.reason
+        pos.pnl = round(per_share * pos.quantity, 2)
+        scan_result["positions_closed"] += 1
+        logger.info("%s: %s %s P&L=%.0f (%.1fR)",
+                    decision.reason, pos.symbol, pos.direction, pos.pnl, decision.r)
+    elif decision.new_stop is not None:
+        pos.stop_loss = decision.new_stop
+
+
+async def _apply_live_exit(
+    client, lpos: Position, decision: ExitDecision, session, scan_result: dict,
+) -> bool:
+    """Close all or half at FYERS, as the exit decision asked."""
+    part = decision.quantity if decision.reason == PARTIAL_1R else None
+    closed = await _close_live_position(
+        client, lpos, decision.reason, decision.price, session, part=part)
+    if closed:
+        scan_result["positions_closed"] += 1
+        logger.warning("LIVE %s: %s %s R=%.1f",
+                       decision.reason, lpos.symbol, lpos.direction, decision.r)
+    elif part:
+        scan_result["partial_exits"] += 1
+    return True      # still open if not closed; retried next scan
+
+
 async def _trail_live_stop(fyers_client, position: Position, prev_candle) -> bool:
     """Move a live position's stop-loss up (LONG) or down (SHORT) to the
     previous candle's low (high). Only through orders.modify_stop, which moves
     only a stop-loss of ours that FYERS accepted, and never loosens it; the
     new price is recorded once FYERS has taken it, and what FYERS shows after
     a lost answer is recorded as it is. Returns True if it moved."""
-    if position.direction == "LONG":
-        new_sl = float(round_stop(position.symbol, prev_candle[3], "LONG"))
-        better = new_sl > float(position.sl_price)
-    else:
-        new_sl = float(round_stop(position.symbol, prev_candle[2], "SHORT"))
-        better = new_sl < float(position.sl_price)
-    if not better or not position.sl_order_id:
+    new_sl = trail_level(position.symbol, position.direction, position.sl_price, prev_candle)
+    if new_sl is None:
+        return False
+    if not position.sl_order_id:
         return False
     old = float(position.sl_price)
     resp = await orders.modify_stop(fyers_client, position.account_id,
@@ -1693,7 +1779,10 @@ async def _place_paper(
             current_price=float(plan.entry),
             stop_loss=float(plan.stop),
             target_price=float(round_to_tick(symbol, plan.target)),
+            initial_sl_distance=abs(plan.entry - plan.stop),
             partial_exit_1r=book.settings.partial_exit_1r,
+            target_r=book.settings.target_r,
+            trailing_enabled=book.settings.trailing_enabled,
             confidence_score=float(confidence),
             pattern_name=f"{pattern} ({timeframe})",
             status="OPEN",
@@ -1761,6 +1850,8 @@ async def _place_live(
         direction=direction, quantity=plan.quantity, entry_price=float(plan.entry),
         stop_loss_price=float(plan.stop), pattern_name=f"{pattern} ({timeframe})",
         confidence_score=confidence, partial_exit_1r=book.settings.partial_exit_1r,
+        target_r=float(book.settings.target_r),
+        trailing_enabled=book.settings.trailing_enabled,
     )
     async with get_async_session() as session:
         result = await execute_live_trade(book.manager, request, session)
@@ -1974,180 +2065,20 @@ async def _execute_paper_scan():
                             pos.current_price = ltp
 
                             # Calculate P&L
-                            if pos.direction == "LONG":
-                                pnl_per_share = ltp - pos.entry_price
-                            else:
-                                pnl_per_share = pos.entry_price - ltp
+                            sign = 1 if pos.direction == "LONG" else -1
+                            pnl_per_share = sign * (ltp - pos.entry_price)
                             pos.pnl = round(pnl_per_share * pos.quantity, 2)
                             if pos.entry_price > 0:
                                 pos.pnl_percent = round(pos.pnl / (pos.entry_price * pos.quantity) * 100, 2)
 
-                            # R-value calculation
-                            # R is fixed at entry: the target set then, not the stop,
-                            # which trails. (Older rows have no target.)
-                            if pos.target_price:
-                                sl_distance = abs(pos.target_price - pos.entry_price) / TARGET_R
-                            else:
-                                sl_distance = abs(pos.entry_price - pos.stop_loss)
-                            if sl_distance <= 0:
-                                sl_distance = pos.entry_price * 0.003  # fallback 0.3%
-                            current_r = pnl_per_share / sl_distance if sl_distance > 0 else 0
-
-                            # ===== EXIT CHECK 1: STOP LOSS =====
-                            sl_hit = False
-                            if pos.direction == "LONG" and ltp <= pos.stop_loss:
-                                sl_hit = True
-                            elif pos.direction == "SHORT" and ltp >= pos.stop_loss:
-                                sl_hit = True
-
-                            if sl_hit:
-                                pos.status = "CLOSED"
-                                pos.exit_time = datetime.now(IST)
-                                pos.exit_price = pos.stop_loss
-                                pos.exit_reason = "STOP_LOSS"
-                                if pos.direction == "LONG":
-                                    pos.pnl = round((pos.stop_loss - pos.entry_price) * pos.quantity, 2)
-                                else:
-                                    pos.pnl = round((pos.entry_price - pos.stop_loss) * pos.quantity, 2)
-                                scan_result["positions_closed"] += 1
-                                logger.info("SL HIT: %s %s P&L=%.0f (%.1fR)", pos.symbol, pos.direction, pos.pnl, current_r)
+                            decision = _exit_decision(
+                                fyers_client, pos, ltp, stop=pos.stop_loss,
+                                risk=_paper_risk(pos),
+                                # Was the half already sold? (0.05=no, 1.0=yes)
+                                partial_done=(pos.slippage_applied or 0) >= 0.5)
+                            _apply_paper_exit(session, pos, decision, scan_result)
+                            if pos.status == "CLOSED":
                                 continue
-
-                            # ===== EXIT CHECK 2: TARGET at 2R — close full position =====
-                            if current_r >= TARGET_R - 1e-9:
-                                pos.status = "CLOSED"
-                                pos.exit_time = datetime.now(IST)
-                                pos.exit_price = ltp
-                                pos.exit_reason = "TARGET_2R"
-                                pos.pnl = round(pnl_per_share * pos.quantity, 2)
-                                scan_result["positions_closed"] += 1
-                                logger.info("TARGET 2R: %s %s P&L=%.0f (%.1fR)", pos.symbol, pos.direction, pos.pnl, current_r)
-                                continue
-
-                            # ===== EXIT CHECK 3: PARTIAL PROFIT at 1R — close 50%, if set =====
-                            if pos.partial_exit_1r and current_r >= 1.0 - 1e-9 and pos.quantity > 1:
-                                # Check if we already took partial (quantity would have been reduced)
-                                # Use slippage_applied field to track if partial was taken (0.05=no, 1.0=yes)
-                                partial_taken = (pos.slippage_applied or 0) >= 0.5
-
-                                if not partial_taken:
-                                    half_qty = pos.quantity // 2
-                                    if half_qty > 0:
-                                        # Close half
-                                        partial_pnl = round(pnl_per_share * half_qty, 2)
-                                        pos.quantity = pos.quantity - half_qty
-                                        pos.slippage_applied = 1.0  # Mark partial taken
-                                        pos.earlier_exits = [
-                                            *(pos.earlier_exits or []), [float(ltp), half_qty]]
-
-                                        # Move SL to breakeven on remaining
-                                        pos.stop_loss = pos.entry_price
-
-                                        # Record the partial exit as a separate closed trade
-                                        partial_pos = PaperPosition(
-                                            account_id=pos.account_id,
-                                            owner_account_id=pos.owner_account_id,
-                                            symbol=pos.symbol,
-                                            timeframe=pos.timeframe,
-                                            direction=pos.direction,
-                                            quantity=half_qty,
-                                            entry_price=pos.entry_price,
-                                            current_price=ltp,
-                                            exit_price=ltp,
-                                            stop_loss=pos.entry_price,
-                                            confidence_score=pos.confidence_score,
-                                            pattern_name=pos.pattern_name,
-                                            status="CLOSED",
-                                            pnl=partial_pnl,
-                                            pnl_percent=round(pnl_per_share / pos.entry_price * 100, 2) if pos.entry_price > 0 else 0,
-                                            exit_reason="PARTIAL_1R",
-                                            exit_time=datetime.now(IST),
-                                            slippage_applied=1.0,
-                                        )
-                                        session.add(partial_pos)
-                                        scan_result["positions_closed"] += 1
-                                        logger.info("PARTIAL 1R: %s %s closed %d/%d P&L=%.0f, SL→breakeven",
-                                                   pos.symbol, pos.direction, half_qty, pos.quantity + half_qty, partial_pnl)
-
-                            # ===== TRAILING SL (after 1R, trail prev candle low/high) =====
-                            # Also reuses fetched candles for SMART_TIME_STOP momentum check.
-                            recent_candles_5m: list = []
-                            if current_r >= 1.0 or tq_cfg.smart_time_stop.enabled:
-                                try:
-                                    candle_data = fyers_client.history(data={
-                                        "symbol": pos.symbol, "resolution": "5",
-                                        "date_format": "1",
-                                        "range_from": str(date.today()),
-                                        "range_to": str(date.today()),
-                                        "cont_flag": "1",
-                                    })
-                                    recent_candles_5m = candle_data.get("candles", []) or []
-                                    if recent_candles_5m and len(recent_candles_5m) >= 2 and current_r >= 1.0:
-                                        prev_candle = recent_candles_5m[-2]
-                                        if pos.direction == "LONG":
-                                            trail_sl = float(round_stop(pos.symbol, prev_candle[3], "LONG"))
-                                            if trail_sl > pos.stop_loss:
-                                                pos.stop_loss = trail_sl
-                                        else:
-                                            trail_sl = float(round_stop(pos.symbol, prev_candle[2], "SHORT"))
-                                            if trail_sl < pos.stop_loss:
-                                                pos.stop_loss = trail_sl
-                                except Exception:
-                                    pass  # Trailing is best-effort
-
-                            # ===== EXIT CHECK 4: SMART TIME-STOP (momentum-confirmed dead trade) =====
-                            if (
-                                tq_cfg.smart_time_stop.enabled
-                                and recent_candles_5m
-                                and len(recent_candles_5m) >= 30
-                                and pos.entry_time is not None
-                            ):
-                                try:
-                                    # candles_open: count of completed 5M candles since entry
-                                    entry_ts = pos.entry_time.timestamp()
-                                    candles_after_entry = [
-                                        c for c in recent_candles_5m if c[0] >= entry_ts
-                                    ]
-                                    candles_open_n = max(0, len(candles_after_entry) - 1)
-
-                                    closes = [float(c[4]) for c in recent_candles_5m]
-
-                                    # RSI gradient (last - prior)
-                                    from backend.core.indicators.rsi_engine import RSICalculator
-                                    from backend.core.indicators.macd_engine import MACDCalculator
-                                    rsi_vals = RSICalculator().calculate_rsi(closes, 14)
-                                    rsi_grad = (
-                                        rsi_vals[-1] - rsi_vals[-2]
-                                        if rsi_vals and len(rsi_vals) >= 2 else None
-                                    )
-                                    # MACD histogram (last value)
-                                    _, _, hist = MACDCalculator().calculate_macd(closes)
-                                    macd_hist = hist[-1] if hist else None
-
-                                    sts_decision = evaluate_smart_time_stop(
-                                        direction=pos.direction,
-                                        entry_price=float(pos.entry_price),
-                                        current_price=float(ltp),
-                                        sl_distance=float(sl_distance),
-                                        candles_open=candles_open_n,
-                                        rsi_gradient=rsi_grad,
-                                        macd_histogram=macd_hist,
-                                        config=tq_cfg.smart_time_stop,
-                                    )
-                                    if sts_decision.should_exit:
-                                        pos.status = "CLOSED"
-                                        pos.exit_time = datetime.now(IST)
-                                        pos.exit_price = float(ltp)
-                                        pos.exit_reason = "SMART_TIME_STOP"
-                                        pos.pnl = round(pnl_per_share * pos.quantity, 2)
-                                        scan_result["positions_closed"] += 1
-                                        logger.info(
-                                            "SMART_TIME_STOP: %s %s P&L=%.0f (%s)",
-                                            pos.symbol, pos.direction, pos.pnl, sts_decision.reason,
-                                        )
-                                        continue
-                                except Exception as exc:
-                                    logger.debug("Smart time-stop check failed for %s: %s", pos.symbol, exc)
 
                             scan_result["positions_updated"] += 1
 
@@ -2181,80 +2112,22 @@ async def _execute_paper_scan():
                                     continue
 
                                 ltp = float(quote["d"][0]["v"]["lp"])
-                                entry = float(lpos.entry_price)
-                                sl = float(lpos.sl_price)
-
-                                if lpos.direction == "LONG":
-                                    pnl_per_share = ltp - entry
-                                else:
-                                    pnl_per_share = entry - ltp
-
-                                # R is fixed at entry; the stop trails.
-                                sl_distance = float(lpos.initial_sl_distance or abs(entry - sl))
-                                if sl_distance <= 0:
-                                    sl_distance = entry * 0.003
-                                current_r = pnl_per_share / sl_distance if sl_distance > 0 else 0
-
-                                # EXIT CHECK 1: STOP LOSS
-                                sl_hit = (
-                                    (lpos.direction == "LONG" and ltp <= sl)
-                                    or (lpos.direction == "SHORT" and ltp >= sl)
-                                )
-                                if sl_hit:
-                                    if not await _close_live_position(
-                                        live_fyers, lpos, "STOP_LOSS", sl, live_session
-                                    ):
-                                        continue  # still open (SL restored); retry next scan
-                                    scan_result["positions_closed"] += 1
-                                    logger.warning(
-                                        "LIVE SL HIT: %s %s ltp=%.2f sl=%.2f",
-                                        lpos.symbol, lpos.direction, ltp, sl,
-                                    )
-                                    continue
-
-                                # EXIT CHECK 2: TARGET at 2R
-                                if current_r >= 2.0:
-                                    if not await _close_live_position(
-                                        live_fyers, lpos, "TARGET_2R", ltp, live_session
-                                    ):
-                                        continue  # still open (SL restored); retry next scan
-                                    scan_result["positions_closed"] += 1
-                                    logger.warning(
-                                        "LIVE TARGET 2R: %s %s ltp=%.2f R=%.1f",
-                                        lpos.symbol, lpos.direction, ltp, current_r,
-                                    )
-                                    continue
-
-                                # PARTIAL EXIT at 1R, if set when it was opened
-                                if (
-                                    lpos.partial_exit_1r and current_r >= 1.0 - 1e-9
-                                    and lpos.quantity > 1 and not lpos.partial_exit_qty
-                                ):
-                                    if await _close_live_position(
-                                        live_fyers, lpos, "PARTIAL_1R", ltp, live_session,
-                                        part=lpos.quantity // 2,
-                                    ):
-                                        scan_result["positions_closed"] += 1
-                                    else:
-                                        scan_result["partial_exits"] += 1
-                                    continue
-
-                                # TRAILING SL (after 1R)
-                                if current_r >= 1.0:
+                                decision = _exit_decision(
+                                    live_fyers._fyers_model, lpos, ltp, stop=lpos.sl_price,
+                                    # R is fixed at entry; the stop trails.
+                                    risk=lpos.initial_sl_distance or abs(
+                                        float(lpos.entry_price) - float(lpos.sl_price)),
+                                    partial_done=bool(lpos.partial_exit_qty))
+                                if decision.trail_from is not None:
                                     try:
-                                        trail_data = live_fyers._fyers_model.history(data={
-                                            "symbol": lpos.symbol, "resolution": "5",
-                                            "date_format": "1",
-                                            "range_from": str(date.today()),
-                                            "range_to": str(date.today()),
-                                            "cont_flag": "1",
-                                        })
-                                        trail_candles = trail_data.get("candles", []) or []
-                                        if trail_candles and len(trail_candles) >= 2:
-                                            await _trail_live_stop(
-                                                live_fyers, lpos, trail_candles[-2])
-                                    except Exception as trail_exc:
-                                        logger.debug("Trail SL update failed for %s: %s", lpos.symbol, trail_exc)
+                                        await _trail_live_stop(
+                                            live_fyers, lpos, decision.trail_from)
+                                    except Exception as exc:
+                                        logger.debug("Trail SL update failed for %s: %s", lpos.symbol, exc)
+                                elif decision.reason and await _apply_live_exit(
+                                    live_fyers, lpos, decision, live_session, scan_result
+                                ):
+                                    continue
 
                                 scan_result["positions_updated"] += 1
 
