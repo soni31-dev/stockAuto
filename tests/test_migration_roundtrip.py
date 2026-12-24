@@ -220,7 +220,8 @@ def test_up_down_up(database):
     upgrade()
     assert snapshot() == in_use
     assert psql("SELECT count(*) FROM pg_tables WHERE schemaname = 'migration_archive' "
-                "AND tablename NOT IN ('m050_system_config', 'm052_system_config')") == "0"
+                "AND tablename NOT IN ('m050_system_config', 'm052_system_config', "
+                "'m065_system_config')") == "0"
     # So has the rule of one active close per position.
     for position, symbol in (("3", "NSE:NEW-EQ"), ("NULL", "NSE:Y3-EQ")):
         result = subprocess.run(

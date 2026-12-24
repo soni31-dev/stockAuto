@@ -86,7 +86,6 @@ test.describe('Every page loads', () => {
     ['/paper-trading', 'Paper Trading'],
     ['/capital-deployment', /capital/i],
     ['/notifications', /notification/i],
-    ['/orb-ranges', /orb/i],
     [`/accounts/${ACCOUNT}/config`, /config/i],
   ]
 

@@ -23,7 +23,6 @@ const PATTERN_OPTIONS = [
   'HEAD_AND_SHOULDERS',
   'TRIANGLE',
   'FAKE_BREAKOUT',
-  'ORB',
 ] as const
 
 const PATTERN_LABELS: Record<string, string> = {
@@ -45,7 +44,6 @@ const PATTERN_LABELS: Record<string, string> = {
   HEAD_AND_SHOULDERS: 'H&S',
   TRIANGLE: 'Triangle',
   FAKE_BREAKOUT: 'Fake Breakout',
-  ORB: 'ORB',
 }
 
 interface BacktestFormProps {

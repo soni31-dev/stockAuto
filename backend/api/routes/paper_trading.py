@@ -1941,11 +1941,14 @@ async def _execute_paper_scan():
 
         from backend.services.stock_universe import EXPANDED_UNIVERSE, FNO_MIDCAP_ADDITIONS
         from backend.core.pattern_detector import PatternDetector
-        from backend.core.dimension_integration_engine import DimensionIntegrationEngine
+        from backend.core.dimension_integration_engine import (
+            DimensionIntegrationEngine, DimensionWeightConfig)
         from backend.core.timeframe_scanner import TimeframeScanner
 
         detector = PatternDetector()
-        dim_engine = DimensionIntegrationEngine()
+        async with get_async_session() as weight_session:     # the saved weights
+            dim_engine = DimensionIntegrationEngine(
+                await weight_session.run_sync(DimensionWeightConfig.from_database))
         scanner = TimeframeScanner(detector)
 
         # Load scan_universe_mode from DB: "30" = F&O midcaps only, "80" = full universe
@@ -2154,24 +2157,6 @@ async def _execute_paper_scan():
             (b.settings.confidence_threshold for b in books.values()), default=100)
         smallest_capital = min(
             (float(b.settings.total_capital) for b in books.values()), default=0.0)
-        now_ist = _now_ist()
-
-        # --- Task 6: Load high-impact event times for 30-min blackout filter ---
-        event_times_today: list = []
-        try:
-            from sqlalchemy import text as _ev_text
-            db_ev_task6 = get_async_session()
-            async with db_ev_task6 as ev_task6_session:
-                ev_result = await ev_task6_session.execute(
-                    _ev_text(
-                        "SELECT event_time FROM upcoming_events "
-                        "WHERE event_date = CURRENT_DATE AND impact = 'HIGH'"
-                    )
-                )
-                event_times_today = [row[0] for row in ev_result.fetchall() if row[0] is not None]
-        except Exception as _ev_exc:
-            logger.debug("Event times load failed (Task 6): %s", _ev_exc)
-            event_times_today = []
 
         # Skip new-entry phase if global gates already failed
         if not books:
@@ -2358,41 +2343,6 @@ async def _execute_paper_scan():
                             continue
 
                     funnel["after_volume"] += 1
-
-                    # ── Task 5: Regime as hard directional gate ──────────────────────
-                    # Block counter-trend trades: no SHORT in BULLISH regime, no LONG
-                    # in BEARISH regime.  NEUTRAL = all directions allowed.
-                    if current_regime_dir == "BULLISH" and pattern.direction.value == "SHORT":
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol}: SHORT blocked in BULLISH regime"
-                        )
-                        continue
-                    if current_regime_dir == "BEARISH" and pattern.direction.value == "LONG":
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol}: LONG blocked in BEARISH regime"
-                        )
-                        continue
-
-                    # ── Task 6: 30-minute event blackout ────────────────────────────
-                    if event_times_today:
-                        now_time_t6 = now_ist_check.time()
-                        near_event = any(
-                            abs(
-                                (
-                                    datetime.combine(date.today(), et)
-                                    - datetime.combine(date.today(), now_time_t6)
-                                ).total_seconds()
-                            ) < 1800
-                            for et in event_times_today
-                        )
-                        if near_event:
-                            scan_result["trades_skipped"] += 1
-                            scan_result["skipped_reasons"].append(
-                                f"{symbol}: within 30 min of high-impact event"
-                            )
-                            continue
 
                     funnel["after_regime_event"] += 1
 
@@ -2588,81 +2538,8 @@ async def _execute_paper_scan():
                         confidence=final_score, size_multiplier=event_size_multiplier,
                         sector_config=tq_cfg.sector, live_config=live_cfg,
                     ):
-                        open_symbols.add(symbol)  # keeps the ORB check below off it
+                        open_symbols.add(symbol)
                         break  # One trade per symbol
-
-                # ── Task 7: ORB breakout signal ──────────────────────────────────
-                # Fires only when symbol is within ORB window (09:45–11:30 IST)
-                # and no pattern-based trade was already opened for this symbol.
-                if mode == PAPER and symbol not in open_symbols:
-                    try:
-                        _orb_window_start = now_ist.replace(hour=9, minute=45, second=0, microsecond=0)
-                        _orb_window_end = now_ist.replace(hour=11, minute=30, second=0, microsecond=0)
-                        if _orb_window_start <= now_ist <= _orb_window_end:
-                            from sqlalchemy import text as _orb_text
-                            db_orb = get_async_session()
-                            async with db_orb as orb_session:
-                                orb_row = await orb_session.execute(
-                                    _orb_text(
-                                        "SELECT orb_high, orb_low FROM orb_ranges "
-                                        "WHERE symbol = :sym AND trade_date = CURRENT_DATE AND is_valid = TRUE"
-                                    ),
-                                    {"sym": symbol},
-                                )
-                                orb_data = orb_row.fetchone()
-
-                            if orb_data:
-                                orb_high = float(orb_data[0])
-                                orb_low = float(orb_data[1])
-                                orb_cur_price = ltp
-
-                                orb_direction: str | None = None
-                                # Breakout long: price > ORB high + 0.2%
-                                if orb_cur_price > orb_high * 1.002:
-                                    orb_direction = "LONG"
-                                # Breakdown short: price < ORB low - 0.2%
-                                elif orb_cur_price < orb_low * 0.998:
-                                    orb_direction = "SHORT"
-
-                                if orb_direction:
-                                    # Volume confirmation on 1H: signal candle >= 1.5× avg
-                                    orb_vols = [c.volume for c in candles_1h]
-                                    orb_vol_ok = True
-                                    if len(orb_vols) >= 11:
-                                        orb_avg_vol = sum(orb_vols[-11:-1]) / 10
-                                        if orb_avg_vol > 0 and orb_vols[-1] < 1.5 * orb_avg_vol:
-                                            orb_vol_ok = False
-
-                                    if orb_vol_ok:
-                                        # ATR for stop loss
-                                        from backend.core.indicators.atr_engine import ATRCalculator as _ATRCalcOrb
-                                        _orb_highs = [float(c.high) for c in candles_1h]
-                                        _orb_lows = [float(c.low) for c in candles_1h]
-                                        _orb_closes = [float(c.close) for c in candles_1h]
-                                        _orb_atr_vals = _ATRCalcOrb().calculate_atr(_orb_highs, _orb_lows, _orb_closes, 14)
-                                        orb_atr = _orb_atr_vals[-1] if _orb_atr_vals else orb_cur_price * 0.01
-
-                                        if orb_direction == "LONG":
-                                            orb_sl = orb_cur_price - orb_atr
-                                        else:
-                                            orb_sl = orb_cur_price + orb_atr
-                                        # Regime gate applies to ORB too
-                                        if current_regime_dir == "BULLISH" and orb_direction == "SHORT":
-                                            pass
-                                        elif current_regime_dir == "BEARISH" and orb_direction == "LONG":
-                                            pass
-                                        else:
-                                            await _place_trade(
-                                                PAPER, books, scan_result,
-                                                symbol=symbol, timeframe="1H",
-                                                direction=orb_direction, pattern="ORB Breakout",
-                                                candle_time=now_ist.date(), stop=orb_sl,
-                                                price=ltp, confidence=70,  # fixed for ORB
-                                                size_multiplier=event_size_multiplier,
-                                                sector_config=tq_cfg.sector, live_config=None,
-                                            )
-                    except Exception as _orb_exc:
-                        logger.debug("ORB check failed for %s: %s", symbol, _orb_exc)
 
             except Exception as e:
                 scan_result["errors"].append(f"{symbol}: {str(e)[:80]}")
@@ -2696,7 +2573,6 @@ async def _execute_paper_scan():
                 # Extract the category part after the symbol info
                 # e.g. "RELIANCE: low volume (...)" → "low volume"
                 # e.g. "RELIANCE HAMMER(5M): 45 < 50" → "confidence below threshold"
-                # e.g. "RELIANCE: SHORT blocked in BULLISH regime" → "regime blocked"
                 r_lower = reason.lower()
                 if "SKIPPED: " in reason or "duplicate signal" in r_lower:
                     continue  # counted, by rule, in trade_skips
@@ -2708,8 +2584,6 @@ async def _execute_paper_scan():
                     reason_categories["adaptive_blocklist"] += 1
                 elif "low volume" in r_lower:
                     reason_categories["low_volume"] += 1
-                elif "regime" in r_lower and "blocked" in r_lower:
-                    reason_categories["regime_blocked"] += 1
                 elif "event" in r_lower:
                     reason_categories["event_blackout"] += 1
                 elif "< " in reason and any(c.isdigit() for c in reason.split("< ")[-1][:3]):

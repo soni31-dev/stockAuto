@@ -30,10 +30,6 @@ from backend.core.sector_limits import (
     get_sector,
     normalize_symbol,
 )
-from backend.core.smart_time_stop import (
-    SmartTimeStopConfig,
-    evaluate_smart_time_stop,
-)
 from backend.core.symbol_cooldown import (
     SymbolCooldownConfig,
     evaluate_cooldown,
@@ -181,55 +177,7 @@ class TestSymbolCooldown:
 
 
 # ---------------------------------------------------------------------------
-# 4. Smart time-stop
-# ---------------------------------------------------------------------------
-
-
-class TestSmartTimeStop:
-    def test_within_grace_period_no_exit(self):
-        d = evaluate_smart_time_stop(
-            direction="LONG", entry_price=100.0, current_price=99.5,
-            sl_distance=2.0, candles_open=1,
-            rsi_gradient=-1.0, macd_histogram=-0.1,
-        )
-        assert d.should_exit is False
-
-    def test_drifting_long_with_flipped_momentum_exits(self):
-        d = evaluate_smart_time_stop(
-            direction="LONG", entry_price=100.0, current_price=100.4,
-            sl_distance=2.0, candles_open=3,
-            rsi_gradient=-2.0, macd_histogram=-0.05,
-        )
-        assert d.should_exit is True
-
-    def test_drifting_long_with_intact_momentum_stays(self):
-        d = evaluate_smart_time_stop(
-            direction="LONG", entry_price=100.0, current_price=100.4,
-            sl_distance=2.0, candles_open=3,
-            rsi_gradient=+1.0, macd_histogram=+0.05,
-        )
-        assert d.should_exit is False
-        assert "MOMENTUM_INTACT" in d.reason
-
-    def test_outside_band_profit_no_exit(self):
-        d = evaluate_smart_time_stop(
-            direction="LONG", entry_price=100.0, current_price=102.0,
-            sl_distance=2.0, candles_open=3,
-            rsi_gradient=-1.0, macd_histogram=-0.05,
-        )
-        assert d.should_exit is False
-
-    def test_short_drifting_with_flipped_momentum_exits(self):
-        d = evaluate_smart_time_stop(
-            direction="SHORT", entry_price=100.0, current_price=99.5,
-            sl_distance=2.0, candles_open=3,
-            rsi_gradient=+1.0, macd_histogram=+0.05,
-        )
-        assert d.should_exit is True
-
-
-# ---------------------------------------------------------------------------
-# 5. Daily drawdown
+# 4. Daily drawdown
 # ---------------------------------------------------------------------------
 
 

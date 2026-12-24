@@ -332,29 +332,6 @@ DEFAULT_CONFIGS = [
     ("fii_confidence_override_enabled", "false", "bool", "fii_dii", None, None, "Enable FII/DII confidence override", True),
 
     # -------------------------------------------------------------------------
-    # ORB Detector  (category = 'orb')
-    # Source: backend/core/orb_detector.py  _DB_PARAM_MAP
-    # -------------------------------------------------------------------------
-    ("orb_capture_start_time", "09:15", "string", "orb", None, None, "ORB capture start time (IST)", True),
-    ("orb_capture_end_time", "09:45", "string", "orb", None, None, "ORB capture end time (IST)", True),
-    ("orb_min_range_pct", "0.5", "float", "orb", "0.1", "2.0", "ORB minimum range %", True),
-    ("orb_capture_enabled", "true", "bool", "orb", None, None, "Enable ORB range capture", True),
-
-    # -------------------------------------------------------------------------
-    # ORB Breakout  (category = 'orb_breakout')
-    # Source: backend/core/orb_breakout_detector.py  _ORB_BREAKOUT_DB_PARAM_MAP
-    # -------------------------------------------------------------------------
-    ("orb_breakout_volume_pct", "1.2", "float", "orb_breakout", "1.0", "3.0", "Volume % above avg for ORB breakout", True),
-    ("orb_breakout_volume_lookback", "5", "int", "orb_breakout", "3", "20", "Volume avg lookback for ORB breakout", True),
-    ("orb_breakout_nifty_required", "true", "bool", "orb_breakout", None, None, "Require Nifty alignment for ORB breakout", True),
-
-    # -------------------------------------------------------------------------
-    # ORB Risk  (category = 'orb_risk')
-    # Source: backend/core/orb_risk_calculator.py  _ORB_RISK_DB_PARAM_MAP
-    # -------------------------------------------------------------------------
-    ("orb_entry_cutoff_time", "11:00", "string", "orb_risk", None, None, "ORB entry cutoff time (IST)", True),
-
-    # -------------------------------------------------------------------------
     # Exit Priority  (category = 'exit_priority')
     # Source: backend/core/exit_manager.py  _EXIT_PRIORITY_DB_PARAM_MAP
     # -------------------------------------------------------------------------

@@ -122,9 +122,6 @@ export default function Header({
             <DropdownMenuItem onClick={() => navigate('/fii-dii')}>
               FII/DII Data
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => navigate('/orb-ranges')}>
-              ORB Ranges
-            </DropdownMenuItem>
             <DropdownMenuItem onClick={() => navigate('/capital-deployment')}>
               Capital Deployment
             </DropdownMenuItem>

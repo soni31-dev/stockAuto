@@ -14,7 +14,6 @@ from backend.core.daily_drawdown import DrawdownConfig
 from backend.core.mtf_confirmation import MTFConfig
 from backend.core.regime_pattern_score import RegimePatternConfig
 from backend.core.sector_limits import SectorLimitConfig
-from backend.core.smart_time_stop import SmartTimeStopConfig
 from backend.core.symbol_cooldown import SymbolCooldownConfig
 from backend.core.time_filter import TimeFilterConfig
 
@@ -65,7 +64,6 @@ class TradeQualityConfig:
         blocklist: BlocklistConfig,
         time_filter: TimeFilterConfig,
         symbol_cooldown: SymbolCooldownConfig,
-        smart_time_stop: SmartTimeStopConfig,
         drawdown: DrawdownConfig,
         mtf: MTFConfig,
         regime_pattern: RegimePatternConfig,
@@ -74,7 +72,6 @@ class TradeQualityConfig:
         self.blocklist = blocklist
         self.time_filter = time_filter
         self.symbol_cooldown = symbol_cooldown
-        self.smart_time_stop = smart_time_stop
         self.drawdown = drawdown
         self.mtf = mtf
         self.regime_pattern = regime_pattern
@@ -86,7 +83,6 @@ class TradeQualityConfig:
             blocklist=BlocklistConfig.defaults(),
             time_filter=TimeFilterConfig.defaults(),
             symbol_cooldown=SymbolCooldownConfig.defaults(),
-            smart_time_stop=SmartTimeStopConfig.defaults(),
             drawdown=DrawdownConfig.defaults(),
             mtf=MTFConfig.defaults(),
             regime_pattern=RegimePatternConfig.defaults(),
@@ -134,12 +130,6 @@ async def load_trade_quality_config(session) -> TradeQualityConfig:
         cooldown_days=_i(params, "symbol_cooldown_days", 3),
     )
 
-    smart_ts = SmartTimeStopConfig(
-        enabled=_b(params, "smart_time_stop_enabled", True),
-        min_candles_open=_i(params, "smart_time_stop_min_candles_open", 2),
-        pnl_band_r=_f(params, "smart_time_stop_pnl_band_r", 0.5),
-    )
-
     drawdown = DrawdownConfig(
         enabled=_b(params, "daily_drawdown_enabled", True),
         daily_loss_pct=_f(params, "daily_drawdown_loss_pct", 0.015),
@@ -172,7 +162,6 @@ async def load_trade_quality_config(session) -> TradeQualityConfig:
         blocklist=blocklist,
         time_filter=time_filter,
         symbol_cooldown=cooldown,
-        smart_time_stop=smart_ts,
         drawdown=drawdown,
         mtf=mtf,
         regime_pattern=regime,

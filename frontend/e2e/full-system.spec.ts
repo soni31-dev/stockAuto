@@ -267,17 +267,6 @@ test.describe('Notifications', () => {
   })
 })
 
-// ─── Section 15: ORB Ranges (NEW) ────────────────────────────────────
-
-test.describe('ORB Ranges', () => {
-  test.beforeEach(async ({ page }) => { await login(page) })
-
-  test('orb ranges page loads', async ({ page }) => {
-    await page.goto('/orb-ranges')
-    await expect(page.locator('h1:has-text("ORB")')).toBeVisible({ timeout: 15000 })
-  })
-})
-
 // ─── Section 16: Navigation ──────────────────────────────────────────
 
 test.describe('Navigation', () => {

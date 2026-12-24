@@ -17,7 +17,6 @@ import FiiDii from '@/pages/FiiDii'
 import PaperTrading from '@/pages/PaperTrading'
 import CapitalDeployment from '@/pages/CapitalDeployment'
 import NotificationSettings from '@/pages/NotificationSettings'
-import OrbRanges from '@/pages/OrbRanges'
 import TradingSettings from '@/pages/TradingSettings'
 import AccountConfig from '@/pages/AccountConfig'
 
@@ -43,7 +42,6 @@ export default function App() {
               <Route path="/paper-trading" element={<PaperTrading />} />
               <Route path="/capital-deployment" element={<CapitalDeployment />} />
               <Route path="/notifications" element={<NotificationSettings />} />
-              <Route path="/orb-ranges" element={<OrbRanges />} />
               <Route path="/accounts/:accountId/config" element={<AccountConfig />} />
             </Route>
           </Route>

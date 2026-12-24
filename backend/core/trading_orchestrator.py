@@ -53,7 +53,6 @@ class TradingOrchestrator:
     Daily schedule (IST):
     - 9:10 AM: Run stock_selector → daily watchlist
     - 9:15 AM: Subscribe WebSocket for watchlist symbols
-    - 9:15-9:45 AM: ORB detector captures opening ranges
     - Every 15 min: Market regime classifier on Nifty
     - Every candle close (5m/15m/1h): Full scan pipeline
     - Continuously: Exit manager monitors open positions

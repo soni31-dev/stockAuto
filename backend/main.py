@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from backend.api.auth import verify_token
 from backend.api.middleware.rate_limit import RateLimitMiddleware
-from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orb_ranges, orders, paper_trading, positions, system, trades, trading_settings, watchlist
+from backend.api.routes import account_auth, account_config, accounts, audit, auth, backtest, config, deployment, events, orders, paper_trading, positions, system, trades, trading_settings, watchlist
 from backend.api.routes.positions import ws_router as positions_ws_router
 from backend.api.routes.system import trading_router
 from backend.database import close_engine, get_async_session
@@ -254,7 +254,6 @@ app.include_router(accounts.router, prefix="/api/v1")
 app.include_router(account_auth.router, prefix="/api/v1")
 app.include_router(account_config.router, prefix="/api/v1")
 app.include_router(events.router, prefix="/api/v1")
-app.include_router(orb_ranges.router, prefix="/api/v1")
 app.include_router(backtest.router, prefix="/api/v1")
 app.include_router(audit.router, prefix="/api/v1")
 app.include_router(paper_trading.router, prefix="/api/v1")

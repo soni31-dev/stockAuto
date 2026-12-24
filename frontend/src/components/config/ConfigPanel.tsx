@@ -29,7 +29,7 @@ const CATEGORY_GROUPS: Record<string, { label: string; categories: string[] }> =
   },
   timeframes: {
     label: 'Timeframes',
-    categories: ['timeframes', 'exit_management', 'orb'],
+    categories: ['timeframes', 'exit_management'],
   },
   indicators: {
     label: 'Indicators',
