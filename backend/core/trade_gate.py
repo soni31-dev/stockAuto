@@ -99,6 +99,11 @@ HALT_REASONS = {
 }
 
 
+def over_loss_limit(state: AccountState, settings: TradingSettings) -> bool:
+    """The day's loss limit is reached: stop, and close everything."""
+    return state.net_pnl <= -settings.daily_loss_limit
+
+
 def plan_trade(
     settings: TradingSettings, state: AccountState, *,
     direction: str, entry, stop, confidence: float,

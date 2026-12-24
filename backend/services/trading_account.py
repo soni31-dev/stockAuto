@@ -101,37 +101,14 @@ def _day_bounds(day: date) -> tuple[datetime, datetime]:
     return start, start + timedelta(days=1)
 
 
-async def load_state(
-    session, account_id: str, mode: str, marks: dict[str, float] | None = None,
-    day: date | None = None,
+def state_from_rows(
+    rows, mode: str, marks: dict[str, float], day: date, dark: set, halt: str | None,
 ) -> AccountState:
-    """The account's net P&L, open exposure and trade count for ``day``.
-
-    ``marks`` are live prices by symbol. An open position without one makes
-    the P&L unknown (``pnl_known``): stored prices may be out of date.
-    """
-    marks = marks or {}
-    day = day or today_ist()
+    """``load_state`` on positions already in hand (a backtest has no database rows)."""
     start, end = _day_bounds(day)
-
-    if mode == PAPER:
-        model, owner = PaperPosition, PaperPosition.owner_account_id
-        opened, closed = PaperPosition.entry_time, PaperPosition.exit_time
-    else:
-        model, owner = Position, Position.account_id
-        opened, closed = Position.opened_at, Position.closed_at
-
-    rows = (await session.execute(
-        select(model).where(
-            owner == account_id,
-            or_(model.status == "OPEN", opened.between(start, end), closed.between(start, end)),
-        ).execution_options(populate_existing=True)
-    )).scalars().all()
-
     gross = charges = used = D(0)
     open_count = trades = 0
     known = assumed = True
-    dark = await halted_symbols(session, account_id, mode, day)
 
     def add(r, price):
         nonlocal gross, charges
@@ -168,17 +145,47 @@ async def load_state(
                 price = r.stop_loss if mode == PAPER else r.sl_price
             add(r, price or r.entry_price)
 
-    halt = (await session.execute(
-        text("SELECT reason FROM trading_halts WHERE account_id = :a AND mode = :m AND halt_date = :d"),
-        {"a": account_id, "m": mode, "d": day},
-    )).scalar()
-
     return AccountState(
         net_pnl=gross - charges, gross_pnl=gross, charges=charges,
         open_positions=open_count, trades_today=trades, capital_used=used,
         halted=halt is not None, halt_reason=halt, pnl_known=known,
         pnl_assumed=not known and assumed,
     )
+
+
+async def load_state(
+    session, account_id: str, mode: str, marks: dict[str, float] | None = None,
+    day: date | None = None,
+) -> AccountState:
+    """The account's net P&L, open exposure and trade count for ``day``.
+
+    ``marks`` are live prices by symbol. An open position without one makes
+    the P&L unknown (``pnl_known``): stored prices may be out of date.
+    """
+    marks = marks or {}
+    day = day or today_ist()
+    start, end = _day_bounds(day)
+
+    if mode == PAPER:
+        model, owner = PaperPosition, PaperPosition.owner_account_id
+        opened, closed = PaperPosition.entry_time, PaperPosition.exit_time
+    else:
+        model, owner = Position, Position.account_id
+        opened, closed = Position.opened_at, Position.closed_at
+
+    rows = (await session.execute(
+        select(model).where(
+            owner == account_id,
+            or_(model.status == "OPEN", opened.between(start, end), closed.between(start, end)),
+        ).execution_options(populate_existing=True)
+    )).scalars().all()
+
+    halt = (await session.execute(
+        text("SELECT reason FROM trading_halts WHERE account_id = :a AND mode = :m AND halt_date = :d"),
+        {"a": account_id, "m": mode, "d": day},
+    )).scalar()
+    dark = await halted_symbols(session, account_id, mode, day)
+    return state_from_rows(rows, mode, marks, day, dark, halt)
 
 
 async def accounts_trading_today(session, mode: str, day: date | None = None) -> set[str]:

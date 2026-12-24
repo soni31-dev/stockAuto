@@ -4,48 +4,6 @@ import { Button } from '@/components/ui/button'
 import { Loader2, Play } from 'lucide-react'
 import type { BacktestConfig } from '@/lib/types'
 
-const PATTERN_OPTIONS = [
-  'HAMMER',
-  'INVERTED_HAMMER',
-  'DOJI',
-  'SHOOTING_STAR',
-  'SPINNING_TOP',
-  'BULLISH_ENGULFING',
-  'BEARISH_ENGULFING',
-  'PIERCING_LINE',
-  'DARK_CLOUD_COVER',
-  'MORNING_STAR',
-  'EVENING_STAR',
-  'THREE_WHITE_SOLDIERS',
-  'THREE_BLACK_CROWS',
-  'DOUBLE_TOP',
-  'DOUBLE_BOTTOM',
-  'HEAD_AND_SHOULDERS',
-  'TRIANGLE',
-  'FAKE_BREAKOUT',
-] as const
-
-const PATTERN_LABELS: Record<string, string> = {
-  HAMMER: 'Hammer',
-  INVERTED_HAMMER: 'Inv. Hammer',
-  DOJI: 'Doji',
-  SHOOTING_STAR: 'Shooting Star',
-  SPINNING_TOP: 'Spinning Top',
-  BULLISH_ENGULFING: 'Bull Engulf',
-  BEARISH_ENGULFING: 'Bear Engulf',
-  PIERCING_LINE: 'Piercing Line',
-  DARK_CLOUD_COVER: 'Dark Cloud',
-  MORNING_STAR: 'Morning Star',
-  EVENING_STAR: 'Evening Star',
-  THREE_WHITE_SOLDIERS: '3 White Soldiers',
-  THREE_BLACK_CROWS: '3 Black Crows',
-  DOUBLE_TOP: 'Double Top',
-  DOUBLE_BOTTOM: 'Double Bottom',
-  HEAD_AND_SHOULDERS: 'H&S',
-  TRIANGLE: 'Triangle',
-  FAKE_BREAKOUT: 'Fake Breakout',
-}
-
 interface BacktestFormProps {
   isSubmitting: boolean
   onSubmit: (name: string, config: BacktestConfig) => Promise<boolean>
@@ -55,21 +13,7 @@ export default function BacktestForm({ isSubmitting, onSubmit }: BacktestFormPro
   const [name, setName] = useState('')
   const [startDate, setStartDate] = useState('2025-01-01')
   const [endDate, setEndDate] = useState('2025-12-31')
-  const [initialCapital, setInitialCapital] = useState(100000)
   const [symbols, setSymbols] = useState('')
-  const [confidenceThreshold, setConfidenceThreshold] = useState(65)
-  const [maxPositions, setMaxPositions] = useState(3)
-  const [riskPerTrade, setRiskPerTrade] = useState(1.0)
-  const [patternFilters, setPatternFilters] = useState<string[]>([])
-
-  const togglePattern = (pattern: string) => {
-    setPatternFilters((prev) =>
-      prev.includes(pattern)
-        ? prev.filter((p) => p !== pattern)
-        : [...prev, pattern]
-    )
-  }
-
   const handleSubmit = async () => {
     if (!name.trim()) return
     if (!startDate || !endDate) return
@@ -77,15 +21,10 @@ export default function BacktestForm({ isSubmitting, onSubmit }: BacktestFormPro
     const config: BacktestConfig = {
       start_date: startDate,
       end_date: endDate,
-      initial_capital: initialCapital,
       symbols: symbols
         .split(',')
         .map((s) => s.trim().toUpperCase())
         .filter(Boolean),
-      confidence_threshold: confidenceThreshold,
-      max_positions: maxPositions,
-      risk_per_trade: riskPerTrade,
-      pattern_filters: patternFilters,
     }
 
     await onSubmit(name.trim(), config)
@@ -135,18 +74,6 @@ export default function BacktestForm({ isSubmitting, onSubmit }: BacktestFormPro
             </div>
           </div>
 
-          {/* Capital */}
-          <div className="grid gap-1">
-            <label className="text-xs text-muted-foreground">Initial Capital</label>
-            <input
-              type="number"
-              value={initialCapital}
-              onChange={(e) => setInitialCapital(parseFloat(e.target.value) || 0)}
-              min={1}
-              className={inputClass}
-            />
-          </div>
-
           {/* Symbols */}
           <div className="grid gap-1">
             <label className="text-xs text-muted-foreground">
@@ -161,66 +88,10 @@ export default function BacktestForm({ isSubmitting, onSubmit }: BacktestFormPro
             />
           </div>
 
-          {/* Parameters */}
-          <div className="grid grid-cols-3 gap-2">
-            <div className="grid gap-1">
-              <label className="text-xs text-muted-foreground">Confidence %</label>
-              <input
-                type="number"
-                value={confidenceThreshold}
-                onChange={(e) => setConfidenceThreshold(parseInt(e.target.value) || 0)}
-                min={0}
-                max={100}
-                className={inputClass}
-              />
-            </div>
-            <div className="grid gap-1">
-              <label className="text-xs text-muted-foreground">Max Positions</label>
-              <input
-                type="number"
-                value={maxPositions}
-                onChange={(e) => setMaxPositions(parseInt(e.target.value) || 1)}
-                min={1}
-                max={10}
-                className={inputClass}
-              />
-            </div>
-            <div className="grid gap-1">
-              <label className="text-xs text-muted-foreground">Risk %</label>
-              <input
-                type="number"
-                value={riskPerTrade}
-                onChange={(e) => setRiskPerTrade(parseFloat(e.target.value) || 0.5)}
-                min={0.5}
-                max={5}
-                step={0.5}
-                className={inputClass}
-              />
-            </div>
-          </div>
-
-          {/* Pattern Filters */}
-          <div className="grid gap-1">
-            <label className="text-xs text-muted-foreground">
-              Pattern Filters (none = all patterns)
-            </label>
-            <div className="grid grid-cols-2 gap-1 max-h-[200px] overflow-y-auto">
-              {PATTERN_OPTIONS.map((p) => (
-                <label
-                  key={p}
-                  className="flex items-center gap-2 text-xs cursor-pointer hover:bg-muted/50 rounded px-1 py-0.5"
-                >
-                  <input
-                    type="checkbox"
-                    checked={patternFilters.includes(p)}
-                    onChange={() => togglePattern(p)}
-                    className="accent-primary"
-                  />
-                  {PATTERN_LABELS[p] || p}
-                </label>
-              ))}
-            </div>
-          </div>
+          <p className="text-xs text-muted-foreground">
+            Capital, position size, limits and confidence come from the saved
+            Paper trading settings.
+          </p>
 
           {/* Submit */}
           <Button

@@ -167,7 +167,13 @@ async def fetch_last_big_loss(
         """),
         {"symbol": symbol, "lookback": lookback_days},
     )
-    rows = result.fetchall()
+    return pick_big_loss(result.fetchall(), config, capital)
+
+
+def pick_big_loss(
+    rows: list, config: SymbolCooldownConfig, capital: float,
+) -> tuple[float | None, float | None, datetime | None]:
+    """The big loss among a symbol's recent losing trades, newest first."""
     if not rows:
         return (None, None, None)
 

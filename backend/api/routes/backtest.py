@@ -5,7 +5,7 @@ Story 15.1: Historical Data Loader integration
 """
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -13,17 +13,22 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.dependencies import get_current_user, get_db
+from backend.core.trading_settings import PAPER
 from backend.database import get_async_session
+from backend.models.account import Account
 from backend.models.backtest_job import BacktestJob
 from backend.schemas.backtest import (
     BacktestJobListResponse,
     BacktestJobResponse,
     BacktestRunRequest,
 )
+from backend.services.trading_account import SettingsUnavailable, load_settings
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/backtest", tags=["backtest"])
+
+WARMUP_DAYS = 45    # the scan looks back 30 days
 
 
 def _job_to_response(job: BacktestJob) -> BacktestJobResponse:
@@ -55,12 +60,7 @@ async def run_backtest(
     config = {
         "start_date": str(payload.start_date),
         "end_date": str(payload.end_date),
-        "initial_capital": payload.initial_capital,
         "symbols": payload.symbols,
-        "confidence_threshold": payload.confidence_threshold,
-        "max_positions": payload.max_positions,
-        "risk_per_trade": payload.risk_per_trade,
-        "pattern_filters": payload.pattern_filters,
     }
 
     job = BacktestJob(name=payload.name, config=config)
@@ -128,6 +128,20 @@ async def delete_backtest_job(
     return {"detail": "Backtest job deleted"}
 
 
+async def _paper_profile(session: AsyncSession):
+    """The first active account with usable Paper settings, and those settings."""
+    accounts = (await session.execute(
+        select(Account.id).where(Account.is_active.is_(True)).order_by(Account.account_name)
+    )).scalars().all()
+    for account_id in accounts:
+        try:
+            return str(account_id), await load_settings(session, str(account_id), PAPER)
+        except SettingsUnavailable:
+            continue
+    raise RuntimeError("No account has Paper trading settings. Save them on the "
+                       "Trading Settings page first.")
+
+
 async def _run_backtest_task(job_id: str) -> None:
     """Background task to load historical data and run backtest engine."""
     from backend.core.backtest_engine import (
@@ -186,7 +200,14 @@ async def _run_backtest_task(job_id: str) -> None:
                         "Please connect an account on the Accounts page first."
                     )
 
-                # Load historical data from FYERS API (Story 15.1)
+                account_id, settings = await _paper_profile(session)
+                job.config = {**config, "account_id": account_id,
+                              "initial_capital": float(settings.total_capital)}
+                await session.commit()
+
+                # Load historical data from FYERS API (Story 15.1). The days
+                # before the start only feed the indicators; they are asked for
+                # separately, so the range FYERS allows is not used up by them.
                 historical_data = await load_historical_data(
                     db=session,
                     symbols=symbols,
@@ -194,15 +215,27 @@ async def _run_backtest_task(job_id: str) -> None:
                     end_date=end_date,
                     fyers_client=fyers_client,
                 )
+                warmup = await load_historical_data(
+                    db=session,
+                    symbols=symbols,
+                    start_date=start_date - timedelta(days=WARMUP_DAYS),
+                    end_date=start_date - timedelta(days=1),
+                    fyers_client=fyers_client,
+                )
+                missing = [s for s in symbols
+                           if not historical_data.get(s, {}).get("5M")
+                           or not warmup.get(s, {}).get("5M")]
+                if missing:
+                    raise RuntimeError(
+                        f"No candles from FYERS for {', '.join(missing)}; nothing was run")
+                for symbol, frames in historical_data.items():
+                    frames["5M"] = warmup.get(symbol, {}).get("5M", []) + frames.get("5M", [])
 
                 # Run frozen backtest engine (Story 15.2)
                 bt_config = BacktestConfig(
                     job_id=job_id,
-                    initial_capital=config.get("initial_capital", 100000),
-                    risk_per_trade=config.get("risk_per_trade", 1.0),
-                    max_positions=config.get("max_positions", 3),
-                    confidence_threshold=config.get("confidence_threshold", 65),
-                    pattern_filters=config.get("pattern_filters", []),
+                    settings=settings,
+                    start_date=start_date,
                 )
                 engine = FrozenBacktestEngine(bt_config)
                 bt_result = await engine.run(historical_data)
@@ -217,7 +250,7 @@ async def _run_backtest_task(job_id: str) -> None:
                 metrics = compute_backtest_metrics(
                     trades=bt_result.trades,
                     equity_curve=engine.equity_curve,
-                    initial_capital=config.get("initial_capital", 100000),
+                    initial_capital=float(settings.total_capital),
                 )
 
                 # Ensure all values are JSON-serializable (convert datetimes)

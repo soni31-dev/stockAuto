@@ -52,7 +52,9 @@ async def _fetch_from_fyers(
 
     for attempt in range(MAX_RETRIES):
         try:
-            response = fyers_client.history(data=data)
+            # In a worker thread: there the rate limiter waits for a free slot and
+            # keeps the reserve for the live quotes, and nothing else is blocked.
+            response = await asyncio.to_thread(fyers_client.history, data=data)
 
             if response.get("s") != "ok":
                 error_msg = response.get("message", "Unknown FYERS API error")
@@ -202,12 +204,8 @@ async def load_historical_data(
     result: dict[str, dict[str, list[dict]]] = {}
 
     for symbol in symbols:
-        # Check cache first
-        cached = await _check_cache(db, symbol, start_date, end_date)
-
-        if cached is not None:
-            candles_5m = cached
-        elif fyers_client is not None:
+        # FYERS first: the cache can't tell whether it holds the whole range.
+        if fyers_client is not None:
             candles_5m = await _fetch_from_fyers(
                 fyers_client,
                 symbol,
@@ -217,8 +215,7 @@ async def load_historical_data(
             # Save to cache
             await _save_to_cache(db, symbol, candles_5m, "5M")
         else:
-            logger.warning("No cache and no FYERS client for %s, skipping", symbol)
-            candles_5m = []
+            candles_5m = await _check_cache(db, symbol, start_date, end_date) or []
 
         # Reconstruct all timeframes
         result[symbol] = reconstruct_all_timeframes(candles_5m)

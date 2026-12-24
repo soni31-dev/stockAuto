@@ -6,6 +6,7 @@ Story 17.1 & 17.2: Paper Trading Mode and Performance Tracking
 import asyncio
 import functools
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -623,12 +624,7 @@ async def close_paper_positions(
                 why = reason
                 if not price:
                     price, why = pos.current_price or pos.entry_price, f"{reason}|ESTIMATED_PRICE"
-                sign = 1 if pos.direction == "LONG" else -1
-                pos.status = "CLOSED"
-                pos.exit_price = pos.current_price = price
-                pos.exit_time = datetime.now(IST)
-                pos.exit_reason = why
-                pos.pnl = round(sign * (price - pos.entry_price) * pos.quantity, 2)
+                _fill_paper_close(pos, price, why, datetime.now(IST))
                 closed += 1
             except Exception as exc:
                 logger.warning("%s: closing paper %s failed: %s", reason, pos.symbol, exc)
@@ -1061,8 +1057,11 @@ def _paper_risk(pos) -> float:
     return abs(pos.entry_price - pos.stop_loss)
 
 
-def _apply_paper_exit(session, pos, decision: ExitDecision, scan_result: dict) -> None:
+def _apply_paper_exit(
+    session, pos, decision: ExitDecision, scan_result: dict, now: datetime | None = None,
+) -> None:
     """Simulated fills for the exit decision."""
+    now = now or datetime.now(IST)
     sign = 1 if pos.direction == "LONG" else -1
     per_share = sign * (decision.price - pos.entry_price)
 
@@ -1081,16 +1080,12 @@ def _apply_paper_exit(session, pos, decision: ExitDecision, scan_result: dict) -
             confidence_score=pos.confidence_score, pattern_name=pos.pattern_name,
             status="CLOSED", pnl=round(per_share * half, 2),
             pnl_percent=round(per_share / pos.entry_price * 100, 2) if pos.entry_price > 0 else 0,
-            exit_reason=PARTIAL_1R, exit_time=datetime.now(IST), slippage_applied=1.0,
+            exit_reason=PARTIAL_1R, exit_time=now, slippage_applied=1.0,
         ))
         scan_result["positions_closed"] += 1
         logger.info("PARTIAL 1R: %s %s closed %d, SL→breakeven", pos.symbol, pos.direction, half)
     elif decision.reason:
-        pos.status = "CLOSED"
-        pos.exit_time = datetime.now(IST)
-        pos.exit_price = float(decision.price)
-        pos.exit_reason = decision.reason
-        pos.pnl = round(per_share * pos.quantity, 2)
+        _fill_paper_close(pos, decision.price, decision.reason, now)
         scan_result["positions_closed"] += 1
         logger.info("%s: %s %s P&L=%.0f (%.1fR)",
                     decision.reason, pos.symbol, pos.direction, pos.pnl, decision.r)
@@ -1584,6 +1579,315 @@ _SCAN_LOCK_KEY = 7_401_915
 _scan_lock = asyncio.Lock()
 
 
+@dataclass(frozen=True)
+class _ScanRules:
+    """What a candidate is judged by; the same for a paper scan and a backtest."""
+
+    detector: object
+    dim_engine: object
+    tq_cfg: object
+    min_confidence: int
+    order_flow: Callable            # (symbol, direction, candles) -> score
+    blocklist: dict = field(default_factory=dict)
+    regime: str = "NEUTRAL"
+    fii_bias: object = None
+    fii_adjuster: object = None
+    sector_delta: Callable | None = None    # async (symbol, direction) -> points
+
+
+@dataclass(frozen=True)
+class _Signal:
+    pattern: str
+    direction: str
+    timeframe: str
+    candle_time: datetime
+    stop: Decimal
+    confidence: int
+
+
+async def _sector_flow_delta(symbol: str, direction: str) -> int:
+    """Per-sector FII flow alignment (soft signal, +/-5); 0 if it can't be read."""
+    try:
+        cfg = SectorFlowConfig.defaults()
+        if not cfg.enabled:
+            return 0
+        async with get_async_session() as session:
+            flow_cr = await fetch_latest_sector_flow(session, symbol, cfg)
+        return compute_sector_flow_adjustment(symbol, direction, flow_cr, cfg).delta
+    except Exception as exc:
+        logger.debug("Sector-flow check failed for %s: %s", symbol, exc)
+        return 0
+
+
+def _live_order_flow(fyers_client) -> Callable:
+    """Order-book depth when there is any, else the candle proxy."""
+    def score(symbol: str, direction: str, candles) -> float:
+        obi = get_obi_service().get_score(
+            symbol=symbol, direction=direction, fyers_client=fyers_client)
+        if obi.source in ("websocket", "rest", "rest_cache"):
+            return obi.score
+        return _candle_order_flow_score(candles, direction)
+    return score
+
+
+async def _signals(symbol: str, tf_candles_map: dict, rules: _ScanRules, scan_result: dict):
+    """The candidates on one stock that pass every filter, best timeframe first."""
+    funnel = scan_result["funnel"]
+    candles_5m, candles_15m, candles_1h = (tf_candles_map[tf] for tf in ("5M", "15M", "1H"))
+
+    # Detect patterns on all timeframes, prioritize 1H > 15M > 5M
+    all_patterns = []
+
+    for tf_candles, tf_label in [
+        (candles_1h, "1H"), (candles_15m, "15M"), (candles_5m, "5M")
+    ]:
+        if len(tf_candles) < 3:
+            continue
+        # Scan the last 3 completed candles (the in-progress one was
+        # already dropped, by timestamp, in _fetch_scan_candles).
+        for offset in range(3):
+            idx = len(tf_candles) - 1 - offset
+            if idx < 0:
+                break
+            pats = rules.detector.detect_single_patterns(tf_candles[idx])
+            if idx >= 1:
+                pats.extend(rules.detector.detect_dual_patterns(tf_candles[idx - 1], tf_candles[idx]))
+            if idx >= 2:
+                pats.extend(rules.detector.detect_triple_patterns(tf_candles[idx - 2], tf_candles[idx - 1], tf_candles[idx]))
+            for p in pats:
+                all_patterns.append((p, tf_candles, tf_label, tf_candles[idx].timestamp))
+
+    if not all_patterns:
+        return
+
+    # Deduplicate: keep highest timeframe per direction
+    seen_directions = set()
+    best_patterns = []
+    tf_priority = {"1H": 3, "15M": 2, "5M": 1}
+    all_patterns.sort(key=lambda x: tf_priority.get(x[2], 0), reverse=True)
+    for pat, candles, tf, candle_time in all_patterns:
+        key = (pat.direction.value, pat.name)
+        if key not in seen_directions:
+            seen_directions.add(key)
+            best_patterns.append((pat, candles, tf, candle_time))
+
+    scan_result["patterns_found"] += len(best_patterns)
+    funnel["patterns_raw"] += len(all_patterns)
+    funnel["patterns_unique"] += len(best_patterns)
+
+    # Score each pattern
+    for pattern, tf_candles, tf_label, candle_time in best_patterns:
+        if pattern.entry_price <= 0 or pattern.stop_loss <= 0:
+            scan_result["trades_skipped"] += 1
+            scan_result["skipped_reasons"].append(
+                f"{symbol} {pattern.name}({tf_label}): invalid entry/SL price"
+            )
+            continue
+        if pattern.direction.value == "NEUTRAL":
+            scan_result["trades_skipped"] += 1
+            scan_result["skipped_reasons"].append(
+                f"{symbol} {pattern.name}({tf_label}): NEUTRAL direction"
+            )
+            continue
+
+        # Static bans from cost analysis (permanent, data-proven)
+        if pattern.name in BANNED_PATTERNS:
+            scan_result["trades_skipped"] += 1
+            scan_result["skipped_reasons"].append(
+                f"{symbol} {pattern.name}({tf_label}): banned pattern"
+            )
+            continue
+        if tf_label in BANNED_TIMEFRAMES:
+            scan_result["trades_skipped"] += 1
+            scan_result["skipped_reasons"].append(
+                f"{symbol} {pattern.name}({tf_label}): banned timeframe"
+            )
+            continue
+
+        # Adaptive blocklist (rolling-stats per pattern+timeframe).
+        if rules.blocklist:
+            bl_blocked, bl_reason = is_pattern_blocked(
+                rules.blocklist, pattern.name, tf_label,
+            )
+            if bl_blocked:
+                scan_result["trades_skipped"] += 1
+                scan_result["skipped_reasons"].append(
+                    f"{symbol} {pattern.name}({tf_label}): {bl_reason}"
+                )
+                continue
+
+        funnel["after_bans"] += 1
+
+        # ── Task 4: Volume confirmation filter ───────────────────────────
+        # [-1] is the last completed candle; compare it with the
+        # 10-candle average before it.
+        volumes_tf = [c.volume for c in tf_candles]
+        if len(volumes_tf) >= 11:
+            avg_vol_10 = sum(volumes_tf[-11:-1]) / 10
+            signal_vol = volumes_tf[-1]
+            if avg_vol_10 > 0 and signal_vol < 1.5 * avg_vol_10:
+                scan_result["trades_skipped"] += 1
+                scan_result["skipped_reasons"].append(
+                    f"{symbol}: low volume ({signal_vol:.0f} < 1.5x avg {avg_vol_10:.0f})"
+                )
+                continue
+
+        funnel["after_volume"] += 1
+
+        funnel["after_regime_event"] += 1
+
+        try:
+            indicators = _compute_indicators(tf_candles, pattern.direction.value)
+        except Exception as e:
+            logger.warning("Indicator calc failed for %s: %s", symbol, e)
+            continue
+
+        of_score = rules.order_flow(symbol, pattern.direction.value, tf_candles)
+
+        score = rules.dim_engine.integrate(
+            symbol=symbol, timeframe=tf_label,
+            order_flow=of_score,
+            ema=indicators["ema"], rsi=indicators["rsi"],
+            macd=indicators["macd"], sr_vwap=indicators["sr_vwap"],
+            fii_dii=_fii_dii_points(rules.fii_bias, rules.fii_adjuster, pattern.direction.value),
+        )
+
+        # Apply regime-conditional confidence adjustment
+        final_score = score.final_score
+        if rules.tq_cfg.regime_pattern.enabled:
+            final_score, regime_adj = apply_regime_adjustment(
+                score.final_score, pattern.name, rules.regime,
+                rules.tq_cfg.regime_pattern,
+            )
+            if regime_adj.delta != 0:
+                logger.debug(
+                    "Regime adj for %s in %s: %d → %d (%s)",
+                    pattern.name, rules.regime,
+                    score.final_score, final_score, regime_adj.reason,
+                )
+
+        if rules.sector_delta:
+            delta = await rules.sector_delta(symbol, pattern.direction.value)
+            final_score = max(0, min(100, final_score + delta))
+
+        # Volume-profile target-zone check (soft signal -10..+5).
+        # Detect "fake breakouts into HVN" before opening the trade.
+        try:
+            vp_cfg = VolumeProfileConfig.defaults()
+            if vp_cfg.enabled and len(tf_candles) >= 20:
+                profile = build_profile(tf_candles, vp_cfg)
+                # Estimate 1R target from pattern's stop-loss distance
+                entry_p = float(pattern.entry_price)
+                sl_p = float(pattern.stop_loss)
+                sl_distance_pat = abs(entry_p - sl_p)
+                if pattern.direction.value == "LONG":
+                    target_p = entry_p + sl_distance_pat
+                else:
+                    target_p = entry_p - sl_distance_pat
+                vp_decision = evaluate_target_zone(
+                    pattern.direction.value, entry_p, target_p,
+                    profile, vp_cfg,
+                )
+                if vp_decision.confidence_delta != 0:
+                    final_score = max(0, min(100,
+                        final_score + vp_decision.confidence_delta))
+                    logger.debug(
+                        "Volume profile adj for %s: %+d (%s)",
+                        symbol, vp_decision.confidence_delta,
+                        vp_decision.reason,
+                    )
+        except Exception as exc:
+            logger.debug("Volume-profile check failed for %s: %s", symbol, exc)
+
+        bucket = f"{int(final_score) // 10 * 10:02d}s"
+        hist = scan_result["score_histogram"]
+        hist[bucket] = hist.get(bucket, 0) + 1
+
+        if final_score < rules.min_confidence:
+            scan_result["trades_skipped"] += 1
+            scan_result["skipped_reasons"].append(
+                f"{symbol} {pattern.name}({tf_label}): {final_score} < {rules.min_confidence}"
+            )
+            continue
+
+        funnel["confidence_ok"] += 1
+
+        # MTF confirmation for 5M and 15M trades
+        if rules.tq_cfg.mtf.enabled and tf_label in ("5M", "15M"):
+            try:
+                one_h_closes = [float(c.close) for c in candles_1h]
+                if len(one_h_closes) >= 20:
+                    from backend.core.indicators.ema_engine import EMACalculator
+                    ema_fast_arr = EMACalculator().calculate_ema(one_h_closes, 9)
+                    ema_slow_arr = EMACalculator().calculate_ema(one_h_closes, 20)
+                    ema_fast_v = ema_fast_arr[-1] if ema_fast_arr else None
+                    ema_slow_v = ema_slow_arr[-1] if ema_slow_arr else None
+                else:
+                    ema_fast_v = ema_slow_v = None
+
+                # Use 1H candle indicators to compute a 1H confidence proxy
+                one_h_conf = None
+                if len(one_h_closes) >= 20:
+                    one_h_ind = _compute_indicators(candles_1h, pattern.direction.value)
+                    one_h_score = rules.dim_engine.integrate(
+                        symbol=symbol, timeframe="1H",
+                        ema=one_h_ind["ema"], rsi=one_h_ind["rsi"],
+                        macd=one_h_ind["macd"], sr_vwap=one_h_ind["sr_vwap"],
+                        fii_dii=_fii_dii_points(rules.fii_bias, rules.fii_adjuster, pattern.direction.value),
+                    )
+                    one_h_conf = one_h_score.final_score
+
+                mtf_result = check_mtf_confirmation(
+                    timeframe=tf_label,
+                    direction=pattern.direction.value,
+                    one_h_ema_fast=ema_fast_v,
+                    one_h_ema_slow=ema_slow_v,
+                    one_h_confidence=one_h_conf,
+                    config=rules.tq_cfg.mtf,
+                )
+                if not mtf_result.allowed:
+                    scan_result["trades_skipped"] += 1
+                    scan_result["skipped_reasons"].append(
+                        f"{symbol} {pattern.name}({tf_label}): {mtf_result.reason}"
+                    )
+                    continue
+            except Exception as exc:
+                logger.debug("MTF check failed for %s: %s", symbol, exc)
+
+        # ── Task 8: 4H trend confirmation for 1H signals ─────────────────
+        # For 1H signals, require that price is above 20-EMA on the 4H
+        # chart (LONG) or below (SHORT).  Misaligned signals are skipped.
+        if tf_label == "1H":
+            try:
+                candles_4h = tf_candles_map["4H"]  # ~30 days, ~40 bars
+                if len(candles_4h) >= 20:
+                    closes_4h = [float(c.close) for c in candles_4h]
+                    from backend.core.indicators.ema_engine import EMACalculator as _EMACalc4H
+                    ema20_4h_arr = _EMACalc4H().calculate_ema(closes_4h, 20)
+                    if ema20_4h_arr:
+                        ema20_4h = ema20_4h_arr[-1]
+                        last_close_4h = closes_4h[-1]
+                        if pattern.direction.value == "LONG" and last_close_4h < ema20_4h:
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol}: 1H LONG rejected — 4H price below EMA20"
+                            )
+                            continue
+                        if pattern.direction.value == "SHORT" and last_close_4h > ema20_4h:
+                            scan_result["trades_skipped"] += 1
+                            scan_result["skipped_reasons"].append(
+                                f"{symbol}: 1H SHORT rejected — 4H price above EMA20"
+                            )
+                            continue
+            except Exception as exc:
+                logger.debug("4H MTF check failed for %s: %s", symbol, exc)
+                # If 4H fetch fails, proceed without MTF confirmation
+
+        funnel["after_mtf"] += 1
+        yield _Signal(pattern.name, pattern.direction.value, tf_label, candle_time,
+                      pattern.stop_loss, final_score)
+
+
 def _exclusive_scan(fn):
     """Run at most one scan at a time, across this process and any other.
 
@@ -1765,6 +2069,43 @@ async def _place_trade(
     return placed
 
 
+def _new_paper_position(
+    account_id: str, settings: TradingSettings, plan, symbol: str, timeframe: str,
+    direction: str, pattern: str, confidence: float,
+) -> PaperPosition:
+    return PaperPosition(
+        owner_account_id=account_id,
+        symbol=symbol,
+        timeframe=timeframe,
+        direction=direction,
+        quantity=plan.quantity,
+        entry_price=float(plan.entry),
+        current_price=float(plan.entry),
+        stop_loss=float(plan.stop),
+        target_price=float(round_to_tick(symbol, plan.target)),
+        initial_sl_distance=abs(plan.entry - plan.stop),
+        partial_exit_1r=settings.partial_exit_1r,
+        target_r=settings.target_r,
+        trailing_enabled=settings.trailing_enabled,
+        confidence_score=float(confidence),
+        pattern_name=f"{pattern} ({timeframe})",
+        status="OPEN",
+        pnl=0.0,
+        pnl_percent=0.0,
+        slippage_applied=0.05,
+    )
+
+
+def _fill_paper_close(pos, price: float, reason: str, now: datetime) -> None:
+    """Simulated fill of everything still held."""
+    sign = 1 if pos.direction == "LONG" else -1
+    pos.status = "CLOSED"
+    pos.exit_price = pos.current_price = float(price)
+    pos.exit_time = now
+    pos.exit_reason = reason
+    pos.pnl = round(sign * (float(price) - pos.entry_price) * pos.quantity, 2)
+
+
 async def _place_paper(
     book, scan_result, plan, symbol, timeframe, direction, pattern, candle_time,
     confidence, skip,
@@ -1775,27 +2116,9 @@ async def _place_paper(
         skip("duplicate", "duplicate signal")
         return False
     async with get_async_session() as session:
-        session.add(PaperPosition(
-            owner_account_id=book.account_id,
-            symbol=symbol,
-            timeframe=timeframe,
-            direction=direction,
-            quantity=plan.quantity,
-            entry_price=float(plan.entry),
-            current_price=float(plan.entry),
-            stop_loss=float(plan.stop),
-            target_price=float(round_to_tick(symbol, plan.target)),
-            initial_sl_distance=abs(plan.entry - plan.stop),
-            partial_exit_1r=book.settings.partial_exit_1r,
-            target_r=book.settings.target_r,
-            trailing_enabled=book.settings.trailing_enabled,
-            confidence_score=float(confidence),
-            pattern_name=f"{pattern} ({timeframe})",
-            status="OPEN",
-            pnl=0.0,
-            pnl_percent=0.0,
-            slippage_applied=0.05,
-        ))
+        session.add(_new_paper_position(
+            book.account_id, book.settings, plan, symbol, timeframe, direction, pattern,
+            confidence))
         await session.commit()
     logger.info(
         "Paper trade: acct=%s %s %s %s(%s) qty=%d entry=%s sl=%s target=%s conf=%s "
@@ -2193,6 +2516,13 @@ async def _execute_paper_scan():
         # and turned into the 6th scoring dimension per trade direction.
         fii_bias, fii_adjuster = await _load_fii_dii_bias()
 
+        rules = _ScanRules(
+            detector=detector, dim_engine=dim_engine, tq_cfg=tq_cfg,
+            min_confidence=min_confidence, order_flow=_live_order_flow(fyers_client),
+            blocklist=blocklist_decisions, regime=current_regime_dir,
+            fii_bias=fii_bias, fii_adjuster=fii_adjuster, sector_delta=_sector_flow_delta,
+        )
+
         scan_result["symbols_total"] = len(symbols)
         funnel["universe"] = len(symbols)
         for symbol in symbols:
@@ -2235,8 +2565,6 @@ async def _execute_paper_scan():
                     logger.warning("Candle fetch failed for %s: %s", symbol, fetch_error)
                     continue
                 candles_5m = tf_candles_map["5M"]
-                candles_15m = tf_candles_map["15M"]
-                candles_1h = tf_candles_map["1H"]
                 ltp = tf_candles_map.get("LTP")
 
                 if len(candles_5m) < 5 or not ltp:
@@ -2245,297 +2573,15 @@ async def _execute_paper_scan():
                 scan_result["symbols_scanned"] += 1
                 funnel["fetched"] += 1
 
-                # Detect patterns on all timeframes, prioritize 1H > 15M > 5M
-                all_patterns = []
-
-                for tf_candles, tf_label in [
-                    (candles_1h, "1H"), (candles_15m, "15M"), (candles_5m, "5M")
-                ]:
-                    if len(tf_candles) < 3:
-                        continue
-                    # Scan the last 3 completed candles (the in-progress one was
-                    # already dropped, by timestamp, in _fetch_scan_candles).
-                    for offset in range(3):
-                        idx = len(tf_candles) - 1 - offset
-                        if idx < 0:
-                            break
-                        pats = detector.detect_single_patterns(tf_candles[idx])
-                        if idx >= 1:
-                            pats.extend(detector.detect_dual_patterns(tf_candles[idx - 1], tf_candles[idx]))
-                        if idx >= 2:
-                            pats.extend(detector.detect_triple_patterns(tf_candles[idx - 2], tf_candles[idx - 1], tf_candles[idx]))
-                        for p in pats:
-                            all_patterns.append((p, tf_candles, tf_label, tf_candles[idx].timestamp))
-
-                if not all_patterns:
-                    continue
-
-                # Deduplicate: keep highest timeframe per direction
-                seen_directions = set()
-                best_patterns = []
-                tf_priority = {"1H": 3, "15M": 2, "5M": 1}
-                all_patterns.sort(key=lambda x: tf_priority.get(x[2], 0), reverse=True)
-                for pat, candles, tf, candle_time in all_patterns:
-                    key = (pat.direction.value, pat.name)
-                    if key not in seen_directions:
-                        seen_directions.add(key)
-                        best_patterns.append((pat, candles, tf, candle_time))
-
-                scan_result["patterns_found"] += len(best_patterns)
-                funnel["patterns_raw"] += len(all_patterns)
-                funnel["patterns_unique"] += len(best_patterns)
-
-                # Score each pattern
-                for pattern, tf_candles, tf_label, candle_time in best_patterns:
-                    if pattern.entry_price <= 0 or pattern.stop_loss <= 0:
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}({tf_label}): invalid entry/SL price"
-                        )
-                        continue
-                    if pattern.direction.value == "NEUTRAL":
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}({tf_label}): NEUTRAL direction"
-                        )
-                        continue
-
-                    # Static bans from cost analysis (permanent, data-proven)
-                    if pattern.name in BANNED_PATTERNS:
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}({tf_label}): banned pattern"
-                        )
-                        continue
-                    if tf_label in BANNED_TIMEFRAMES:
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}({tf_label}): banned timeframe"
-                        )
-                        continue
-
-                    # Adaptive blocklist (rolling-stats per pattern+timeframe).
-                    if blocklist_decisions:
-                        bl_blocked, bl_reason = is_pattern_blocked(
-                            blocklist_decisions, pattern.name, tf_label,
-                        )
-                        if bl_blocked:
-                            scan_result["trades_skipped"] += 1
-                            scan_result["skipped_reasons"].append(
-                                f"{symbol} {pattern.name}({tf_label}): {bl_reason}"
-                            )
-                            continue
-
-                    funnel["after_bans"] += 1
-
-                    # ── Task 4: Volume confirmation filter ───────────────────────────
-                    # [-1] is the last completed candle; compare it with the
-                    # 10-candle average before it.
-                    volumes_tf = [c.volume for c in tf_candles]
-                    if len(volumes_tf) >= 11:
-                        avg_vol_10 = sum(volumes_tf[-11:-1]) / 10
-                        signal_vol = volumes_tf[-1]
-                        if avg_vol_10 > 0 and signal_vol < 1.5 * avg_vol_10:
-                            scan_result["trades_skipped"] += 1
-                            scan_result["skipped_reasons"].append(
-                                f"{symbol}: low volume ({signal_vol:.0f} < 1.5x avg {avg_vol_10:.0f})"
-                            )
-                            continue
-
-                    funnel["after_volume"] += 1
-
-                    funnel["after_regime_event"] += 1
-
-                    try:
-                        indicators = _compute_indicators(tf_candles, pattern.direction.value)
-                    except Exception as e:
-                        logger.warning("Indicator calc failed for %s: %s", symbol, e)
-                        continue
-
-                    # Order-flow score: try real-time OBI from depth WS / REST,
-                    # fall back to OHLCV candle proxy if depth is unavailable.
-                    obi_service = get_obi_service()
-                    obi_result = obi_service.get_score(
-                        symbol=symbol,
-                        direction=pattern.direction.value,
-                        fyers_client=fyers_client,
-                    )
-                    if obi_result.source in ("websocket", "rest", "rest_cache"):
-                        of_score = obi_result.score
-                        logger.debug(
-                            "OBI %s for %s: score=%.1f obi=%.3f signal=%s",
-                            obi_result.source, symbol, of_score,
-                            obi_result.obi_value, obi_result.signal,
-                        )
-                    else:
-                        of_score = _candle_order_flow_score(tf_candles, pattern.direction.value)
-
-                    score = dim_engine.integrate(
-                        symbol=symbol, timeframe=tf_label,
-                        order_flow=of_score,
-                        ema=indicators["ema"], rsi=indicators["rsi"],
-                        macd=indicators["macd"], sr_vwap=indicators["sr_vwap"],
-                        fii_dii=_fii_dii_points(fii_bias, fii_adjuster, pattern.direction.value),
-                    )
-
-                    # Apply regime-conditional confidence adjustment
-                    final_score = score.final_score
-                    if tq_cfg.regime_pattern.enabled:
-                        final_score, regime_adj = apply_regime_adjustment(
-                            score.final_score, pattern.name, current_regime_dir,
-                            tq_cfg.regime_pattern,
-                        )
-                        if regime_adj.delta != 0:
-                            logger.debug(
-                                "Regime adj for %s in %s: %d → %d (%s)",
-                                pattern.name, current_regime_dir,
-                                score.final_score, final_score, regime_adj.reason,
-                            )
-
-                    # Apply per-sector FII flow alignment (soft signal ±5)
-                    try:
-                        sf_cfg = SectorFlowConfig.defaults()
-                        if sf_cfg.enabled:
-                            db_sf = get_async_session()
-                            async with db_sf as sf_session:
-                                flow_cr = await fetch_latest_sector_flow(
-                                    sf_session, symbol, sf_cfg,
-                                )
-                            sf_adj = compute_sector_flow_adjustment(
-                                symbol, pattern.direction.value, flow_cr, sf_cfg,
-                            )
-                            if sf_adj.delta != 0:
-                                final_score = max(0, min(100, final_score + sf_adj.delta))
-                                logger.debug(
-                                    "Sector flow adj for %s: %+d (%s)",
-                                    symbol, sf_adj.delta, sf_adj.reason,
-                                )
-                    except Exception as exc:
-                        logger.debug("Sector-flow check failed for %s: %s", symbol, exc)
-
-                    # Volume-profile target-zone check (soft signal -10..+5).
-                    # Detect "fake breakouts into HVN" before opening the trade.
-                    try:
-                        vp_cfg = VolumeProfileConfig.defaults()
-                        if vp_cfg.enabled and len(tf_candles) >= 20:
-                            profile = build_profile(tf_candles, vp_cfg)
-                            # Estimate 1R target from pattern's stop-loss distance
-                            entry_p = float(pattern.entry_price)
-                            sl_p = float(pattern.stop_loss)
-                            sl_distance_pat = abs(entry_p - sl_p)
-                            if pattern.direction.value == "LONG":
-                                target_p = entry_p + sl_distance_pat
-                            else:
-                                target_p = entry_p - sl_distance_pat
-                            vp_decision = evaluate_target_zone(
-                                pattern.direction.value, entry_p, target_p,
-                                profile, vp_cfg,
-                            )
-                            if vp_decision.confidence_delta != 0:
-                                final_score = max(0, min(100,
-                                    final_score + vp_decision.confidence_delta))
-                                logger.debug(
-                                    "Volume profile adj for %s: %+d (%s)",
-                                    symbol, vp_decision.confidence_delta,
-                                    vp_decision.reason,
-                                )
-                    except Exception as exc:
-                        logger.debug("Volume-profile check failed for %s: %s", symbol, exc)
-
-                    bucket = f"{int(final_score) // 10 * 10:02d}s"
-                    hist = scan_result["score_histogram"]
-                    hist[bucket] = hist.get(bucket, 0) + 1
-
-                    if final_score < min_confidence:
-                        scan_result["trades_skipped"] += 1
-                        scan_result["skipped_reasons"].append(
-                            f"{symbol} {pattern.name}({tf_label}): {final_score} < {min_confidence}"
-                        )
-                        continue
-
-                    funnel["confidence_ok"] += 1
-
-                    # MTF confirmation for 5M and 15M trades
-                    if tq_cfg.mtf.enabled and tf_label in ("5M", "15M"):
-                        try:
-                            one_h_closes = [float(c.close) for c in candles_1h]
-                            if len(one_h_closes) >= 20:
-                                from backend.core.indicators.ema_engine import EMACalculator
-                                ema_fast_arr = EMACalculator().calculate_ema(one_h_closes, 9)
-                                ema_slow_arr = EMACalculator().calculate_ema(one_h_closes, 20)
-                                ema_fast_v = ema_fast_arr[-1] if ema_fast_arr else None
-                                ema_slow_v = ema_slow_arr[-1] if ema_slow_arr else None
-                            else:
-                                ema_fast_v = ema_slow_v = None
-
-                            # Use 1H candle indicators to compute a 1H confidence proxy
-                            one_h_conf = None
-                            if len(one_h_closes) >= 20:
-                                one_h_ind = _compute_indicators(candles_1h, pattern.direction.value)
-                                one_h_score = dim_engine.integrate(
-                                    symbol=symbol, timeframe="1H",
-                                    ema=one_h_ind["ema"], rsi=one_h_ind["rsi"],
-                                    macd=one_h_ind["macd"], sr_vwap=one_h_ind["sr_vwap"],
-                                    fii_dii=_fii_dii_points(fii_bias, fii_adjuster, pattern.direction.value),
-                                )
-                                one_h_conf = one_h_score.final_score
-
-                            mtf_result = check_mtf_confirmation(
-                                timeframe=tf_label,
-                                direction=pattern.direction.value,
-                                one_h_ema_fast=ema_fast_v,
-                                one_h_ema_slow=ema_slow_v,
-                                one_h_confidence=one_h_conf,
-                                config=tq_cfg.mtf,
-                            )
-                            if not mtf_result.allowed:
-                                scan_result["trades_skipped"] += 1
-                                scan_result["skipped_reasons"].append(
-                                    f"{symbol} {pattern.name}({tf_label}): {mtf_result.reason}"
-                                )
-                                continue
-                        except Exception as exc:
-                            logger.debug("MTF check failed for %s: %s", symbol, exc)
-
-                    # ── Task 8: 4H trend confirmation for 1H signals ─────────────────
-                    # For 1H signals, require that price is above 20-EMA on the 4H
-                    # chart (LONG) or below (SHORT).  Misaligned signals are skipped.
-                    if tf_label == "1H":
-                        try:
-                            candles_4h = tf_candles_map["4H"]  # ~30 days, ~40 bars
-                            if len(candles_4h) >= 20:
-                                closes_4h = [float(c.close) for c in candles_4h]
-                                from backend.core.indicators.ema_engine import EMACalculator as _EMACalc4H
-                                ema20_4h_arr = _EMACalc4H().calculate_ema(closes_4h, 20)
-                                if ema20_4h_arr:
-                                    ema20_4h = ema20_4h_arr[-1]
-                                    last_close_4h = closes_4h[-1]
-                                    if pattern.direction.value == "LONG" and last_close_4h < ema20_4h:
-                                        scan_result["trades_skipped"] += 1
-                                        scan_result["skipped_reasons"].append(
-                                            f"{symbol}: 1H LONG rejected — 4H price below EMA20"
-                                        )
-                                        continue
-                                    if pattern.direction.value == "SHORT" and last_close_4h > ema20_4h:
-                                        scan_result["trades_skipped"] += 1
-                                        scan_result["skipped_reasons"].append(
-                                            f"{symbol}: 1H SHORT rejected — 4H price above EMA20"
-                                        )
-                                        continue
-                        except Exception as exc:
-                            logger.debug("4H MTF check failed for %s: %s", symbol, exc)
-                            # If 4H fetch fails, proceed without MTF confirmation
-
-                    funnel["after_mtf"] += 1
-
+                async for signal in _signals(symbol, tf_candles_map, rules, scan_result):
                     # Each account sizes it, checks it's worth taking after
                     # charges, and places it.
                     if await _place_trade(
                         mode, books, scan_result,
-                        symbol=symbol, timeframe=tf_label,
-                        direction=pattern.direction.value, pattern=pattern.name,
-                        candle_time=candle_time, stop=pattern.stop_loss, price=ltp,
-                        confidence=final_score, size_multiplier=event_size_multiplier,
+                        symbol=symbol, timeframe=signal.timeframe,
+                        direction=signal.direction, pattern=signal.pattern,
+                        candle_time=signal.candle_time, stop=signal.stop, price=ltp,
+                        confidence=signal.confidence, size_multiplier=event_size_multiplier,
                         sector_config=tq_cfg.sector, live_config=live_cfg,
                     ):
                         open_symbols.add(symbol)

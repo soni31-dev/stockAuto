@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
 
 from backend.core.config import get_settings
+from backend.core.trade_gate import over_loss_limit
 from backend.core.trading_settings import LIVE, MODES
 from backend.database import get_async_session
 from backend.services.fyers_rate_limiter import priority_calls
@@ -249,7 +250,7 @@ async def _stop_if_over_the_limit(session, account_id, mode, state, has_open) ->
         return None
     # With prices missing this is only the part that is known; if even that
     # is over the limit, stop.
-    if state.net_pnl > -settings.daily_loss_limit:
+    if not over_loss_limit(state, settings):
         return None
     await record_halt(session, account_id, mode,
                       state.net_pnl if state.pnl_known else None, settings.daily_loss_limit)

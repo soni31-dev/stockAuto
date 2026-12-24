@@ -1,50 +1,53 @@
-"""Frozen backtesting engine with zero lookahead bias.
+"""Backtest: a paper day replayed on historical 5-minute candles.
 
-Story 15.2: Processes historical candles sequentially using production-identical
-logic. Order Flow dimension is excluded (no WebSocket data in backtest).
+It has no strategy of its own. Candidates, sizing, account state, the loss
+limit and exits are the functions the paper scan uses; this module only plays
+the clock and the market, and holds the positions in memory. It writes nothing
+to the trading tables.
+
+Replayed as they are not: order-book depth (the candle proxy is used, as when
+there is none), the adaptive blocklist (built from today's statistics) and
+per-sector flow (no history). Settings, weights, filters and the event calendar
+are today's. The replay sees one price per candle, its open, and checks the loss
+limit after that price's exits and entries; live, the monitor runs every 20 s and
+on a sharp move may stop the day before the scan has filled its stops.
 """
 
+import asyncio
 import logging
+from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.core.trading_settings import PAPER, TradingSettings
 from backend.models.backtest_trade import BacktestTrade
 
 logger = logging.getLogger(__name__)
 
+IST = timezone(timedelta(hours=5, minutes=30))
+_NEW_ENTRIES_END = time(15, 0)      # as the scan
+_SQUARE_OFF = time(15, 20)
+_ACCOUNT = "backtest"
+
 
 @dataclass
 class BacktestConfig:
-    """Configuration for a backtest run."""
+    """One run. ``settings`` is the account's saved Paper profile and decides
+    capital, size, limits and confidence, exactly as it does for paper."""
 
     job_id: str
+    # Superseded by ``settings``; kept because the locked acceptance test passes them.
     initial_capital: float = 100000.0
-    risk_per_trade: float = 1.0  # percent
+    risk_per_trade: float = 1.0
     max_positions: int = 3
     confidence_threshold: int = 65
-    pattern_filters: list[str] = field(default_factory=list)
-
-
-@dataclass
-class SimulatedPosition:
-    """An open position during backtest simulation."""
-
-    symbol: str
-    timeframe: str
-    direction: str
-    pattern_name: str
-    entry_price: float
-    stop_loss: float
-    quantity: int
-    confidence_score: float
-    entry_time: datetime
-    peak_price: float = 0.0
-
-    def __post_init__(self):
-        self.peak_price = self.entry_price
+    settings: TradingSettings | None = None
+    start_date: date | None = None      # candles before this only feed indicators
 
 
 @dataclass
@@ -55,389 +58,374 @@ class BacktestResult:
     total_trades: int = 0
     winning_trades: int = 0
     losing_trades: int = 0
-    total_pnl: float = 0.0
+    total_pnl: float = 0.0             # after charges
     max_drawdown: float = 0.0
     trades: list[dict[str, Any]] = field(default_factory=list)
 
 
-class FrozenBacktestEngine:
-    """Engine that replays historical candles with production logic.
+async def _saved_inputs() -> SimpleNamespace:
+    """What the paper scan reads from the database besides the account's profile,
+    read the same way. Like the scan, a part that can't be read is left at its default."""
+    from sqlalchemy import select, text
 
-    Key design principles:
-    - Process candles one at a time, chronologically
-    - Never access future data (zero lookahead)
-    - Use production-identical indicator calculations
-    - Order Flow dimension excluded (scored as 0)
+    from backend.core.dimension_integration_engine import DimensionWeightConfig
+    from backend.core.fii_dii_adjustment import FIIDIIAdjustmentConfig
+    from backend.core.fii_dii_bias import FIIDIIBiasConfig
+    from backend.core.trade_quality_config import TradeQualityConfig, load_trade_quality_config
+    from backend.database import get_async_session
+    from backend.models.fii_dii_data import FIIDIIData
+
+    async def read(load, default):
+        try:
+            async with get_async_session() as session:
+                return await load(session)
+        except Exception as exc:
+            logger.warning("Backtest uses a default for %s: %s", load.__name__, exc)
+            return default
+
+    async def weights(session):
+        return await session.run_sync(DimensionWeightConfig.from_database)
+
+    async def fii_bias(session):
+        return await session.run_sync(FIIDIIBiasConfig.from_database)
+
+    async def fii_adjustment(session):
+        return await session.run_sync(FIIDIIAdjustmentConfig.from_database)
+
+    async def regimes(session):
+        return list((await session.execute(text(
+            "SELECT logged_at, regime FROM market_regime_log ORDER BY logged_at"))).all())
+
+    async def fii_rows(session):
+        return list((await session.execute(
+            select(FIIDIIData)
+            .where(FIIDIIData.fii_net_cr.isnot(None), FIIDIIData.dii_net_cr.isnot(None))
+            .order_by(FIIDIIData.data_date))).scalars())
+
+    async def watchlists(session):
+        picks: dict[date, list] = defaultdict(list)
+        for day, symbol in (await session.execute(text(
+                "SELECT selection_date, symbol FROM daily_watchlist ORDER BY rank"))).all():
+            picks[day].append(symbol)
+        return picks
+
+    return SimpleNamespace(
+        watchlists=await read(watchlists, {}),
+        weights=await read(weights, None),
+        quality=await read(load_trade_quality_config, TradeQualityConfig.defaults()),
+        regimes=await read(regimes, []),
+        fii_rows=await read(fii_rows, []),
+        fii_bias=await read(fii_bias, None),
+        fii_adjustment=await read(fii_adjustment, None),
+    )
+
+
+async def _event_gate(now: datetime):
+    """The scan's event-calendar gate, as of ``now``; None if it can't be read."""
+    from backend.core.event_gate import EventGateConfig, evaluate_events
+    from backend.database import get_async_session
+    try:
+        async with get_async_session() as session:
+            return await evaluate_events(
+                session, now=now, symbol=None, config=EventGateConfig.defaults())
+    except Exception as exc:
+        logger.warning("Event gate check failed: %s", exc)
+        return None
+
+
+class _Market:
+    """The history as the scan would have seen it at ``now``: nothing later.
+
+    The candle still forming shows only its open.
     """
+
+    def __init__(self, historical_data: dict, primary: str = "5M"):
+        self.rows = {
+            symbol: sorted(
+                [int(c["timestamp"].timestamp()), c["open"], c["high"], c["low"],
+                 c["close"], c["volume"]]
+                for c in frames.get(primary, []))
+            for symbol, frames in historical_data.items()
+        }
+        self.stamps = {s: [r[0] for r in rows] for s, rows in self.rows.items()}
+        self.now = datetime.min.replace(tzinfo=IST)
+
+    def visible(self, symbol: str, since: float) -> list:
+        stamps = self.stamps.get(symbol, [])
+        now = self.now.timestamp()
+        rows = self.rows.get(symbol, [])[bisect_right(stamps, since - 1):bisect_right(stamps, now)]
+        if rows and rows[-1][0] + 300 > now:
+            stamp, opening, *_, volume = rows[-1]
+            rows[-1] = [stamp, opening, opening, opening, opening, volume // 50]
+        return rows
+
+    def price(self, symbol: str) -> float | None:
+        stamps = self.stamps.get(symbol, [])
+        i = bisect_right(stamps, self.now.timestamp())
+        if not i:
+            return None
+        row = self.rows[symbol][i - 1]
+        return float(row[1] if row[0] + 300 > self.now.timestamp() else row[4])
+
+    def history(self, data: dict) -> dict:
+        """What the scan and the trailing stop ask a FYERS client for."""
+        if data["range_from"] == data["range_to"]:     # "today": the replayed day
+            since = self.now.replace(hour=0, minute=0, second=0)
+        else:
+            since = datetime.fromisoformat(data["range_from"]).replace(tzinfo=IST)
+        return {"s": "ok", "candles": self.visible(data["symbol"], since.timestamp())}
+
+
+class FrozenBacktestEngine:
+    """Replays historical candles through the paper scan's own decisions."""
 
     def __init__(self, config: BacktestConfig):
         self.config = config
-        self.capital = config.initial_capital
-        self.positions: list[SimulatedPosition] = []
-        self.closed_trades: list[dict[str, Any]] = []
+        self.positions: list = []           # every PaperPosition of the run, in order
         self.equity_curve: list[dict[str, Any]] = []
-        self.peak_equity = config.initial_capital
         self.max_drawdown = 0.0
+        self._peak = 0.0
+        self._claims: set = set()
+        self._saved: SimpleNamespace | None = None
 
-        # Indicator buffers (per symbol) - only past data
-        self._price_history: dict[str, list[float]] = {}
-        self._high_history: dict[str, list[float]] = {}
-        self._low_history: dict[str, list[float]] = {}
-        self._volume_history: dict[str, list[int]] = {}
-        self._last_prices: dict[str, float] = {}  # Track last known price per symbol
+    def add(self, position) -> None:        # the exit code records a part-sale here
+        self.positions.append(position)
 
-    def _update_indicators(
-        self, symbol: str, candle: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Update indicator buffers with new candle data.
-
-        Only uses data available up to (and including) the current candle.
-        Returns computed indicator values.
-        """
-        prices = self._price_history.setdefault(symbol, [])
-        highs = self._high_history.setdefault(symbol, [])
-        lows = self._low_history.setdefault(symbol, [])
-        volumes = self._volume_history.setdefault(symbol, [])
-
-        prices.append(candle["close"])
-        highs.append(candle["high"])
-        lows.append(candle["low"])
-        volumes.append(candle["volume"])
-
-        indicators: dict[str, Any] = {}
-
-        # EMA calculations (only from available history)
-        if len(prices) >= 20:
-            ema_9 = self._ema(prices, 9)
-            ema_21 = self._ema(prices, 21)
-            indicators["ema_9"] = ema_9
-            indicators["ema_21"] = ema_21
-            indicators["ema_aligned"] = ema_9 > ema_21
-
-        # RSI (14-period)
-        if len(prices) >= 15:
-            indicators["rsi"] = self._rsi(prices, 14)
-
-        # ATR (14-period)
-        if len(prices) >= 15:
-            indicators["atr"] = self._atr(prices, 14, highs=highs, lows=lows)
-
-        # Volume average
-        if len(volumes) >= 20:
-            indicators["avg_volume"] = sum(volumes[-20:]) / 20
-            indicators["volume_ratio"] = candle["volume"] / indicators["avg_volume"]
-
-        return indicators
-
-    @staticmethod
-    def _ema(prices: list[float], period: int) -> float:
-        """Calculate EMA using only available historical data."""
-        if len(prices) < period:
-            return prices[-1]
-        multiplier = 2.0 / (period + 1)
-        ema = sum(prices[:period]) / period
-        for price in prices[period:]:
-            ema = (price - ema) * multiplier + ema
-        return ema
-
-    @staticmethod
-    def _rsi(prices: list[float], period: int = 14) -> float:
-        """Calculate RSI using only available historical data."""
-        if len(prices) < period + 1:
-            return 50.0
-
-        gains = []
-        losses = []
-        for i in range(1, len(prices)):
-            change = prices[i] - prices[i - 1]
-            gains.append(max(0, change))
-            losses.append(max(0, -change))
-
-        avg_gain = sum(gains[-period:]) / period
-        avg_loss = sum(losses[-period:]) / period
-
-        if avg_loss == 0:
-            return 100.0
-        rs = avg_gain / avg_loss
-        return 100.0 - (100.0 / (1.0 + rs))
-
-    @staticmethod
-    def _atr(
-        prices: list[float],
-        period: int = 14,
-        highs: list[float] | None = None,
-        lows: list[float] | None = None,
-    ) -> float:
-        """Calculate Average True Range.
-
-        Uses true range (high-low, |high-prev_close|, |low-prev_close|)
-        when high/low data is available; falls back to close-to-close.
-        """
-        if len(prices) < period + 1:
-            return 0.0
-        true_ranges = []
-        for i in range(1, len(prices)):
-            if highs and lows and len(highs) > i and len(lows) > i:
-                tr = max(
-                    highs[i] - lows[i],
-                    abs(highs[i] - prices[i - 1]),
-                    abs(lows[i] - prices[i - 1]),
-                )
-            else:
-                tr = abs(prices[i] - prices[i - 1])
-            true_ranges.append(tr)
-        return sum(true_ranges[-period:]) / period
-
-    def _evaluate_entry(
-        self, symbol: str, candle: dict[str, Any], indicators: dict[str, Any],
-        timeframe: str,
-    ) -> SimulatedPosition | None:
-        """Evaluate if current candle warrants a trade entry.
-
-        Simplified confidence scoring for backtest using available indicators.
-        Order Flow dimension is excluded (scored as 0).
-        """
-        if len(self.positions) >= self.config.max_positions:
-            return None
-
-        # Check if already in position for this symbol
-        if any(p.symbol == symbol for p in self.positions):
-            return None
-
-        # Need minimum indicator data
-        if "ema_9" not in indicators or "rsi" not in indicators:
-            return None
-
-        # Simple confidence scoring (production-like but without Order Flow)
-        score = 0.0
-
-        # EMA alignment (max 20)
-        if indicators.get("ema_aligned"):
-            score += 20.0
-
-        # RSI in optimal range 40-60 (max 15)
-        rsi = indicators.get("rsi", 50)
-        if 40 <= rsi <= 60:
-            score += 15.0
-        elif 30 <= rsi <= 70:
-            score += 8.0
-
-        # Volume above average (max 10)
-        vol_ratio = indicators.get("volume_ratio", 1.0)
-        if vol_ratio >= 1.5:
-            score += 10.0
-        elif vol_ratio >= 1.0:
-            score += 5.0
-
-        # EMA gradient steepness bonus (max 15) — different from alignment
-        ema_9 = indicators["ema_9"]
-        ema_21 = indicators["ema_21"]
-        if ema_21 > 0:
-            gradient = (ema_9 - ema_21) / ema_21 * 100
-            if gradient > 1.0:      # Strong upward gradient >1%
-                score += 15.0
-            elif gradient > 0.3:    # Moderate gradient
-                score += 8.0
-
-        # Minimum confidence check
-        if score < self.config.confidence_threshold:
-            return None
-
-        # Calculate position size based on risk
-        atr = indicators.get("atr", candle["close"] * 0.02)
-        stop_distance = max(atr * 2, candle["close"] * 0.01)
-        risk_amount = self.capital * (self.config.risk_per_trade / 100)
-        quantity = max(1, int(risk_amount / stop_distance))
-
-        position = SimulatedPosition(
-            symbol=symbol,
-            timeframe=timeframe,
-            direction="LONG",
-            pattern_name="backtest_signal",
-            entry_price=candle["close"],
-            stop_loss=candle["close"] - stop_distance,
-            quantity=quantity,
-            confidence_score=score,
-            entry_time=candle["timestamp"],
-        )
-        return position
-
-    def _evaluate_exits(
-        self, candle: dict[str, Any], symbol: str
-    ) -> list[SimulatedPosition]:
-        """Check if any open positions should be exited."""
-        to_close = []
-
-        for pos in self.positions:
-            if pos.symbol != symbol:
-                continue
-
-            current_price = candle["close"]
-
-            # Update peak price for trailing stop
-            if current_price > pos.peak_price:
-                pos.peak_price = current_price
-
-            # Stop loss hit
-            if current_price <= pos.stop_loss:
-                to_close.append(pos)
-                continue
-
-            # Trailing stop (80% of peak profit)
-            if pos.peak_price > pos.entry_price:
-                profit = pos.peak_price - pos.entry_price
-                trailing_stop = pos.peak_price - (profit * 0.20)
-                if current_price <= trailing_stop:
-                    to_close.append(pos)
-                    continue
-
-            # Target: 3x ATR from entry
-            atr = self._atr(
-                self._price_history.get(symbol, [current_price]), 14,
-                highs=self._high_history.get(symbol),
-                lows=self._low_history.get(symbol),
-            )
-            target = pos.entry_price + (atr * 3)
-            if current_price >= target and atr > 0:
-                to_close.append(pos)
-
-        return to_close
-
-    def _close_position(
-        self, pos: SimulatedPosition, exit_price: float, exit_time: datetime,
-        exit_reason: str,
-    ) -> dict[str, Any]:
-        """Close a position and record the trade."""
-        pnl = (exit_price - pos.entry_price) * pos.quantity
-        pnl_percent = ((exit_price - pos.entry_price) / pos.entry_price) * 100
-
-        self.capital += pnl
-
-        trade = {
-            "symbol": pos.symbol,
-            "timeframe": pos.timeframe,
-            "direction": pos.direction,
-            "pattern_name": pos.pattern_name,
-            "entry_price": pos.entry_price,
-            "exit_price": exit_price,
-            "stop_loss": pos.stop_loss,
-            "quantity": pos.quantity,
-            "confidence_score": pos.confidence_score,
-            "entry_time": pos.entry_time,
-            "exit_time": exit_time,
-            "exit_reason": exit_reason,
-            "pnl": round(pnl, 2),
-            "pnl_percent": round(pnl_percent, 4),
-        }
-
-        self.positions.remove(pos)
-        self.closed_trades.append(trade)
-        return trade
-
-    def process_candle(
-        self, symbol: str, candle: dict[str, Any], timeframe: str = "5M"
-    ) -> None:
-        """Process a single candle - the core of zero-lookahead simulation.
-
-        This method is called once per candle in chronological order.
-        """
-        # Update indicators with this candle's data
-        indicators = self._update_indicators(symbol, candle)
-
-        # Check exits first (before entries)
-        exits = self._evaluate_exits(candle, symbol)
-        for pos in exits:
-            reason = "stop_loss" if candle["close"] <= pos.stop_loss else "target_or_trailing"
-            self._close_position(pos, candle["close"], candle["timestamp"], reason)
-
-        # Check for new entries
-        new_pos = self._evaluate_entry(symbol, candle, indicators, timeframe)
-        if new_pos:
-            self.positions.append(new_pos)
-
-        # Update last known price for this symbol
-        self._last_prices[symbol] = candle["close"]
-
-        # Track equity curve — include ALL open positions using last known prices
-        unrealized = sum(
-            (self._last_prices.get(p.symbol, p.entry_price) - p.entry_price) * p.quantity
-            for p in self.positions
-        )
-        current_equity = self.capital + unrealized
-        if current_equity > self.peak_equity:
-            self.peak_equity = current_equity
-        drawdown = (
-            (self.peak_equity - current_equity) / self.peak_equity * 100
-            if self.peak_equity > 0 else 0
-        )
-        if drawdown > self.max_drawdown:
-            self.max_drawdown = drawdown
-
-        self.equity_curve.append({
-            "timestamp": candle["timestamp"],
-            "equity": round(current_equity, 2),
-        })
+    def _open(self) -> list:
+        return [p for p in self.positions if p.status == "OPEN"]
 
     async def run(
         self,
         historical_data: dict[str, dict[str, list[dict[str, Any]]]],
         primary_timeframe: str = "5M",
     ) -> BacktestResult:
-        """Run the backtest on loaded historical data.
+        """``historical_data`` is load_historical_data()'s: {symbol: {"5M": [...]}}."""
+        config = self.config
+        if config.settings is None:
+            raise ValueError("A backtest needs the account's trading settings")
+        market = _Market(historical_data, primary_timeframe)
+        self._saved = await _saved_inputs()
 
-        Args:
-            historical_data: Dict from load_historical_data() keyed by symbol,
-                each containing {"5M": [...], "15M": [...], "1H": [...]}.
-            primary_timeframe: Timeframe to iterate candles on.
+        days: dict[date, set] = defaultdict(set)
+        for stamps in market.stamps.values():
+            for stamp in stamps:
+                moment = datetime.fromtimestamp(stamp, IST)
+                days[moment.date()].add(moment)
+        for day in sorted(days):
+            if not config.start_date or day >= config.start_date:
+                await self._replay_day(market, day, sorted(days[day]))
 
-        Returns:
-            BacktestResult with trade statistics.
-        """
-        # Collect all candles across symbols, sorted by time
-        all_candles: list[tuple[str, dict]] = []
-        for symbol, timeframes in historical_data.items():
-            candles = timeframes.get(primary_timeframe, [])
-            for candle in candles:
-                all_candles.append((symbol, candle))
+        return self._result()
 
-        # Sort by timestamp for chronological processing
-        all_candles.sort(key=lambda x: x[1]["timestamp"])
+    async def _replay_day(self, market: _Market, day: date, bars: list) -> None:
+        from backend.api.routes import paper_trading as scan
+        from backend.core.dimension_integration_engine import DimensionIntegrationEngine
+        from backend.core.fii_dii_adjustment import FIIDIIAdjuster
+        from backend.core.fii_dii_bias import resolve_effective_bias
+        from backend.core.market_calendar import is_trading_day
+        from backend.core.pattern_detector import PatternDetector
 
-        logger.info(
-            "Starting backtest: %d candles across %d symbols",
-            len(all_candles), len(historical_data),
+        if not is_trading_day(datetime.combine(day, _SQUARE_OFF, IST)):
+            return
+        config, saved = self.config, self._saved
+        seen = [r for r in saved.fii_rows
+                if r.data_date < day and is_trading_day(r.data_date)][-30:]
+        bias = resolve_effective_bias(seen, saved.fii_bias)
+        rules = scan._ScanRules(
+            detector=PatternDetector(),
+            dim_engine=DimensionIntegrationEngine(saved.weights),
+            tq_cfg=saved.quality,
+            min_confidence=config.settings.confidence_threshold,
+            order_flow=lambda symbol, direction, candles:
+                scan._candle_order_flow_score(candles, direction),
+            fii_bias=bias.effective_bias if bias else None,
+            fii_adjuster=FIIDIIAdjuster(saved.fii_adjustment),
         )
+        halt = None
+        for bar in bars:
+            if bar.time() >= _SQUARE_OFF:
+                break
+            market.now = bar + timedelta(seconds=5)
+            self._manage(market)
+            rules = self._with_regime(rules, market.now)
+            if halt is None:
+                await self._enter(market, rules)
+            halt = self._check_loss_limit(market, day, halt)
+            self._mark_equity(market)
 
-        # Process each candle sequentially (zero lookahead)
-        for symbol, candle in all_candles:
-            self.process_candle(symbol, candle, primary_timeframe)
+        market.now = datetime.combine(day, _SQUARE_OFF, IST)
+        self._close_all(market, "AUTO_SQUAREOFF")
+        self._mark_equity(market)
 
-        # Force-close any remaining positions at last price
-        for pos in list(self.positions):
-            last_candle = all_candles[-1][1] if all_candles else {"close": 0, "timestamp": datetime.now()}
-            self._close_position(
-                pos, last_candle["close"], last_candle["timestamp"], "backtest_end"
-            )
+    def _with_regime(self, rules, now: datetime):
+        from dataclasses import replace
+        regime = "NEUTRAL"
+        for logged_at, name in self._saved.regimes:
+            if logged_at > now:
+                break
+            regime = name
+        return replace(rules, regime=regime)
 
-        winning = sum(1 for t in self.closed_trades if t["pnl"] > 0)
-        losing = sum(1 for t in self.closed_trades if t["pnl"] <= 0)
+    def _manage(self, market: _Market) -> None:
+        from backend.api.routes import paper_trading as scan
+        outcome = {"positions_closed": 0}
+        for position in self._open():
+            price = market.price(position.symbol)
+            decision = scan._exit_decision(
+                market, position, price, stop=position.stop_loss,
+                risk=scan._paper_risk(position),
+                partial_done=(position.slippage_applied or 0) >= 0.5)
+            scan._apply_paper_exit(self, position, decision, outcome, market.now)
 
-        result = BacktestResult(
+    def _close_all(self, market: _Market, reason: str) -> None:
+        from backend.api.routes import paper_trading as scan
+        for position in self._open():
+            scan._fill_paper_close(position, market.price(position.symbol), reason, market.now)
+
+    def _state(self, market: _Market, day: date, halt: str | None):
+        from backend.services.trading_account import state_from_rows
+        self._record_costs()
+        marks = {p.symbol: market.price(p.symbol) for p in self._open()}
+        return state_from_rows(self.positions, PAPER, marks, day, set(), halt)
+
+    def _record_costs(self) -> None:
+        """Charges and net P&L of newly closed trades; the database does this on save."""
+        from backend.core.charges import record_closed_trade_costs
+        for position in self.positions:
+            if position.status == "CLOSED" and position.net_pnl is None:
+                record_closed_trade_costs(position)
+
+    def _check_loss_limit(self, market: _Market, day: date, halt: str | None) -> str | None:
+        from backend.core.trade_gate import over_loss_limit
+        if halt is None and over_loss_limit(
+                self._state(market, day, halt), self.config.settings):
+            halt = "DAILY_LOSS_LIMIT"
+        if halt:
+            self._close_all(market, halt)
+        return halt
+
+    def _cooling_down(self, symbol: str, quality, now: datetime) -> bool:
+        from backend.core.symbol_cooldown import evaluate_cooldown, pick_big_loss
+        cfg = quality.symbol_cooldown
+        if not cfg.enabled:
+            return False
+        since = now - timedelta(days=max(cfg.cooldown_days * 2, 7))
+        losses = sorted(
+            (p for p in self.positions if p.symbol == symbol and p.status == "CLOSED"
+             and p.pnl < 0 and p.exit_time > since),
+            key=lambda p: p.exit_time, reverse=True)[:5]
+        capital = float(self.config.settings.total_capital)
+        pnl, loss_r, at = pick_big_loss(losses, cfg, capital)
+        return evaluate_cooldown(
+            symbol=symbol, last_big_loss_pnl=pnl, last_big_loss_r=loss_r, last_loss_at=at,
+            capital=capital, config=cfg, now=now).blocked
+
+    async def _enter(self, market: _Market, rules) -> None:
+        """The scan's entry phase."""
+        from backend.api.routes import paper_trading as scan
+        from backend.core.time_filter import check_entry_time
+
+        now = market.now
+        if now.time() >= _NEW_ENTRIES_END:
+            return
+        if not check_entry_time(rules.tq_cfg.time_filter, now=now).allowed:
+            return
+        size = 1.0
+        event = await _event_gate(now)
+        if event and event.action == "BLOCK":
+            return
+        if event and event.action == "RESIZE":
+            size = event.size_multiplier
+
+        counts = SimpleNamespace(funnel=defaultdict(int))
+        notes = {"funnel": counts.funnel, "score_histogram": {}, "skipped_reasons": [],
+                 "trades_skipped": 0, "patterns_found": 0}
+        today = now.replace(hour=0, minute=0, second=0).timestamp()
+        picks = self._saved.watchlists.get(now.date(), [])
+        for symbol in scan.order_by_priority(list(market.rows), picks):
+            if not market.visible(symbol, today):      # nothing traded in it today
+                continue
+            if symbol in scan.BANNED_SYMBOLS or any(p.symbol == symbol for p in self._open()):
+                continue
+            if self._cooling_down(symbol, rules.tq_cfg, now):
+                continue
+            # Off the loop, as the scan does: the live safety monitor shares it.
+            candles, error = await asyncio.to_thread(
+                scan._fetch_scan_candles, market, symbol, now)
+            ltp = candles.get("LTP")
+            if error or len(candles["5M"]) < 5 or not ltp:
+                continue
+            async for signal in scan._signals(symbol, candles, rules, notes):
+                if self._place(market, rules, symbol, signal, ltp, size):
+                    break      # One trade per symbol
+
+    def _place(self, market, rules, symbol, signal, price: float, size: float) -> bool:
+        """``_place_trade`` and ``_place_paper`` for the one replayed account."""
+        from backend.api.routes import paper_trading as scan
+        from backend.core.sector_limits import check_sector_limits
+        from backend.core.tick_size import round_stop
+        from backend.core.trade_gate import Skip, plan_trade
+
+        now = market.now
+        held = [{"symbol": p.symbol, "direction": p.direction} for p in self._open()]
+        if rules.tq_cfg.sector.enabled and not check_sector_limits(
+                candidate_symbol=symbol, candidate_direction=signal.direction,
+                open_positions=held, config=rules.tq_cfg.sector).allowed:
+            return False
+        plan = plan_trade(
+            self.config.settings, self._state(market, now.date(), None),
+            direction=signal.direction, entry=price,
+            stop=round_stop(symbol, signal.stop, signal.direction),
+            confidence=signal.confidence, size_multiplier=size)
+        if isinstance(plan, Skip):
+            return False
+        claim = (symbol, signal.timeframe, signal.pattern, signal.direction, signal.candle_time)
+        if claim in self._claims:
+            return False
+        self._claims.add(claim)
+        position = scan._new_paper_position(
+            _ACCOUNT, self.config.settings, plan, symbol, signal.timeframe,
+            signal.direction, signal.pattern, signal.confidence)
+        position.entry_time = now
+        self.add(position)
+        return True
+
+    def _mark_equity(self, market: _Market) -> None:
+        self._record_costs()
+        capital = float(self.config.settings.total_capital)
+        equity = capital
+        for p in self.positions:
+            if p.status == "CLOSED":
+                equity += p.net_pnl
+            else:
+                sign = 1 if p.direction == "LONG" else -1
+                equity += sign * (market.price(p.symbol) - p.entry_price) * p.quantity
+        self.equity_curve.append({"timestamp": market.now, "equity": round(equity, 2)})
+        self._peak = max(self._peak or capital, equity)
+        if self._peak > 0:
+            self.max_drawdown = max(self.max_drawdown,
+                                    (self._peak - equity) / self._peak * 100)
+
+    def _result(self) -> BacktestResult:
+        trades = [{
+            "symbol": p.symbol, "timeframe": p.timeframe, "direction": p.direction,
+            "pattern_name": p.pattern_name, "entry_price": p.entry_price,
+            "exit_price": p.exit_price, "stop_loss": p.stop_loss, "quantity": p.quantity,
+            "confidence_score": p.confidence_score, "entry_time": p.entry_time or p.exit_time,
+            "exit_time": p.exit_time, "exit_reason": p.exit_reason,
+            "charges": p.charges, "net_pnl": p.net_pnl,
+            "pnl": p.net_pnl,       # what the reports and the metrics add up
+            "pnl_percent": round(p.net_pnl / (p.entry_price * p.quantity) * 100, 4),
+        } for p in self.positions if p.status == "CLOSED"]
+        return BacktestResult(
             job_id=self.config.job_id,
-            total_trades=len(self.closed_trades),
-            winning_trades=winning,
-            losing_trades=losing,
-            total_pnl=round(sum(t["pnl"] for t in self.closed_trades), 2),
+            total_trades=len(trades),
+            winning_trades=sum(1 for t in trades if t["pnl"] > 0),
+            losing_trades=sum(1 for t in trades if t["pnl"] <= 0),
+            total_pnl=round(sum(t["pnl"] for t in trades), 2),
             max_drawdown=round(self.max_drawdown, 2),
-            trades=self.closed_trades,
+            trades=trades,
         )
-
-        logger.info(
-            "Backtest complete: %d trades, %d wins, %d losses, P&L=%.2f, MaxDD=%.2f%%",
-            result.total_trades, result.winning_trades, result.losing_trades,
-            result.total_pnl, result.max_drawdown,
-        )
-        return result
 
 
 async def save_backtest_trades(

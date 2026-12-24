@@ -232,12 +232,7 @@ export interface CalendarEventListResponse {
 export interface BacktestConfig {
   start_date: string
   end_date: string
-  initial_capital: number
   symbols: string[]
-  confidence_threshold: number
-  max_positions: number
-  risk_per_trade: number
-  pattern_filters: string[]
 }
 
 export interface PatternStats {

@@ -75,36 +75,17 @@ class TestBacktestRunRequest:
     """Test BacktestRunRequest Pydantic schema."""
 
     def test_valid_request(self):
-        """Valid backtest run request."""
+        """Valid backtest run request; money limits come from the Paper settings."""
         req = BacktestRunRequest(
             name="2025 Full Year",
             start_date=date(2025, 1, 1),
             end_date=date(2025, 12, 31),
-            initial_capital=100000,
             symbols=["RELIANCE", "TCS"],
-            confidence_threshold=65,
-            max_positions=3,
-            risk_per_trade=1.0,
-            pattern_filters=["HAMMER", "BULLISH_ENGULFING"],
         )
         assert req.name == "2025 Full Year"
-        assert req.initial_capital == 100000
         assert len(req.symbols) == 2
-        assert req.confidence_threshold == 65
-
-    def test_defaults(self):
-        """Default values for optional fields."""
-        req = BacktestRunRequest(
-            name="Default Test",
-            start_date=date(2025, 1, 1),
-            end_date=date(2025, 6, 30),
-        )
-        assert req.initial_capital == 100000
-        assert req.symbols == []
-        assert req.confidence_threshold == 65
-        assert req.max_positions == 3
-        assert req.risk_per_trade == 1.0
-        assert req.pattern_filters == []
+        assert not {"initial_capital", "confidence_threshold", "max_positions",
+                    "risk_per_trade", "pattern_filters"} & set(BacktestRunRequest.model_fields)
 
     def test_end_date_before_start_date_fails(self):
         """End date before start date raises validation error."""
@@ -115,36 +96,6 @@ class TestBacktestRunRequest:
                 end_date=date(2025, 1, 1),
             )
 
-    def test_confidence_threshold_out_of_range(self):
-        """Confidence threshold outside 0-100 fails."""
-        with pytest.raises(ValidationError):
-            BacktestRunRequest(
-                name="Bad Threshold",
-                start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
-                confidence_threshold=150,
-            )
-
-    def test_max_positions_out_of_range(self):
-        """Max positions outside 1-10 fails."""
-        with pytest.raises(ValidationError):
-            BacktestRunRequest(
-                name="Bad Positions",
-                start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
-                max_positions=0,
-            )
-
-    def test_risk_per_trade_out_of_range(self):
-        """Risk per trade outside 0.5-5.0 fails."""
-        with pytest.raises(ValidationError):
-            BacktestRunRequest(
-                name="Bad Risk",
-                start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
-                risk_per_trade=10.0,
-            )
-
     def test_empty_name_fails(self):
         """Empty name raises validation error."""
         with pytest.raises(ValidationError):
@@ -152,16 +103,6 @@ class TestBacktestRunRequest:
                 name="",
                 start_date=date(2025, 1, 1),
                 end_date=date(2025, 12, 31),
-            )
-
-    def test_capital_must_be_positive(self):
-        """Capital must be > 0."""
-        with pytest.raises(ValidationError):
-            BacktestRunRequest(
-                name="Bad Capital",
-                start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
-                initial_capital=-5000,
             )
 
 
