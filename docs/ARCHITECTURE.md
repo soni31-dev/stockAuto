@@ -4,6 +4,11 @@ Written from the code graph and then checked against the source, as of commit `c
 It describes what the code **does**, which is not always what its comments or `CLAUDE.md` say.
 Nothing here was tested by running the app or calling FYERS. It comes from reading the code.
 
+**This is the code before the `redesign/v1-core` branch.** That branch implements `docs/TARGET_V1_CORE.md`:
+items 1–9 and 11 below no longer apply (item 10, no audit record for scan trades, still does), paper, live
+and backtest share one exit decision, and ORB, the smart time-stop, `close_orphan` and `sweep_account` are
+deleted. The sections below have not been rewritten for it.
+
 ## Read this first: things that do not work as described
 
 | # | What | Where |
