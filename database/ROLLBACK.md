@@ -48,3 +48,14 @@ Restores into a new DB and swaps names; the old DB is kept.
 ## Merging again later
 After A, the migrations stay recorded and are skipped. After B or C they run again.
 Either way, revert the revert commit first, or git will think it is already merged.
+
+# Rolling back past migration 063 (exit settings)
+
+Check the recovery of new-format orders first. From 063 on, a saved live order
+request carries `target_r` and `trailing_enabled`, and older code rebuilds it
+with `LiveTradeRequest(**request)` (services/order_recovery.py), which fails on
+keys it doesn't know. Before rolling back the code, this must print 0:
+
+    ssh root@stockauto.duckdns.org "sudo -u postgres psql -d stock_automation -tAc \"select count(*) from order_intents where request ? 'target_r' and (status in ('CREATED','SENDING','ACCEPTED','UNKNOWN') or quarantined)\""
+
+If it doesn't, resolve those orders in the running app before rolling back.
