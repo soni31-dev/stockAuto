@@ -122,3 +122,10 @@ celerybeat.pid
 
 # Distribution / packaging
 *.whl
+
+# Local env files, graph output, root test results
+.env.local
+.env.production
+.env.*.local
+graphify-out/
+/test-results/
