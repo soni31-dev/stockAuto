@@ -1850,8 +1850,6 @@ async def _place_live(
         direction=direction, quantity=plan.quantity, entry_price=float(plan.entry),
         stop_loss_price=float(plan.stop), pattern_name=f"{pattern} ({timeframe})",
         confidence_score=confidence, partial_exit_1r=book.settings.partial_exit_1r,
-        target_r=float(book.settings.target_r),
-        trailing_enabled=book.settings.trailing_enabled,
     )
     async with get_async_session() as session:
         result = await execute_live_trade(book.manager, request, session)

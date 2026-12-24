@@ -51,11 +51,11 @@ Either way, revert the revert commit first, or git will think it is already merg
 
 # Rolling back past migration 063 (exit settings)
 
-Check the recovery of new-format orders first. From 063 on, a saved live order
-request carries `target_r` and `trailing_enabled`, and older code rebuilds it
-with `LiveTradeRequest(**request)` (services/order_recovery.py), which fails on
-keys it doesn't know. Before rolling back the code, this must print 0:
+Check the recovery of unfinished orders first: this must print 0.
 
-    ssh root@stockauto.duckdns.org "sudo -u postgres psql -d stock_automation -tAc \"select count(*) from order_intents where request ? 'target_r' and (status in ('CREATED','SENDING','ACCEPTED','UNKNOWN') or quarantined)\""
+    ssh root@stockauto.duckdns.org "sudo -u postgres psql -d stock_automation -tAc \"select count(*) from order_intents where request is not null and (status in ('CREATED','SENDING','ACCEPTED','UNKNOWN') or quarantined)\""
 
-If it doesn't, resolve those orders in the running app before rolling back.
+If it doesn't, resolve those orders in the running app before rolling back, so
+the code that saved them also recovers them. Older code drops request keys it
+doesn't know (services/order_recovery.py), and 063 adds none, but that recovery
+across versions has not been tested live.

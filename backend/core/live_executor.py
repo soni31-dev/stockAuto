@@ -28,10 +28,13 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.tick_size import round_stop
+from backend.core.trading_settings import TradingSettings
+from backend.database import get_async_session
 from backend.models.position import Position
 from backend.services import orders
 from backend.services.broker_api import OrderResponse
 from backend.services.critical_alert import send_critical_alert
+from backend.services.trading_account import SettingsUnavailable, load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +62,6 @@ class LiveTradeRequest:
     pattern_name: str
     confidence_score: int
     partial_exit_1r: bool = False
-    target_r: float = 2.0
-    trailing_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -272,6 +273,22 @@ def _failed(code: str, message: str | None, entry_order_id=None) -> LiveExecutio
         sl_order_id=None, error_code=code, error_message=message)
 
 
+async def _exit_settings(account_id: str) -> tuple[Decimal, bool]:
+    """The account's LIVE exit settings, stamped on the position it is about to open.
+
+    Read here, where every live position is written, so no way of entering can skip them.
+    A position that exists must be recorded, so unusable settings fall back to the defaults,
+    and the read has its own session: a failed one must not abort the caller's transaction.
+    """
+    try:
+        async with get_async_session() as session:
+            settings = await load_settings(session, account_id, "LIVE")
+    except SettingsUnavailable as exc:
+        logger.error("Default exit settings used: %s", exc)
+        settings = TradingSettings
+    return settings.target_r, settings.trailing_enabled
+
+
 async def protect_entry(
     fyers_client: Any,
     request: LiveTradeRequest,
@@ -351,6 +368,7 @@ async def protect_entry(
 
     # 3. Persist Position row
     try:
+        target_r, trailing_enabled = await _exit_settings(request.account_id)
         sl_distance = abs(float(request.entry_price) - float(request.stop_loss_price))
         position = Position(
             account_id=request.account_id,
@@ -365,8 +383,8 @@ async def protect_entry(
             initial_sl_distance=Decimal(str(sl_distance)),
             opened_at=datetime.now(timezone.utc),
             partial_exit_1r=request.partial_exit_1r,
-            target_r=Decimal(str(request.target_r)),
-            trailing_enabled=request.trailing_enabled,
+            target_r=target_r,
+            trailing_enabled=trailing_enabled,
         )
         db.add(position)
         await db.commit()
