@@ -200,7 +200,7 @@ function PositionRow({ position: p, flash, isExpanded, onToggle, confidenceData 
 }
 
 export default function PositionsTable() {
-  const { positions, pnlFlashes, isLoading, connectionStatus } = usePositions()
+  const { positions, outsideOrders, pnlFlashes, isLoading, connectionStatus } = usePositions()
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const { breakdown, isLoading: confidenceLoading, error: confidenceError, fetchBreakdown, clearBreakdown } = useConfidenceBreakdown()
 
@@ -275,6 +275,18 @@ export default function PositionsTable() {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {outsideOrders.length > 0 && (
+          <div className="border-t border-border px-4 py-3 text-sm">
+            <p className="mb-1 text-amber-400">Orders at FYERS not placed by this app (left alone)</p>
+            {outsideOrders.map((o) => (
+              <p key={`${o.account_id}:${o.order_id}`} className="font-mono text-muted-foreground">
+                {o.symbol} {o.side} {o.quantity}
+                {o.price !== null && ` @ ${formatPrice(o.price)}`} · {o.order_id}
+              </p>
+            ))}
           </div>
         )}
       </CardContent>

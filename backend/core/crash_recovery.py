@@ -151,7 +151,7 @@ class CrashRecoveryManager:
         client,
         session: AsyncSession,
     ) -> dict:
-        """Match broker vs DB positions, protect orphans.
+        """Match broker vs DB positions; report what isn't ours.
 
         Returns:
             Summary dict with counts of orphans, stale, and matched positions.
@@ -167,20 +167,17 @@ class CrashRecoveryManager:
         stale_count = 0
         matched_count = 0
 
-        # Orphans at broker but not in DB — emergency protect
+        # At the broker but not in our records: the user's. Reported, never touched.
         for bp in broker_positions:
             sym = bp.get("symbol")
             if sym not in broker_symbols:
                 continue
-            if sym not in db_symbols:
-                logger.warning(
-                    "ORPHAN position at broker: %s (account=%s)", sym, account_id
-                )
-                from backend.services.order_recovery import close_orphan
-                await close_orphan(client, account_id, bp, "Startup")
-                orphan_count += 1
-            else:
+            if sym in db_symbols:
                 matched_count += 1
+            else:
+                orphan_count += 1
+        from backend.services.order_recovery import report_outside
+        await report_outside(client, account_id)
 
         # In our records but not held at the broker — mark closed, if FYERS
         # says so. Not being listed at all only counts for an earlier day's

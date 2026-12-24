@@ -93,6 +93,12 @@ async def watchlist(session) -> list[str]:
     return [r[0] for r in rows] or list(EXPANDED_UNIVERSE)
 
 
+# Reporting what isn't ours reads positions and the order book, which count against
+# FYERS' per-minute budget that the scan's prices need: not on every 20 s cycle.
+OUTSIDE_SECONDS = 60.0
+_outside_read: dict[str, float] = {}
+
+
 async def check_loss_limits() -> None:
     from backend.api.routes.paper_trading import _get_all_fyers_clients
     from backend.services.order_recovery import resolve_orders
@@ -123,6 +129,13 @@ async def check_loss_limits() -> None:
     # A symbol hold outlives its day: accounts with no position today are looked after too.
     from backend.services.stop_watchdog import sweep_holds
     await sweep_holds(clients, {a for a, mode in todo if mode == LIVE})
+    # Last, so that a slow alert never delays a limit or a stop.
+    # Every connected account, whether or not we hold anything in it.
+    from backend.services.order_recovery import report_outside
+    for account_id, client in clients.items():
+        if time.monotonic() - _outside_read.get(account_id, -OUTSIDE_SECONDS) >= OUTSIDE_SECONDS:
+            _outside_read[account_id] = time.monotonic()
+            await report_outside(client, account_id)
 
 
 async def _check(account_id: str, mode: str, manager) -> None:

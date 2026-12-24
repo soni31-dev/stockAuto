@@ -266,34 +266,6 @@ class TestHeldCloseReplaced:
                                              await orders.store.quarantined()] == [held.tag]
 
 
-class TestOrphanClose:
-    ORPHAN = "NSE:ORPHAN-EQ"
-
-    def _orphan(self, broker):
-        broker.net[self.ORPHAN] = 5
-        return broker._accept({"symbol": self.ORPHAN, "qty": 5, "type": 3, "side": -1,
-                               "stopPrice": 95.0, "orderTag": "SAorphanstop"})
-
-    async def test_its_stop_must_be_shown_cancelled(self, world):
-        broker = FakeBroker()
-        client = client_for(broker)
-        self._orphan(broker)
-        broker.cancel_order = lambda data: {"s": "ok"}
-        assert not await order_recovery.close_orphan(
-            client, ACCOUNT_ID, {"symbol": self.ORPHAN, "netQty": 5}, "TEST")
-        assert broker.sent == [] and broker.net[self.ORPHAN] == 5
-
-    async def test_a_rejected_close_gets_its_stop_back(self, world):
-        broker = FakeBroker("reject")
-        client = client_for(broker)
-        old = self._orphan(broker)
-        assert not await order_recovery.close_orphan(
-            client, ACCOUNT_ID, {"symbol": self.ORPHAN, "netQty": 5}, "TEST")
-        assert old["status"] == 1
-        [stop] = [o for o in broker.working_stops if o["symbol"] == self.ORPHAN]
-        assert (stop["qty"], stop["stopPrice"]) == (5, 95.0)
-
-
 class TestPartialExitStandingOrder:
     async def test_its_cancel_must_be_shown_before_a_stop_goes_in(self, world):
         broker, client, stop = await opened()

@@ -77,13 +77,25 @@ export interface Position {
   stop_loss_manual?: boolean
 }
 
+// A working FYERS order this app did not place: shown, never touched.
+export interface OutsideOrder {
+  account_id: string
+  order_id: string
+  symbol: string
+  side: 'BUY' | 'SELL'
+  quantity: number
+  price: number | null
+}
+
 export interface PositionListResponse {
   positions: Position[]
   count: number
+  outside_orders?: OutsideOrder[]
 }
 
 export interface PositionsWebSocketMessage {
   positions: Position[]
+  outside_orders?: OutsideOrder[]
   timestamp: string
 }
 

@@ -165,6 +165,6 @@ def test_map_is_current():
     text = (Path(__file__).parent / "ORDER_PATH_MAP.md").read_text()
     for name in ("orders.send", "orders.cancel", "orders.modify_stop", "_close_live",
                  "_replace_protective_sl", "execute_live_trade", "protect_entry",
-                 "_emergency_exit", "_close_orphan", "live_test_order", "_trail_live_stop",
+                 "_emergency_exit", "live_test_order", "_trail_live_stop",
                  "_cancel_leftover_stop", "_finish_partial_exit", "settle_exit"):
         assert name in text, name

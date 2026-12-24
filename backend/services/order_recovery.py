@@ -600,7 +600,9 @@ async def _resolve_entry(intent, client, context: str) -> None:
         net = _broker_net_qty(client, intent.symbol)
         found = orders.find(client, intent.tag)
 
-        if found == orders.ABSENT and net is not None and net * sign > 0 and request:
+        # (Never for an order that was never sent: the holding would be the user's.)
+        if (found == orders.ABSENT and net is not None and net * sign > 0 and request
+                and not orders.never_sent(intent)):
             # The books don't list it (yet), but the position is there.
             found = {"id": intent.order_id or "", "status": 2, "message": "",
                      "filled": min(abs(net), request["quantity"]), "price": 0.0}
@@ -984,84 +986,65 @@ def fyers_snapshot(client, symbol: str, tag: str | None = None) -> dict:
 # --- Positions at the broker that aren't in our records ------------------------
 
 
-async def close_orphan(client, account_id: str, position: dict, context: str) -> bool:
-    """Close one, unless something else may already be closing it."""
-    symbol = position.get("symbol", "UNKNOWN")
-    net = int(position.get("netQty", 0))
-    if not net:
-        return False
+# --- Positions and orders that are not this app's ------------------------------
+#
+# A connected FYERS account is not proof that what is in it is ours. Anything
+# without our record or our tag is the user's: shown and alerted, never touched.
 
-    async def leave(why: str) -> bool:
-        await send_critical_alert(
-            f"orphan:{account_id}:{symbol}",
-            f"{context}: {symbol} (account {account_id}) is open at the broker but not in our "
-            f"records, and NOT closing it automatically: {why}. Check FYERS now.")
-        return False
 
-    if await orders.is_blocked(account_id, symbol):
-        return await leave("one of its orders is unresolved")
+def outside_part(net: int, ours: int) -> int:
+    """The signed part of a FYERS holding that our open quantity doesn't explain."""
+    rest = net - ours
+    return rest if rest * net > 0 else 0
+
+
+def foreign_orders(client) -> list[dict] | None:
+    """Working orders without our tag. None if the order book can't be read."""
     try:
         book = client._fyers_model.orderbook()
-        if not isinstance(book, dict) or book.get("s") != "ok":
-            return await leave("the order book can't be read")
-        working = [o for o in book.get("orderBook") or []
-                   if o.get("symbol") == symbol and o.get("status") in orders.ORDER_LIVE]
     except Exception as exc:
-        return await leave(f"the order book can't be read ({exc})")
-    if any(not str(o.get("orderTag") or "").startswith("1:SA") for o in working):
-        return await leave("someone else has an order working in it")
+        logger.warning("Order book unreadable looking for outside orders: %s", exc)
+        return None
+    if not isinstance(book, dict) or book.get("s") != "ok":
+        return None
+    return [o for o in book.get("orderBook") or []
+            if o.get("status") in orders.ORDER_LIVE and not is_ours(o)]
 
-    # Saved before its stop-loss is touched: if that fails, the stop stays.
-    payload = {
-        "symbol": symbol, "qty": abs(net), "type": 2, "side": -1 if net > 0 else 1,
-        "productType": position.get("productType") or "INTRADAY",
-        "limitPrice": 0, "stopPrice": 0, "validity": "DAY", "disclosedQty": 0,
-        "offlineOrder": False,
-    }
-    tag = None
+
+async def not_in_our_records(account_id, rows: list[dict]) -> list[dict]:
+    """The rows whose order id we never sent (a standing exit keeps its id)."""
+    return [o for o in rows
+            if str(o.get("id")) not in await _known_order_ids(account_id, o.get("symbol"))]
+
+
+async def report_outside(client, account_id: str) -> None:
+    """Alert for each position and working order here that is not ours. Sends nothing."""
+    if client is None or getattr(client, "_fyers_model", None) is None:
+        return
+    account_id = str(account_id)
     try:
-        tag = await orders.prepare(account_id, payload, orders.CLOSE)
-        with orders.in_progress(tag):
-            return await _close_orphan(client, account_id, symbol, net, payload, tag, working,
-                                       context, leave)
+        held = broker_positions(client) or {}        # unreadable: says nothing
+        async with get_async_session() as session:
+            rows = (await session.execute(
+                select(Position.symbol, Position.direction, Position.quantity).where(
+                    Position.account_id == account_id, Position.status == "OPEN"))).all()
+        ours = {symbol: quantity if direction == "LONG" else -quantity
+                for symbol, direction, quantity in rows}
+        for symbol, net in held.items():
+            extra = outside_part(net, ours.get(symbol, 0))
+            # An order of ours still being settled may not be in our records yet.
+            if not extra or await orders.store.unfinished(account_id, symbol):
+                continue
+            await send_critical_alert(
+                f"outside:{account_id}:{symbol}",
+                f"{symbol} (account {account_id}): FYERS shows {'LONG' if extra > 0 else 'SHORT'} "
+                f"{abs(extra)} that this app has no open record of. It is left alone: no "
+                f"stop-loss and no exit from this app. If you didn't open it, check FYERS.")
+        for o in await not_in_our_records(account_id, foreign_orders(client) or []):
+            await send_critical_alert(
+                f"outside-order:{account_id}:{o.get('id')}",
+                f"{o.get('symbol')} (account {account_id}): order {o.get('id')}, "
+                f"{'BUY' if int(o.get('side') or 0) > 0 else 'SELL'} {o.get('qty')}, is "
+                f"working at FYERS and was not placed by this app. It is left alone.")
     except Exception as exc:
-        return await leave(f"the close could not be prepared or sent ({exc})")
-    finally:
-        await orders.withdraw(tag)      # unless it was sent
-
-
-async def _close_orphan(client, account_id, symbol, net, payload, tag, working, context,
-                        leave) -> bool:
-    # Its working orders go first, and only on FYERS' word that each has ended:
-    # an acknowledged cancel, or an order gone from the book, proves nothing.
-    stops = []
-    for o in working:
-        ended = await orders.cancel_and_confirm(client, account_id, str(o.get("id")),
-                                                f"{context}: closing orphan {symbol}")
-        if ended is None:
-            return await leave(f"its order {o.get('id')} isn't confirmed cancelled at FYERS")
-        if int(o.get("type") or 0) in (3, 4) and float(o.get("stopPrice") or 0) > 0:
-            stops.append(float(o["stopPrice"]))
-
-    # Again after cancelling: one of those may have just filled.
-    now = (broker_positions(client) or {}).get(symbol)
-    if now is None or (now and (now > 0) != (net > 0)):
-        return await leave("its position can't be confirmed, and its stop-loss is cancelled"
-                           if working else "its position can't be confirmed")
-    if not now:
-        return True
-    payload["qty"] = abs(now)
-    resp = await orders.send(client, account_id, payload, orders.CLOSE, tag=tag, prepared=True)
-    if resp.success:
-        logger.warning("%s: closing orphan %s, order %s", context, symbol, resp.order_id)
-        return True
-    if stops and not orders.is_unknown(resp):
-        # FYERS said no: its stop-loss goes back, the most protective it had.
-        direction = "LONG" if now > 0 else "SHORT"
-        trigger = max(stops) if direction == "LONG" else min(stops)
-        await restore_stop_after_rejection(
-            client, account_id, symbol, direction, trigger,
-            why=f"{context}: the close of orphan {symbol} was rejected ({resp.message})")
-    return await leave(f"the close did not go through ({resp.message})")
-
-
+        logger.error("Outside positions not checked for account %s: %s", account_id, exc)

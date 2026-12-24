@@ -58,6 +58,7 @@ export function usePositions() {
 
   return {
     positions,
+    outsideOrders: data?.outside_orders ?? [],
     pnlFlashes,
     isLoading: status === 'connecting',
     connectionStatus: status as ConnectionStatus,

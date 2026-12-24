@@ -47,7 +47,6 @@ they can't open a position, and closes and protection depend on them.
 | `paper_trading.py:1287` (partial exit not filled) | `cancel_order` direct | `orders.cancel` `:1312` |
 | `order_recovery.py:298` (leftover stop) | `cancel_order` direct | `orders.cancel` `:298` |
 | `order_recovery.py:346` (two exit orders) | `cancel_order` direct | `orders.cancel` `:344` |
-| `order_recovery.py:605` (orphan's stop) | `cancel_order` direct | `orders.cancel` `:607` |
 | `live_test_order.py:133`, `:153` | `cancel_order` direct | `orders.cancel` |
 | `fyers_client.py:492` `exit_positions` | close-everything in one untagged call (not called yet, but available) | removed |
 
@@ -98,8 +97,7 @@ one client method above.
 |---|---|---|
 | → `resolve_orders` → `_resolve_entry` → `protect_entry` | `send_stop` | 2 · `test_order_safety::test_after_the_entry_was_sent[entry-after]` |
 | → `resolve_orders` → `_resolve_exit` → … → `clear_standing_exit` | `cancel` | 1 · `test_order_safety::test_mid_close` |
-| → `_reconcile` → `close_orphan` `order_recovery.py:557` → `_close_orphan` (crash_recovery `:180`) | `cancel` (its stop) | 1 · `test_order_safety::test_orphans_own_stop_is_cancelled_first` |
-| | `send(CLOSE)` | 3 · `test_order_safety::test_ordinary_orphan_is_still_closed`, `test_crash_recovery::test_reconcile_detects_orphans` |
+| → `_reconcile` → `report_outside` (positions and orders that are not ours) | **none**: alert only | `test_order_safety::test_a_position_we_did_not_open_is_left_alone`, `test_crash_recovery::test_reconcile_detects_orphans` |
 
 ### API routes
 
@@ -165,7 +163,6 @@ working order:
 | Scan exit, square-off, loss limit, quote outage, manual close: the stop before the close | `clear_standing_exit` `paper_trading.py:1157` | no close; the stop is marked `cancel_unconfirmed` (not a live stop: red banner + Telegram; listed for Resolve; symbol blocked) |
 | Partial exit's unfilled rest, before its stop goes in | `_finish_partial_exit` `paper_trading.py:1340` | it stays the standing exit; no stop beside it |
 | Manual close / stop with a held ("did not fill") close | `_manual` `api/routes/orders.py:208-232` | 409 with the reason; nothing sent. Working at FYERS: 409. Not listed and no order id: 409 (can't be cancelled) |
-| Orphan close (startup) | `_close_orphan` `order_recovery.py:671` | left alone, alert |
 | Live test order, its stop before the sell | `_cycle` `live_test_order.py:156` | no sell; the share is handed over with its stop in doubt |
 
 Filled during the cancel: no close, the exit is recorded, alert. Partly filled
@@ -174,7 +171,7 @@ then cancelled: only the rest is closed.
 **Rule 2: a rejected close gets its stop back** for what FYERS holds:
 `_close_live` `paper_trading.py:1294` (`_replace_protective_sl(...,
 quantity=)`), `restore_stop_after_rejection` `order_recovery.py:330` (live
-test `live_test_order.py:174`, orphan close `order_recovery.py:694`), all
+test `live_test_order.py:174`), all
 through `orders.send_stop`. A lost answer gets no stop.
 
 **Rule 4: stops never exceed what is held** (REVIEW_16). Every stop-loss is

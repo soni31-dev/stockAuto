@@ -17,6 +17,8 @@ from backend.database import get_async_session
 from backend.models.audit_log import AuditLog
 from backend.models.position import Position
 
+from backend.services.loss_limit import OUTSIDE_SECONDS
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["positions"])
@@ -61,11 +63,24 @@ class PositionResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class OutsideOrder(BaseModel):
+    """A working FYERS order that is not this app's: shown, never touched."""
+
+    account_id: str
+    order_id: str
+    symbol: str
+    side: str
+    quantity: int
+    price: float | None = None      # its trigger, else its limit; None: at market
+
+
 class PositionListResponse(BaseModel):
     """List of positions with count."""
 
     positions: list[PositionResponse]
     count: int
+    # Working FYERS orders this app did not place.
+    outside_orders: list[OutsideOrder] = []
 
 
 class DimensionScores(BaseModel):
@@ -176,6 +191,7 @@ async def get_positions(
     return PositionListResponse(
         positions=all_positions,
         count=len(all_positions),
+        outside_orders=await _outside_orders(),
     )
 
 
@@ -189,10 +205,24 @@ _broker_positions_cache: dict = {"at": 0.0, "positions": []}
 
 
 def _not_ours(broker: list[PositionResponse], ours) -> list[PositionResponse]:
-    """FYERS' rows for positions that aren't in our records. Listing ours twice
-    showed each live position again, as if it had no stop-loss."""
-    known = {(str(p.account_id), p.symbol) for p in ours}
-    return [b for b in broker if (str(b.account_id), b.symbol) not in known]
+    """What FYERS holds beyond our records. Listing ours twice showed each live
+    position again, as if it had no stop-loss; shares held on top of ours are the
+    user's and are listed."""
+    from backend.services.order_recovery import outside_part
+    mine = {(str(p.account_id), p.symbol):
+            p.quantity if p.direction == "LONG" else -p.quantity for p in ours}
+    out = []
+    for b in broker:
+        key = (str(b.account_id), b.symbol)
+        if key not in mine:
+            out.append(b)
+            continue
+        extra = outside_part(b.quantity if b.direction == "LONG" else -b.quantity, mine[key])
+        if extra:       # FYERS' P&L is for the whole holding, so none is shown
+            out.append(b.model_copy(update={
+                "quantity": abs(extra), "direction": "LONG" if extra > 0 else "SHORT",
+                "unrealized_pnl": None, "realized_pnl": None}))
+    return out
 
 
 def _fetch_broker_positions() -> list[PositionResponse]:
@@ -208,6 +238,40 @@ def _fetch_broker_positions() -> list[PositionResponse]:
     if positions is not None:
         _broker_positions_cache["positions"] = positions
     return list(_broker_positions_cache["positions"])
+
+
+async def _outside_orders() -> list[OutsideOrder]:
+    """Working FYERS orders that are not ours, read once per OUTSIDE_SECONDS. A
+    failed read keeps the last list rather than showing the orders as gone."""
+    import time
+
+    from backend.services.account_auth_manager import get_account_auth_manager
+    from backend.services.order_recovery import foreign_orders, not_in_our_records
+    cache, now = _broker_positions_cache, time.monotonic()
+    if now - cache.get("orders_at", -OUTSIDE_SECONDS) < OUTSIDE_SECONDS:
+        return cache.get("outside", [])
+    cache["orders_at"] = now
+    try:
+        mgr = get_account_auth_manager()
+        out = []
+        for account_id in (mgr.authenticated_account_ids or []):
+            client = mgr._managers.get(account_id)
+            if not client or not client._fyers_model:
+                continue
+            rows = foreign_orders(client)
+            if rows is None:
+                return cache.get("outside", [])
+            out += [OutsideOrder(
+                account_id=str(account_id), order_id=str(o.get("id")),
+                symbol=o.get("symbol") or "",
+                side="BUY" if int(o.get("side") or 0) > 0 else "SELL",
+                quantity=int(o.get("qty") or 0),
+                price=float(o.get("stopPrice") or o.get("limitPrice") or 0) or None,
+            ) for o in await not_in_our_records(account_id, rows)]
+        cache["outside"] = out
+    except Exception as exc:
+        logger.warning("Outside orders not listed: %s", exc)
+    return cache.get("outside", [])
 
 
 def _fetch_broker_positions_uncached() -> list[PositionResponse] | None:
@@ -372,6 +436,7 @@ async def websocket_positions(
 
             await websocket.send_json({
                 "positions": positions_data,
+                "outside_orders": [o.model_dump() for o in await _outside_orders()],
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             })
             # Use receive with timeout to detect client disconnect quickly

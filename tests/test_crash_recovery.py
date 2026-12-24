@@ -95,7 +95,7 @@ async def test_reconcile_marks_stale_positions():
 
 @pytest.mark.asyncio
 async def test_reconcile_detects_orphans():
-    """Broker has a position the DB does NOT — emergency protect should fire."""
+    """Broker has a position the DB does NOT: it is counted, and nothing is sent."""
     manager = CrashRecoveryManager()
 
     broker_pos = _make_broker_position("NSE:ORPHAN-EQ", net_qty=50, side=1)
@@ -108,12 +108,7 @@ async def test_reconcile_detects_orphans():
 
     assert result["orphans"] == 1
     assert result["stale"] == 0
-    # place_order should have been called for emergency SL
-    client.place_order.assert_awaited_once()
-    order_data = client.place_order.call_args[0][0]
-    assert order_data["symbol"] == "NSE:ORPHAN-EQ"
-    assert order_data["qty"] == 50
-    assert order_data["side"] == -1  # exit a long position
+    client.place_order.assert_not_awaited()
 
 
 @pytest.mark.asyncio

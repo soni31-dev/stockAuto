@@ -637,36 +637,27 @@ class TestRestartMidOrder:
         await close(client)
         assert broker.sent[-1]["qty"] == 3 and broker.net == {SYMBOL: 0}
 
-    async def test_ordinary_orphan_is_still_closed(self, world):
-        broker = FakeBroker()
-        broker.net = {"NSE:ORPHAN-EQ": 5}
-        await self._restart(client_for(broker))
-        [order] = broker.orders
-        assert (order["symbol"], order["qty"], order["side"]) == ("NSE:ORPHAN-EQ", 5, -1)
-
-    async def test_orphans_own_stop_is_cancelled_first(self, world):
+    async def test_a_position_we_did_not_open_is_left_alone(self, world):
         broker = FakeBroker()
         broker.net = {"NSE:ORPHAN-EQ": 5}
         broker._accept({"symbol": "NSE:ORPHAN-EQ", "qty": 5, "side": -1, "type": 3,
                         "stopPrice": 98, "orderTag": "SAold"})
         await self._restart(client_for(broker))
-        assert broker.net == {"NSE:ORPHAN-EQ": 0} and broker.working_stops == []
+        assert broker.sent == [] and broker.net == {"NSE:ORPHAN-EQ": 5}
+        assert len(broker.working_stops) == 1
+        assert any("no open record of" in a for a in world)
 
-    async def test_orphan_with_an_unresolved_order_is_left_alone(self, world):
+    async def test_a_holding_is_not_adopted_by_an_entry_never_sent(self, world):
+        """Died before sending; the user then bought the same stock by hand."""
+        from dataclasses import asdict
+        from backend.services.orders import _ensure_journal
+        _ensure_journal()
+        await orders.prepare(ACCOUNT_ID, {**MARKET, "side": 1}, orders.ENTRY,
+                             request=asdict(REQUEST))
         broker = FakeBroker()
-        broker.net = {"NSE:ORPHAN-EQ": 5}
-        await orders.store.record("T1", ACCOUNT_ID, "NSE:ORPHAN-EQ", orders.CLOSE, {}, None, None)
-        await orders.store.attempted("T1")
-        await self._restart(client_for(broker))
-        assert broker.sent == [] and any("NOT closing" in a for a in world)
-
-    async def test_orphan_with_someone_elses_order_is_left_alone(self, world):
-        broker = FakeBroker()
-        broker.net = {"NSE:ORPHAN-EQ": 5}
-        broker._accept({"symbol": "NSE:ORPHAN-EQ", "qty": 5, "side": -1, "type": 3,
-                        "stopPrice": 98})
-        await self._restart(client_for(broker))
-        assert broker.sent == [] and any("NOT closing" in a for a in world)
+        broker.net = {SYMBOL: 10}
+        await recover(client_for(broker))
+        assert broker.sent == [] and await positions() == []
 
     async def test_mid_close(self, world, monkeypatch):
         """Dies just after the close order went out."""
@@ -1105,16 +1096,6 @@ class TestDatabaseDown:
             await pt.close_live_positions("KILL_SWITCH")
         protected_once(broker)
         assert len(broker.sent) == 2
-
-    async def test_orphan(self, world, monkeypatch):
-        broker = FakeBroker()
-        broker.net = {"NSE:ORPHAN-EQ": 5}
-        broker._accept({"symbol": "NSE:ORPHAN-EQ", "qty": 5, "side": -1, "type": 3,
-                        "stopPrice": 98, "orderTag": "SAold"})
-        monkeypatch.setattr(orders.store, "record", AsyncMock(side_effect=RuntimeError("db down")))
-        await order_recovery.close_orphan(
-            client_for(broker), ACCOUNT_ID, {"symbol": "NSE:ORPHAN-EQ", "netQty": 5}, "Test")
-        assert broker.sent == [] and len(broker.working_stops) == 1 and world
 
     async def test_restoring_a_stop(self, world, monkeypatch):
         broker, client = await self._open(monkeypatch)
@@ -1740,13 +1721,6 @@ class TestNotFoundIsNotProof:
             await recover(client)
         assert len(broker.sent) == 3 and broker.net == {SYMBOL: 10}
         assert any("emergency exit hasn't completed" in a for a in world)
-
-    async def test_orphan_that_disappears_from_the_list_is_not_taken_for_closed(self, world):
-        broker = FakeBroker()
-        client = client_for(broker)
-        assert await order_recovery.close_orphan(
-            client, ACCOUNT_ID, {"symbol": "NSE:ORPHAN-EQ", "netQty": 5}, "Test") is False
-        assert broker.sent == [] and any("can't be confirmed" in a for a in world)
 
     async def test_flat_position_does_not_settle_an_unknown_close(self, world):
         """It may still be on its way, and would then sell short."""

@@ -162,6 +162,7 @@ def clean_process_state(monkeypatch, tmp_path):
     monkeypatch.setattr(fyers_rate_limiter, "_limiters", {})
     monkeypatch.setattr(critical_alert, "_last_sent", {})
     monkeypatch.setattr(loss_limit, "_marks", {})
+    monkeypatch.setattr(loss_limit, "_outside_read", {})
     monkeypatch.setattr(orders, "_sent", set())
     monkeypatch.setattr(orders, "_in_progress", set())
     monkeypatch.setattr(orders, "_journal_damage_reported", False)
