@@ -9,7 +9,7 @@ import pytest
 from backend.core.charges import costs_with_exits, intraday_costs, record_closed_trade_costs
 from backend.core.trade_gate import Skip, TradePlan, outcome_at_target
 from backend.core.trading_settings import InvalidSettings, parse_settings
-from tests.market_sim import ACCOUNT_ID, IST, SETTINGS, SimulatedDay, reset_db, synthetic_candles
+from tests.market_sim import ACCOUNT_ID, IST, SETTINGS, SimulatedDay, reset_db, synthetic_candles, switch_live_on
 from tests.test_trade_gate import S, plan
 
 LOOSE = replace(S, min_net_rr=D("1.0"))
@@ -231,6 +231,7 @@ class TestChargesMatchTheFilter:
         from backend.api.routes import paper_trading as pt
         from backend.database import close_engine
         await reset_db()
+        await switch_live_on()
         monkeypatch.setattr(pt, "_CLOSE_FILL_POLL_SECONDS", 0)
         yield
         await reset_db()

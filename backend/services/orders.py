@@ -1994,16 +1994,25 @@ async def symbol_in_doubt(account_id, symbol: str, exclude_tag: str | None = Non
     return None, False
 
 
-def new_orders_blocked(account_id) -> str | None:
+async def new_orders_blocked(account_id) -> str | None:
     """Why no new position may be opened in this account, if it may not.
 
-    ALLOW_LIVE_TRADING in the server's .env overrides everything else.
+    ALLOW_LIVE_TRADING in the server's .env overrides everything else; then the
+    kill switch and the dashboard's live-trading switch must both allow it.
     """
     if not get_settings().allow_live_trading:
         return "ALLOW_LIVE_TRADING is off on the server"
-    from backend.core.kill_switch import get_kill_switch_manager
-    if get_kill_switch_manager().is_account_stopped(str(account_id)):
-        return "the KILL SWITCH is on"
+    from backend.core.kill_switch import get_kill_switch_manager, refresh_switches
+    from backend.services.trading_account import is_live_mode
+    try:
+        async with get_async_session() as session:
+            await refresh_switches(session)
+            if get_kill_switch_manager().is_account_stopped(str(account_id)):
+                return "the KILL SWITCH is on"
+            if not await is_live_mode(session):
+                return "live trading is switched off"
+    except Exception as exc:
+        return f"no new position: the entry switches can't be read ({exc})"
     return None
 
 
@@ -2037,7 +2046,7 @@ async def send(
 
     if purpose == ENTRY:
         # New positions only: stop-losses and closes protect what is open.
-        why = new_orders_blocked(account_id)
+        why = await new_orders_blocked(account_id)
         if why:
             await withdraw(tag)
             return await refuse(why)

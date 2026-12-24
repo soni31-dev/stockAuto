@@ -1065,18 +1065,3 @@ async def _close_orphan(client, account_id, symbol, net, payload, tag, working, 
     return await leave(f"the close did not go through ({resp.message})")
 
 
-async def sweep_account(client, account_id: str) -> None:
-    """Kill switch: close everything at the broker that we have no row for."""
-    async with get_async_session() as session:
-        ours = set((await session.execute(select(Position.symbol).where(
-            Position.account_id == account_id, Position.status == "OPEN"))).scalars())
-    resp = client._fyers_model.positions()
-    if not isinstance(resp, dict) or resp.get("s") != "ok":
-        await send_critical_alert(
-            f"kill-switch-sweep:{account_id}",
-            f"KILL SWITCH: account {account_id}'s positions can't be read. Check FYERS now.")
-        return
-    for position in resp.get("netPositions") or []:
-        # One of ours that's still open was refused by its own close, with an alert.
-        if position.get("symbol") not in ours:
-            await close_orphan(client, account_id, position, "KILL SWITCH")

@@ -8,7 +8,6 @@ reach the fake broker without passing the counters below.
 """
 
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -107,27 +106,26 @@ async def test_a_live_day_sends_everything_through_orders(monkeypatch, alerts, t
 
 
 @pytest.mark.database
-async def test_accounts_page_kill_closes_that_account_through_orders(
-        world, monkeypatch, through_orders):
-    """POST /accounts/{id}/trading/kill: its own positions, via orders.send."""
+async def test_accounts_page_kill_sends_nothing(world, monkeypatch, through_orders):
+    """POST /accounts/{id}/trading/kill blocks entries; it closes and cancels nothing."""
     from httpx import ASGITransport, AsyncClient
     from backend.api.auth import create_access_token
+    from backend.core import kill_switch
     from backend.main import app
+    monkeypatch.setattr(kill_switch, "_kill_switch_instance", None)
     broker = FakeBroker()
     client = client_for(broker)
     await enter(client)
     broker.net["NSE:ORPHAN-EQ"] = 5               # at FYERS, not in our records
+    sent = len(broker.sent)
     monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: {ACCOUNT_ID: client})
-    auth = SimpleNamespace(_managers={ACCOUNT_ID: client})
     headers = {"Authorization": f"Bearer {create_access_token({'sub': 'admin'})}"}
-    with patch("backend.services.account_auth_manager.get_account_auth_manager",
-               lambda: auth), patch("asyncio.sleep", return_value=None):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as ac:
-            r = await ac.post(f"/api/v1/accounts/{ACCOUNT_ID}/trading/kill", headers=headers)
-    assert r.status_code == 200
-    assert broker.net == {SYMBOL: 0, "NSE:ORPHAN-EQ": 0}
-    assert len(through_orders["send"]) == len(broker.sent)
-    assert all(o["orderTag"].startswith("1:SA") for o in broker.orders)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as ac:
+        r = await ac.post(f"/api/v1/accounts/{ACCOUNT_ID}/trading/kill", headers=headers)
+        assert r.status_code == 200
+        assert broker.net == {SYMBOL: 10, "NSE:ORPHAN-EQ": 5}
+        assert len(broker.sent) == sent and len(broker.working_stops) == 1
+        await ac.post(f"/api/v1/accounts/{ACCOUNT_ID}/trading/resume", headers=headers)
 
 
 @pytest.mark.database

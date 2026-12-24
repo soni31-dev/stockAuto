@@ -163,6 +163,16 @@ def _category(reason: str) -> str:
     return tail[:40]
 
 
+async def switch_live_on():
+    """Turn the dashboard's live-trading switch on, as the operator does before live entries."""
+    from sqlalchemy import text
+    from backend.database import get_async_session
+    async with get_async_session() as session:
+        await session.execute(text("UPDATE system_config SET parameter_value='true' "
+                                   "WHERE parameter_name='live_trading_enabled'"))
+        await session.commit()
+
+
 async def reset_db(settings: dict | None = SETTINGS) -> None:
     """Empty the test database and save ``settings`` as the PAPER profile."""
     from sqlalchemy import text
@@ -178,6 +188,9 @@ async def reset_db(settings: dict | None = SETTINGS) -> None:
         await s.execute(text(
             "UPDATE system_config SET parameter_value='false' "
             "WHERE parameter_name='live_trading_enabled'"))
+        await s.execute(text(     # the kill switches are saved now: off
+            "UPDATE system_config SET parameter_value=default_value "
+            "WHERE parameter_name LIKE 'kill_switch%'"))
         await s.execute(text(
             "INSERT INTO accounts (id, account_name, broker, fyers_app_id, "
             "api_secret_encrypted, capital_amount) VALUES (:i, 'sim', 'fyers', 'SIM-100', 'x', 100000) "

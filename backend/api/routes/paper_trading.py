@@ -1650,13 +1650,16 @@ class _Book:
 
 
 async def _load_books(mode: str, clients: dict, scan_result: dict) -> dict[str, _Book]:
-    """The accounts allowed to open trades this scan.
+    """The accounts allowed to open trades this scan, in either mode.
 
-    An account without valid settings is left out, with an alert; its open
+    A killed account is left out. An account without valid settings is left out, with an alert; its open
     positions are still managed.
     """
+    from backend.core.kill_switch import entries_stopped
     books = {}
     for account_id, manager in clients.items():
+        if await entries_stopped(account_id):
+            continue
         try:
             async with get_async_session() as session:
                 settings = await load_settings(session, account_id, mode)
@@ -1705,8 +1708,11 @@ async def _place_trade(
         scan_result["trade_skips"][code] = scan_result["trade_skips"].get(code, 0) + 1
         logger.info("%s (%s %s): %s", label, mode, book.account_id, reason)
 
+    from backend.core.kill_switch import entries_stopped
     for book in books.values():
         if book.holds(symbol):
+            continue
+        if await entries_stopped(book.account_id):   # pressed since the scan began
             continue
         if sector_config.enabled:
             sector = check_sector_limits(
@@ -2088,53 +2094,53 @@ async def _execute_paper_scan():
                 scan_result["errors"].append(f"Position update: {str(e)[:100]}")
 
             # --- PHASE 1B: Update live Position records — check SL, 2R target, trailing ---
-            if live_mode_active:
-                try:
-                    db_live_upd = get_async_session()
-                    async with db_live_upd as live_session:
-                        live_pos_result = await live_session.execute(
-                            select(Position).where(Position.status == "OPEN")
-                        )
-                        live_open_pos = live_pos_result.scalars().all()
+            # Whatever the switches say: what is open is always managed.
+            try:
+                db_live_upd = get_async_session()
+                async with db_live_upd as live_session:
+                    live_pos_result = await live_session.execute(
+                        select(Position).where(Position.status == "OPEN")
+                    )
+                    live_open_pos = live_pos_result.scalars().all()
 
-                        for lpos in live_open_pos:
-                            try:
-                                live_fyers = await _own_account_client(
-                                    lpos, all_live_clients, "Live monitoring"
-                                )
-                                if live_fyers is None:
-                                    continue
+                    for lpos in live_open_pos:
+                        try:
+                            live_fyers = await _own_account_client(
+                                lpos, all_live_clients, "Live monitoring"
+                            )
+                            if live_fyers is None:
+                                continue
 
-                                quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
-                                if quote.get("s") != "ok" or not quote.get("d"):
-                                    continue
+                            quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
+                            if quote.get("s") != "ok" or not quote.get("d"):
+                                continue
 
-                                ltp = float(quote["d"][0]["v"]["lp"])
-                                decision = _exit_decision(
-                                    live_fyers._fyers_model, lpos, ltp, stop=lpos.sl_price,
-                                    # R is fixed at entry; the stop trails.
-                                    risk=lpos.initial_sl_distance or abs(
-                                        float(lpos.entry_price) - float(lpos.sl_price)),
-                                    partial_done=bool(lpos.partial_exit_qty))
-                                if decision.trail_from is not None:
-                                    try:
-                                        await _trail_live_stop(
-                                            live_fyers, lpos, decision.trail_from)
-                                    except Exception as exc:
-                                        logger.debug("Trail SL update failed for %s: %s", lpos.symbol, exc)
-                                elif decision.reason and await _apply_live_exit(
-                                    live_fyers, lpos, decision, live_session, scan_result
-                                ):
-                                    continue
+                            ltp = float(quote["d"][0]["v"]["lp"])
+                            decision = _exit_decision(
+                                live_fyers._fyers_model, lpos, ltp, stop=lpos.sl_price,
+                                # R is fixed at entry; the stop trails.
+                                risk=lpos.initial_sl_distance or abs(
+                                    float(lpos.entry_price) - float(lpos.sl_price)),
+                                partial_done=bool(lpos.partial_exit_qty))
+                            if decision.trail_from is not None:
+                                try:
+                                    await _trail_live_stop(
+                                        live_fyers, lpos, decision.trail_from)
+                                except Exception as exc:
+                                    logger.debug("Trail SL update failed for %s: %s", lpos.symbol, exc)
+                            elif decision.reason and await _apply_live_exit(
+                                live_fyers, lpos, decision, live_session, scan_result
+                            ):
+                                continue
 
-                                scan_result["positions_updated"] += 1
+                            scan_result["positions_updated"] += 1
 
-                            except Exception as exc:
-                                logger.debug("Live position update failed for %s: %s", lpos.symbol, exc)
+                        except Exception as exc:
+                            logger.debug("Live position update failed for %s: %s", lpos.symbol, exc)
 
-                        await live_session.commit()
-                except Exception as exc:
-                    scan_result["errors"].append(f"Live position update: {str(exc)[:100]}")
+                    await live_session.commit()
+            except Exception as exc:
+                scan_result["errors"].append(f"Live position update: {str(exc)[:100]}")
 
         # --- PHASE 2: Which accounts may open trades, and what they hold ---
         books = await _load_books(mode, all_live_clients, scan_result)
@@ -2169,7 +2175,7 @@ async def _execute_paper_scan():
 
         # Skip new-entry phase if global gates already failed
         if not books:
-            logger.critical("Scan: no account has usable %s trading settings — no new entries", mode)
+            logger.warning("Scan: no account may open %s trades — no new entries", mode)
             symbols = []
         elif new_entries_blocked_eod:
             logger.info("Paper scan: skipping new entries (past 15:00 IST cutoff)")

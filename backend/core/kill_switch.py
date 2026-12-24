@@ -3,13 +3,18 @@
 Story 4.8: Per-account and global kill switches for halting new trades.
 The kill switch stops NEW orders (entries) at once, for every account. It
 never closes positions: what is open keeps its stop-loss, and closing it is
-the user's decision. The stopped state is persisted via a callback.
+the user's decision. The stopped state is saved in system_config.
 """
 
+import json
 import logging
 import threading
 from dataclasses import dataclass
-from typing import Callable, Optional
+
+from sqlalchemy import text
+
+from backend.database import get_async_session
+from backend.services.critical_alert import send_critical_alert
 
 logger = logging.getLogger(__name__)
 
@@ -27,32 +32,26 @@ class KillSwitchResult:
 
 
 class KillSwitchManager:
-    """Thread-safe in-memory kill switch state manager.
+    """Thread-safe kill switch state: stopped accounts and a global stop.
 
-    Manages a set of individually stopped account IDs and a global stop flag.
-    State is intentionally volatile — a restart clears the kill switch.
+    A kill switch blocks new entries only; open positions are still managed.
+    system_config is the truth, shared by every worker process: ``save_switch``
+    writes each change and every entry gate reads it back (``entries_stopped``).
+    ``_unsaved`` holds stops made here that are not written yet, so reading the
+    database can never lift one.
     """
 
     def __init__(self):
         self._lock = threading.Lock()
         self._stopped_accounts: set[str] = set()
         self._global_stop: bool = False
-        self._db_persist_fn: Optional[Callable[[bool], None]] = None
-
-    # -- callback registration ------------------------------------------------
-
-    def set_db_persist(self, fn: Callable[[bool], None]) -> None:
-        """Register a callback to persist kill-switch state to the database.
-
-        The callback receives a single bool argument: ``True`` when the global
-        kill switch is activated, ``False`` when it is resumed.
-        """
-        self._db_persist_fn = fn
+        self._unsaved: set[str] = set()     # account ids, or "ALL"
 
     def stop_account(self, account_id: str) -> KillSwitchResult:
         """Stop trading for a specific account."""
         with self._lock:
             self._stopped_accounts.add(account_id)
+            self._unsaved.add(account_id)
             stopped = tuple(sorted(self._stopped_accounts))
         return KillSwitchResult(
             account_id=account_id,
@@ -64,22 +63,11 @@ class KillSwitchManager:
         )
 
     def stop_all(self) -> KillSwitchResult:
-        """Stop trading for ALL accounts (global kill switch).
-
-        After setting the global flag this method calls the registered
-        ``_db_persist_fn(True)`` (if any); a failure is logged, not raised.
-        Open positions are left alone.
-        """
+        """Stop new entries for ALL accounts (global kill switch)."""
         with self._lock:
             self._global_stop = True
+            self._unsaved.add("ALL")
             stopped = tuple(sorted(self._stopped_accounts))
-
-        # Persist state to DB (outside the lock to avoid holding it during I/O)
-        if self._db_persist_fn is not None:
-            try:
-                self._db_persist_fn(True)
-            except Exception as exc:
-                logger.warning("db_persist_fn(True) failed: %s", exc)
 
         return KillSwitchResult(
             account_id="ALL",
@@ -94,6 +82,7 @@ class KillSwitchManager:
         """Resume trading for a specific account."""
         with self._lock:
             self._stopped_accounts.discard(account_id)
+            self._unsaved.discard(account_id)
             stopped = tuple(sorted(self._stopped_accounts))
         return KillSwitchResult(
             account_id=account_id,
@@ -109,13 +98,7 @@ class KillSwitchManager:
         with self._lock:
             self._global_stop = False
             self._stopped_accounts.clear()
-
-        # Persist the resumed state to DB
-        if self._db_persist_fn is not None:
-            try:
-                self._db_persist_fn(False)
-            except Exception as exc:
-                logger.warning("db_persist_fn(False) failed: %s", exc)
+            self._unsaved.clear()
 
         return KillSwitchResult(
             account_id="ALL",
@@ -138,22 +121,16 @@ class KillSwitchManager:
                 "stopped_accounts": sorted(self._stopped_accounts),
             }
 
-    def restore_from_db(self, global_stop: bool, stopped_accounts: set) -> None:
-        """Restore kill-switch state from the database on startup.
-
-        Args:
-            global_stop: Whether the global kill switch was active when the
-                         process last shut down.
-            stopped_accounts: Set of individually-stopped account IDs.
-        """
+    def saved(self, key: str) -> None:
+        """This stop (an account id, or "ALL") is now in the database."""
         with self._lock:
-            self._global_stop = global_stop
-            self._stopped_accounts = set(stopped_accounts)
-        logger.info(
-            "Kill switch state restored: global_stop=%s, stopped_accounts=%s",
-            global_stop,
-            sorted(stopped_accounts),
-        )
+            self._unsaved.discard(key)
+
+    def restore_from_db(self, global_stop: bool, stopped_accounts: set) -> None:
+        """Take the saved state, keeping any stop made here and not saved yet."""
+        with self._lock:
+            self._global_stop = global_stop or "ALL" in self._unsaved
+            self._stopped_accounts = set(stopped_accounts) | (self._unsaved - {"ALL"})
 
 
 # Singleton instance
@@ -166,6 +143,77 @@ def get_kill_switch_manager() -> KillSwitchManager:
     if _kill_switch_instance is None:
         _kill_switch_instance = KillSwitchManager()
     return _kill_switch_instance
+
+
+GLOBAL_KEY = "kill_switch_global_stop"
+ACCOUNTS_KEY = "kill_switch_stopped_accounts"
+_READ = text("SELECT parameter_value FROM system_config WHERE parameter_name = :k FOR UPDATE")
+_WRITE = text(
+    "INSERT INTO system_config (parameter_name, parameter_value, data_type, category, "
+    "default_value, is_editable) VALUES (:k, :v, :t, 'risk_management', :v, false) "
+    "ON CONFLICT (parameter_name) DO UPDATE SET parameter_value = EXCLUDED.parameter_value")
+
+
+async def save_switch(result: KillSwitchResult) -> None:
+    """Write ONE change to system_config: a worker never writes back its whole memory.
+
+    A failed write alerts and leaves the switch as set here.
+    """
+    stop = result.action == "stop"
+    try:
+        async with get_async_session() as session:
+            if result.scope == "global":
+                await session.execute(
+                    _WRITE, {"k": GLOBAL_KEY, "v": "true" if stop else "false", "t": "bool"})
+            if result.scope == "account" or not stop:   # resume-all clears every account
+                ids = set()
+                if result.scope == "account":
+                    saved = (await session.execute(_READ, {"k": ACCOUNTS_KEY})).scalar()
+                    ids = set(json.loads(saved or "[]"))
+                    ids = ids | {result.account_id} if stop else ids - {result.account_id}
+                await session.execute(
+                    _WRITE, {"k": ACCOUNTS_KEY, "v": json.dumps(sorted(ids)), "t": "json"})
+            await session.commit()
+        get_kill_switch_manager().saved(result.account_id)
+    except Exception as exc:
+        await send_critical_alert(
+            "kill-switch-not-saved",
+            f"KILL SWITCH {result.action} ({result.account_id}) could NOT be saved: {exc}. "
+            f"It does not reach other workers or survive a restart. Press it again.")
+
+
+async def refresh_switches(session) -> None:
+    """Bring this process up to date with the saved switches. Raises if unreadable."""
+    rows = dict((await session.execute(text(
+        "SELECT parameter_name, parameter_value FROM system_config "
+        "WHERE parameter_name IN (:g, :a)"),
+        {"g": GLOBAL_KEY, "a": ACCOUNTS_KEY})).all())
+    get_kill_switch_manager().restore_from_db(
+        global_stop=rows.get(GLOBAL_KEY, "false").lower() == "true",
+        stopped_accounts=set(json.loads(rows.get(ACCOUNTS_KEY, "[]"))))
+
+
+async def entries_stopped(account_id: str) -> bool:
+    """May this account open nothing right now? Unreadable switches count as stopped."""
+    try:
+        async with get_async_session() as session:
+            await refresh_switches(session)
+    except Exception as exc:
+        await send_critical_alert(
+            "kill-switch-unreadable",
+            f"The saved kill switches can't be read ({exc}), so no new entries are opened. "
+            f"Open positions are still managed.")
+        return True
+    return get_kill_switch_manager().is_account_stopped(account_id)
+
+
+async def load_switches() -> None:
+    """At startup, so the dashboard shows them; every entry gate reads them again."""
+    try:
+        async with get_async_session() as session:
+            await refresh_switches(session)
+    except Exception as exc:
+        logger.error("Saved kill switches not loaded: %s", exc)
 
 
 async def audit_kill_switch_event(result: KillSwitchResult) -> bool:

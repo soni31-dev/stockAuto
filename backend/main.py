@@ -116,28 +116,13 @@ async def lifespan(app: FastAPI):
         try:
             import asyncio as _asyncio
             from backend.core.trading_orchestrator import TradingOrchestrator
-            from backend.core.kill_switch import KillSwitchManager
             from backend.core.risk_manager import RiskManager
 
-            from backend.core.kill_switch import get_kill_switch_manager
+            from backend.core.kill_switch import get_kill_switch_manager, load_switches
             kill_switch = get_kill_switch_manager()
             risk_manager = RiskManager()
 
-            # Restore kill switch state from DB (survives restarts)
-            try:
-                from sqlalchemy import text as _text
-                db_ks = get_async_session()
-                async with db_ks as ks_session:
-                    row = await ks_session.execute(
-                        _text("SELECT parameter_value FROM system_config "
-                              "WHERE parameter_name = 'kill_switch_global_stop'")
-                    )
-                    ks_val = row.scalar()
-                    if ks_val and ks_val.lower() == "true":
-                        kill_switch.restore_from_db(global_stop=True, stopped_accounts=set())
-                        logger.warning("Kill switch restored from DB — trading halted")
-            except Exception as e:
-                logger.debug("Kill switch restore skipped: %s", e)
+            await load_switches()
 
             orchestrator = TradingOrchestrator(
                 kill_switch=kill_switch,
@@ -197,36 +182,11 @@ async def lifespan(app: FastAPI):
 
             orchestrator.set_run_daily_auth(_daily_reauth)
 
-            # Wire kill switch callbacks for DB persistence and emergency exit
-            def _ks_persist(active: bool):
-                """Persist kill switch state to system_config (sync, best-effort)."""
-                import asyncio as _ks_aio
-                async def _do():
-                    from sqlalchemy import text as _t
-                    _db = get_async_session()
-                    async with _db as _s:
-                        await _s.execute(_t(
-                            "UPDATE system_config SET parameter_value = :val "
-                            "WHERE parameter_name = 'kill_switch_global_stop'"
-                        ), {"val": str(active).lower()})
-                        await _s.commit()
-                try:
-                    loop = _ks_aio.get_running_loop()
-                    loop.create_task(_do())
-                except RuntimeError:
-                    pass  # no event loop — skip
-
-            kill_switch.set_db_persist(_ks_persist)
-            # (No exit callback: the kill switch stops new orders only. Closing
-            # open positions is the user's decision.)
-
-            # Only start scheduler if kill switch is not active
-            if not kill_switch._global_stop:
-                orchestrator.start_scheduler()
-                _asyncio.create_task(orchestrator.start_exit_monitoring())
-                logger.info("Trading orchestrator started with exit monitoring (live scan every 5min)")
-            else:
-                logger.warning("Trading orchestrator created but NOT started (kill switch active)")
+            # The scheduler always runs: the kill switches block new entries only,
+            # and what is open still needs its exits, loss limit and square-off.
+            orchestrator.start_scheduler()
+            _asyncio.create_task(orchestrator.start_exit_monitoring())
+            logger.info("Trading orchestrator started with exit monitoring (live scan every 5min)")
 
             app.state.orchestrator = orchestrator
             app.state.kill_switch = kill_switch
@@ -252,6 +212,8 @@ async def lifespan(app: FastAPI):
         # job (including order placement) would run twice.
     except BlockingIOError:
         logger.info("Startup auto-connect: skipping (another worker handling it)")
+        from backend.core.kill_switch import load_switches
+        await load_switches()
     except Exception as e:
         logger.warning("Startup auto-connect failed: %s", e)
 

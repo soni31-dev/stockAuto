@@ -621,7 +621,8 @@ class TestAnOversizedStopIsCancelled:
     async def test_the_cancel_goes_under_the_kill_switch_and_the_hold(
             self, world, watch, monkeypatch):
         broker, client = await self.over(monkeypatch)
-        monkeypatch.setattr(orders, "new_orders_blocked", lambda a: "the KILL SWITCH is on")
+        monkeypatch.setattr(orders, "new_orders_blocked",
+                            AsyncMock(return_value="the KILL SWITCH is on"))
         await self.cycle(client)
         assert broker.stop()["status"] == 1
         # and under the hold a cancel is never refused

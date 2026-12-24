@@ -60,7 +60,7 @@ def _filled(found) -> bool:
 
 async def run(client, account_id: str, symbol: str, username: str) -> dict:
     account_id = str(account_id)
-    why = orders.new_orders_blocked(account_id)
+    why = await orders.new_orders_blocked(account_id)
     if why:
         raise TestOrderRefused(why)
     if client is None or getattr(client, "_fyers_model", None) is None:

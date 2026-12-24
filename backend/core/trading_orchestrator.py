@@ -595,7 +595,7 @@ class TradingOrchestrator:
         Runs every 5 minutes during market hours. Fetches recent 5M candles
         from FYERS, detects patterns, scores with indicators, opens paper trades.
         """
-        if not self._running or self.kill_switch._global_stop:
+        if not self._running:
             return
         if not self.is_market_open():
             return

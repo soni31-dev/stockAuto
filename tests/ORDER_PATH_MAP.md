@@ -31,7 +31,7 @@ anywhere new, or if `orders.send` loses a guard or sends before journaling.
 
 | Function | What every call gets |
 |---|---|
-| `send` `:763` (new orders) | ENTRY: `new_orders_blocked` `:750` (ALLOW_LIVE_TRADING, kill switch) · saved first (`store.record`, so a CLOSE hits the DB unique indexes `one_active_close_per_position` / `_per_symbol`) · `CREATED→SENDING` once (`store.attempted`; never twice) · journaled and fsynced (file + directory) · one attempt · lost answer = UNKNOWN, never resent |
+| `send` `:763` (new orders) | ENTRY: `new_orders_blocked` (ALLOW_LIVE_TRADING, kill switch, the dashboard's live-trading switch) · saved first (`store.record`, so a CLOSE hits the DB unique indexes `one_active_close_per_position` / `_per_symbol`) · `CREATED→SENDING` once (`store.attempted`; never twice) · journaled and fsynced (file + directory) · one attempt · lost answer = UNKNOWN, never resent |
 | `cancel` `:884` | journaled (`CANCEL <id>`) first, else not sent · one attempt · logged with the reason |
 | `modify_stop` `:902` | only a STOP_LOSS of ours that FYERS ACCEPTED (never a close, an entry, or an order in doubt) · journaled (`MODIFY <id>`) first · one attempt |
 
@@ -108,16 +108,14 @@ one client method above.
 | `POST /orders/positions/{id}/close` (admin, typed phrase) | `manual_close` → `_manual` `orders.py:166` → `_close_live_position` → `_close_live` | `send(CLOSE)`, `cancel` | 1 · `test_review6::TestManualClose::test_needs_admin_the_phrase_and_fyers_unchanged`; refusals: `test_still_one_close_at_a_time`, `test_refused_if_fyers_now_shows_the_did_not_fill_close` |
 | `POST /orders/positions/{id}/stop` (admin, typed phrase) | `manual_stop` → `_manual` → `_replace_protective_sl` | `send_stop` | 4 · `test_order_safety::test_close_that_never_arrived_is_neither_sent_again_nor_given_a_stop` |
 | `POST /orders/live-test` (admin, typed phrase) | `live_test_order` `orders.py:250` → `live_test_order.run` → `_cycle` `live_test_order.py:122` | `send(ENTRY)`, `send_stop`, `cancel`, `send(CLOSE)` | `test_review6::TestLiveTestOrder::test_the_whole_cycle`, `test_a_failed_stop_leaves_a_managed_position_flagged`; `test_order_paths_e2e::test_test_order_whose_buy_never_fills_is_cancelled_through_orders` |
-| `POST /accounts/{id}/trading/kill` (Accounts page; closes that account) | `kill_account_trading` `accounts.py:359` → `close_live_positions` → … → `_close_live` | `send(CLOSE)`, `cancel` | 1 · `test_order_paths_e2e::test_accounts_page_kill_closes_that_account_through_orders` |
-| | → `sweep_account` `order_recovery.py:625` → `close_orphan` → `_close_orphan` | `send(CLOSE)` | 1 (same) + `test_order_safety::TestKillSwitchSweep::test_closes_what_is_not_ours_once` |
+| `POST /accounts/{id}/trading/kill`, `/trading/killall`, `/system/kill-switch` (KILL SWITCH) | `stop_account` / `stop_all` → `save_switch` | **none**: blocks new entries only | `test_order_paths_e2e::test_accounts_page_kill_sends_nothing`, `test_review6::TestKillSwitch::test_stops_new_orders_and_closes_nothing` |
 | `POST /orders/holds/release` (admin, typed phrase `RELEASE HOLD <SYMBOL>`; the preview is `GET /orders/holds/release`) | `hold_release` → `hold_release_snapshot` (FYERS positions, order book, holdings: reads) → refused unless FYERS shows no position and no working order → `release_hold` (journal `RELEASE_PENDING`, then the database row, then `RELEASE_CONFIRMED`; the hold counts as held until the CONFIRMED) → `order_decisions` audit row | **none**: it lifts a block, sends nothing | `test_stop_limit::TestTheAdminReleaseOfAHold` |
 | `POST /orders/{tag}/resolve` | `resolve` → `resolve_by_user` (`protect_entry(place_stop=False)` for "filled" entries) | **none** | `test_review6::TestResolveDecidesNothingItself::test_sends_nothing_and_fyers_does_not_decide` (6 cases) |
-| `POST /trading/killall`, `/system/kill-switch` (dashboard KILL SWITCH) | `stop_all` | **none** | `test_review6::TestKillSwitch::test_stops_new_orders_and_closes_nothing` |
 | `POST /paper-trading/toggle-live`, `/system/alerts/test` | | **none** | `test_live_toggle_auth` |
 
 Every path above has at least one test that drives it from that entry point.
 Gaps found and filled by this change: the live scan's entry, exits and trailing
-stop; the Accounts-page kill route; the monitor's recovery; a test order whose
+stop; the monitor's recovery; a test order whose
 buy never fills; the cancel and modify functions themselves
 (`tests/test_order_paths.py`, `tests/test_order_paths_e2e.py`).
 
@@ -167,7 +165,7 @@ working order:
 | Scan exit, square-off, loss limit, quote outage, manual close: the stop before the close | `clear_standing_exit` `paper_trading.py:1157` | no close; the stop is marked `cancel_unconfirmed` (not a live stop: red banner + Telegram; listed for Resolve; symbol blocked) |
 | Partial exit's unfilled rest, before its stop goes in | `_finish_partial_exit` `paper_trading.py:1340` | it stays the standing exit; no stop beside it |
 | Manual close / stop with a held ("did not fill") close | `_manual` `api/routes/orders.py:208-232` | 409 with the reason; nothing sent. Working at FYERS: 409. Not listed and no order id: 409 (can't be cancelled) |
-| Orphan close (startup, kill sweep) | `_close_orphan` `order_recovery.py:671` | left alone, alert |
+| Orphan close (startup) | `_close_orphan` `order_recovery.py:671` | left alone, alert |
 | Live test order, its stop before the sell | `_cycle` `live_test_order.py:156` | no sell; the share is handed over with its stop in doubt |
 
 Filled during the cancel: no close, the exit is recorded, alert. Partly filled

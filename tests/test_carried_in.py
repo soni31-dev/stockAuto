@@ -15,7 +15,7 @@ from sqlalchemy import text
 from backend.database import close_engine, get_async_session
 from backend.services import orders, stop_watchdog
 from tests.fake_broker import FakeBroker, client_for
-from tests.market_sim import ACCOUNT_ID
+from tests.market_sim import ACCOUNT_ID, switch_live_on
 from tests.test_order_safety import SYMBOL, alerts, world  # noqa: F401 (fixtures)
 
 pytestmark = pytest.mark.database
@@ -203,6 +203,7 @@ class TestNoNewEntryWithoutIt:
         from backend.services import live_test_order
         broker = FakeBroker()
         broker.tradebook = lambda data=None: {"s": "error"}
+        await switch_live_on()
         with pytest.raises(live_test_order.TestOrderRefused, match="snapshot"):
             await live_test_order.run(client_for(broker), ACCOUNT_ID, SYMBOL, "admin")
         assert broker.sent == []

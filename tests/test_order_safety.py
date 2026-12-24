@@ -23,7 +23,7 @@ from backend.models.position import Position
 from backend.services import critical_alert, order_recovery, orders
 from backend.services.broker_api import OrderResponse
 from tests.fake_broker import FakeBroker, client_for
-from tests.market_sim import ACCOUNT_ID, reset_db
+from tests.market_sim import ACCOUNT_ID, reset_db, switch_live_on
 
 SYMBOL = "NSE:SIM-EQ"
 MARKET = {"symbol": SYMBOL, "qty": 10, "type": 2, "side": 1, "stopPrice": 0}
@@ -240,6 +240,7 @@ REQUEST = LiveTradeRequest(
 
 
 async def enter(client):
+    await switch_live_on()
     async with get_async_session() as s:
         return await execute_live_trade(client, REQUEST, s)
 
@@ -1102,8 +1103,6 @@ class TestDatabaseDown:
         DatabaseDown(monkeypatch)
         with pytest.raises(RuntimeError):            # main.py and accounts.py alert on it
             await pt.close_live_positions("KILL_SWITCH")
-        with pytest.raises(RuntimeError):
-            await order_recovery.sweep_account(client, ACCOUNT_ID)
         protected_once(broker)
         assert len(broker.sent) == 2
 
@@ -1143,6 +1142,7 @@ class TestDatabaseDown:
                 DatabaseDown(monkeypatch)
             return real(data)
         broker.place_order = then_fails
+        await switch_live_on()
         async with get_async_session() as s:
             await execute_live_trade(client_for(broker), REQUEST, s)
         protected_once(broker)
@@ -1361,19 +1361,6 @@ class TestResolveButton:
         assert len(working) == 1, f"missing journal let recovery send a second close: {working}"
 
 
-@pytest.mark.database
-class TestKillSwitchSweep:
-    async def test_closes_what_is_not_ours_once(self, world):
-        broker = FakeBroker()
-        client = client_for(broker)
-        await enter(client)
-        broker.net["NSE:OTHER-EQ"] = -4
-        await order_recovery.sweep_account(client, ACCOUNT_ID)
-        assert broker.net == {SYMBOL: 10, "NSE:OTHER-EQ": 0}
-        await order_recovery.sweep_account(client, ACCOUNT_ID)
-        assert broker.net == {SYMBOL: 10, "NSE:OTHER-EQ": 0}
-
-
 ALL = (orders.CREATED, orders.SENDING, orders.ACCEPTED, orders.REJECTED, orders.UNKNOWN,
        orders.FILLED, orders.CANCELLED, orders.RESOLVED)
 LEGAL = {
@@ -1419,6 +1406,7 @@ class TestStateMachine:
     @pytest.mark.parametrize("status", [st for st in ALL if st != orders.CREATED])
     @pytest.mark.parametrize("purpose", [orders.ENTRY, orders.CLOSE, orders.STOP_LOSS])
     async def test_nothing_is_ever_sent_twice(self, world, status, purpose):
+        await switch_live_on()
         await put("T1", status, purpose)
         broker = FakeBroker()
         resp = await orders.send(client_for(broker), ACCOUNT_ID, MARKET, purpose,
@@ -1788,5 +1776,6 @@ class TestNotFoundIsNotProof:
         from backend.services.broker_api import AuthenticationError, BrokerName
         client = client_for(FakeBroker())
         client.place_order = AsyncMock(side_effect=AuthenticationError(BrokerName.FYERS, "expired"))
+        await switch_live_on()
         resp = await orders.send(client, ACCOUNT_ID, MARKET, orders.ENTRY)
         assert resp.unknown and await orders.is_blocked(ACCOUNT_ID, SYMBOL)

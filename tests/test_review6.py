@@ -18,6 +18,7 @@ from backend.services import live_test_order, order_recovery, orders
 from tests.fake_broker import FakeBroker, client_for
 from tests import test_order_safety
 from tests.market_sim import ACCOUNT_ID
+from tests.market_sim import switch_live_on
 from tests.test_order_safety import (  # noqa: F401  (fixtures)
     MARKET, SYMBOL, alerts, close, enter, positions, protected_once, recover,
     user_resolves, world,
@@ -36,6 +37,8 @@ async def api(method, path, user="admin", client=None, **body):
     from httpx import ASGITransport, AsyncClient
     from backend.api.auth import create_access_token
     from backend.main import app
+    if path == "/orders/live-test":
+        await switch_live_on()          # the test order is a live entry
     auth = SimpleNamespace(_managers={ACCOUNT_ID: client})
     headers = {"Authorization": f"Bearer {create_access_token({'sub': user})}"}
     with patch("backend.api.routes.orders.get_account_auth_manager", lambda: auth):

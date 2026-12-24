@@ -18,6 +18,8 @@ from backend.core.kill_switch import (
     audit_kill_switch_event,
     get_kill_switch_manager,
     notify_kill_switch_event,
+    refresh_switches,
+    save_switch,
 )
 from backend.core.trade_gate import net_pnl
 from backend.models.audit_log import AuditLog
@@ -92,6 +94,10 @@ async def get_system_status(
     # Determine kill switch active state
     kill_switch_active = False
     try:
+        await refresh_switches(db)          # another worker may have changed them
+    except Exception as exc:
+        logger.warning("Saved kill switches unreadable: %s", exc)
+    try:
         kill_switch_active = ks_manager._global_stop
     except Exception:
         pass
@@ -118,6 +124,7 @@ async def kill_switch(username: str = Depends(get_current_user)):
     """Global kill switch — stops all trading. Backward-compatible endpoint."""
     ks_manager = get_kill_switch_manager()
     result = ks_manager.stop_all()
+    await save_switch(result)
     await audit_kill_switch_event(result)
     await notify_kill_switch_event(result)
     return _result_to_dict(result)
@@ -128,6 +135,7 @@ async def trading_killall(username: str = Depends(get_current_user)):
     """Global kill switch — stop all trading across all accounts."""
     ks_manager = get_kill_switch_manager()
     result = ks_manager.stop_all()
+    await save_switch(result)
     await audit_kill_switch_event(result)
     await notify_kill_switch_event(result)
     return _result_to_dict(result)
@@ -138,6 +146,7 @@ async def trading_resumeall(username: str = Depends(get_current_user)):
     """Global resume — resume trading for all accounts."""
     ks_manager = get_kill_switch_manager()
     result = ks_manager.resume_all()
+    await save_switch(result)
     await audit_kill_switch_event(result)
     await notify_kill_switch_event(result)
     return _result_to_dict(result)

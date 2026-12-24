@@ -207,6 +207,13 @@ def order_store(request, monkeypatch, clean_process_state):
     from tests.memory_orders import MemoryIntentStore
     store = MemoryIntentStore()
     monkeypatch.setattr(orders, "store", store)
+    # With no database there are no saved switches to read: the kill switches are
+    # this process's, and the dashboard's live switch stands in as on.
+    from unittest.mock import AsyncMock
+    from backend.core import kill_switch
+    from backend.services import trading_account
+    monkeypatch.setattr(kill_switch, "refresh_switches", AsyncMock())
+    monkeypatch.setattr(trading_account, "is_live_mode", AsyncMock(return_value=True))
     return store
 
 

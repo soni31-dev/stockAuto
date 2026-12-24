@@ -18,7 +18,7 @@ class TestStartupSequenceOrder:
 
         seed_pos = src.index("seed_config_if_empty")
         crash_pos = src.index("CrashRecoveryManager")
-        ks_restore_pos = src.index("kill_switch_global_stop")
+        ks_restore_pos = src.index("await load_switches()")
         orch_pos = src.index("orchestrator.start_scheduler")
 
         assert seed_pos < crash_pos, "Seed config must run before crash recovery"
@@ -41,14 +41,6 @@ class TestStartupSequenceOrder:
             src = f.read()
 
         assert "create_task(orchestrator.start_exit_monitoring())" in src
-
-    def test_kill_switch_blocks_orchestrator_start(self):
-        """Verify orchestrator doesn't start scheduler when kill switch active."""
-        with open("backend/main.py") as f:
-            src = f.read()
-
-        assert "if not kill_switch._global_stop:" in src
-        assert "NOT started (kill switch active)" in src
 
 
 class TestCrashRecoveryBeforeOrchestrator:

@@ -3,7 +3,6 @@
 Story 4.8: Per-account kill switch and resume endpoints.
 """
 
-import asyncio
 import logging
 from typing import Optional
 
@@ -18,6 +17,7 @@ from backend.core.kill_switch import (
     audit_kill_switch_event,
     get_kill_switch_manager,
     notify_kill_switch_event,
+    save_switch,
 )
 from backend.models.account import Account
 from backend.schemas.account import (
@@ -361,7 +361,7 @@ async def kill_account_trading(
     username: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Stop trading for a specific account (kill switch) and exit all open positions."""
+    """Stop new entries for one account. Open positions stay, and are still managed."""
     result = await db.execute(select(Account).where(Account.id == account_id))
     account = result.scalar_one_or_none()
     if not account:
@@ -369,29 +369,9 @@ async def kill_account_trading(
 
     ks_manager = get_kill_switch_manager()
     ks_result = ks_manager.stop_account(str(account.id))
+    await save_switch(ks_result)
     await audit_kill_switch_event(ks_result)
     await notify_kill_switch_event(ks_result)
-
-    # Close this account's positions through this account's own client.
-    from backend.api.routes.paper_trading import close_live_positions
-    from backend.services.account_auth_manager import get_account_auth_manager
-    from backend.services.critical_alert import send_critical_alert
-    try:
-        await close_live_positions("KILL_SWITCH", account_id=str(account.id))
-        manager = get_account_auth_manager()._managers.get(str(account.id))
-        if manager and getattr(manager, "_fyers_model", None):
-            # Sweep anything left at the broker that isn't in our table, once
-            # the closes above have had a moment to fill.
-            await asyncio.sleep(1)
-            from backend.services.order_recovery import sweep_account
-            await sweep_account(manager, str(account.id))
-        else:
-            logger.warning("Kill switch: account %s is not connected", account_id)
-    except Exception as exc:
-        await send_critical_alert(
-            f"kill-switch-exit:{account_id}",
-            f"KILL SWITCH could not close positions for account {account_id}: {exc}",
-        )
 
     return _ks_result_to_dict(ks_result)
 
@@ -410,6 +390,7 @@ async def resume_account_trading(
 
     ks_manager = get_kill_switch_manager()
     ks_result = ks_manager.resume_account(str(account.id))
+    await save_switch(ks_result)
     await audit_kill_switch_event(ks_result)
     await notify_kill_switch_event(ks_result)
     return _ks_result_to_dict(ks_result)
