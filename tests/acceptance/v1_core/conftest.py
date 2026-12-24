@@ -17,16 +17,24 @@ from tests.test_order_safety import SYMBOL, alerts, positions, world  # noqa: F4
 
 
 @pytest.fixture
-def open_pair(world, monkeypatch):
+async def live_enabled(world):
+    """Enable entries in the test DB after world resets the dashboard switch."""
+    async with get_async_session() as session:
+        await save_settings(session, ACCOUNT_ID, "LIVE", SETTINGS, "acceptance")
+        await session.execute(text("UPDATE system_config SET parameter_value='true' "
+                                   "WHERE parameter_name='live_trading_enabled'"))
+        await session.commit()
+        assert (await pt.load_preflight_config(session)).enabled
+
+
+@pytest.fixture
+def open_pair(world, live_enabled, monkeypatch):
     """Open 100 shares in each mode at 100 with a 98 stop, then advance to exits only."""
     async def open_positions(price, *, partial=False, previous_low=99.5, **exit_settings):
         settings = {**SETTINGS, "min_net_rr": 1, "partial_exit_1r": partial, **exit_settings}
         async with get_async_session() as session:
             for mode in ("PAPER", "LIVE"):
                 await save_settings(session, ACCOUNT_ID, mode, settings, "acceptance")
-            await session.execute(text("UPDATE system_config SET parameter_value='true' "
-                                       "WHERE parameter_name='live_trading_enabled'"))
-            await session.commit()
             config = await pt.load_preflight_config(session)
 
         day = SimulatedDay({SYMBOL: []})

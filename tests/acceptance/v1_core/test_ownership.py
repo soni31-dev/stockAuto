@@ -111,7 +111,7 @@ async def test_manual_stop_survives_startup_and_watchdog(outside):
     assert any(MANUAL in message and order["id"] in message for message in alerts)
 
 
-async def test_squareoff_only_exits_recorded_shares(outside):
+async def test_squareoff_only_exits_recorded_shares(outside, live_enabled):
     """On the same symbol, 10 shares are ours and 4 bought manually must remain."""
     broker, client, _ = outside
     assert (await enter(client)).success

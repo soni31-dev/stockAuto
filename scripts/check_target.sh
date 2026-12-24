@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 seed=${1:-1}
-tag=target-v1-core-locked
+tag=target-v1-core-locked-2
 
 if ! git rev-parse --verify --quiet "refs/tags/$tag^{commit}" >/dev/null ||
    ! git diff --quiet "refs/tags/$tag" -- tests/acceptance/ ||
