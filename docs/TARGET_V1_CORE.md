@@ -1,6 +1,86 @@
 # V1 core acceptance target
 
-Base commit `f5ace6b5` on `fix/live-test-findings`. The revised lock is `target-v1-core-locked-2`. The original `target-v1-core-locked` remains at `abb7687`. The tests describe the desired behavior. All broker operations use fakes. No FYERS account is required.
+The current lock is **`target-v1-core-locked-3`** on `target/v1-core`. It retains the 61 previous cases and adds 66 cases for the [design review at d5d532e](https://github.com/soni31-dev/stockAuto/blob/d5d532efd7d8f71b904c8ade804c81a4cd779c39/tests/REVIEW_V1_CORE.md), execution architecture and Amit's two revised decisions. All broker interactions use fakes. The standalone native-stop experiment is outside the application and is never invoked.
+
+Two rules supersede the review's conclusions. An authorized admin may run the one-share test while the dashboard live toggle is off. Historical exits must use the full range of each bar held. The next-open rule concerns a signal from a completed candle. It must not introduce an extra bar of delay.
+
+## Lock 3 results on redesign
+
+The tables name each new test, including its variants, and describe the result on `redesign/v1-core` at `412655fd`. **53 new cases fail and 13 new controls pass.** All 61 previous cases pass. The failures below are release requirements.
+
+### One supervised worker and durable switches
+
+| [Execution tests](../tests/acceptance/v1_core/test_execution.py) | Expected behavior and result |
+|---|---|
+| `test_one_supervised_execution_service` | Deploy one restartable execution service. Only the two-process HTTP service exists. |
+| `test_second_process_cannot_execute` | A second interpreter with the same test database and a copy of the owner's broker book must be unable to mutate it. It reached modify, cancel and send once each. |
+| `test_http_only_queues[test,close,scan]` | Valid requests must be accepted for worker execution. All three reach order functions in the web process, including the background scan. |
+| `test_http_only_queues[test_off]` | The admin request must still be accepted with live off. HTTP currently refuses it. |
+| `test_web_startup_cannot_send_recovery_orders` | HTTP startup must leave the recovered entry to the execution worker. It sends a stop itself. |
+| `test_one_share_exception_requires_admin` | Both controls pass. A viewer gets 403 with either toggle state. |
+
+The deployment check reads the project's systemd units under `deployment/` and identifies a separate worker or execution command. The HTTP tests accept a 202 or an explicit queued acknowledgement and check both order-function calls and broker effects. For the existing job-startup tests, `restart` uses `main.worker_lifespan` when provided and otherwise the current combined lifespan. The web startup case always invokes the actual HTTP lifespan. The two-process case uses a separate interpreter with test settings and a fake broker, without starting a production service.
+
+| [Switch tests](../tests/acceptance/v1_core/test_switch_failures.py) | Expected behavior and result |
+|---|---|
+| `test_kill_write_failure_is_reported[global,account]` | A failed switch write must return a failure to the caller. Both handlers return success. |
+| `test_live_off_before_submission_wins` | Live-off commits before the first broker call. A strategy buy and stop still go out. |
+| `test_kill_before_paper_claim_wins` | An acknowledged kill before a paper signal claim must prevent the insert. The scan opens the trade. |
+| `test_one_startup_failure_cannot_disable_protection[database,scheduler]` | After one failed connection or scheduler start, another startup must leave exactly one scheduler with scan, loss monitor and square-off jobs. Both trials leave zero. The retained restart cases also exercise recovery and the watchdog. |
+
+### Broker-confirmed ownership
+
+Sum executed buys and sells attributable to our actual order tags for the account and symbol. Positions, intents, order acknowledgements, a similar-looking tag or an equal net quantity cannot establish ownership. Keep uncertain entries unresolved and visible. Never claim the user's shares to satisfy a stop or close.
+
+| [Ownership tests](../tests/acceptance/v1_core/test_tagged_fills.py) | Expected behavior and result |
+|---|---|
+| `test_strategy_cannot_offset_manual_short` | Leave seven short shares alone. The strategy buys 100, emergency-sells 93 and leaves zero. |
+| `test_pending_buy_cannot_borrow_manual_shares` | A pending buy filled zero. The app still records ten manual shares and places a stop. |
+| `test_lost_entry_never_adopts_or_sells_manual_holding` | A lost request never reached FYERS. Recovery adopts seven manually bought shares, then square-off sells them. |
+| `test_open_record_and_orderbook_are_not_fill_proof[absent,untagged,foreign,unavailable]` | Without matching trade evidence, keep the existing stop and send nothing. All four variants cancel and sell. When proof returns, normal protection must resume. |
+| `test_filled_order_without_trade_cannot_establish_ownership` | Defer adoption until the tagged trade appears. The order row alone currently suffices. |
+| `test_only_net_tagged_fills_can_be_closed` | Two fills of six and four, less five already sold, leave five owned. A stale row sells ten and takes five of eight manual shares. |
+| `test_stale_close_cannot_sell_reopened_manual_position` | Two sessions read the same open row. After the first close, the stale reader sells seven newly bought manual shares. |
+| `test_manual_stop_is_read_only_at_order_boundary[cancel,modify]` | A stale command must leave manual stops untouched. Direct cancellation reaches FYERS. The modify control passes. |
+
+### One fill transition and the one-share admin exception
+
+| [Fill tests](../tests/acceptance/v1_core/test_fill_transition.py) | Expected behavior and result |
+|---|---|
+| `test_position_uses_confirmed_fill_price` | A ₹101 fill with a ₹98 stop risks ₹3. The record uses the ₹100 reference and ₹2 risk. |
+| `test_post_fill_settings_failure_cannot_change_profile` | Preserve the authorized 3R, trailing-off and partial-on settings. A failed post-fill read changes them to 2R and trailing on. |
+| `test_executor_preserves_saved_partial` | A non-scan entry ignores the saved partial-on setting. |
+| `test_recovered_partial_restores_breakeven` | Sell 50 of 100 at 1R and recover twice. The remaining 50 need one ₹100 stop. Live restores ₹98. |
+| `test_one_transition_for_paper_live_and_recovery` | A runtime trace must find one function that changes quantity, stop and partial state in all three paths. No such function runs. The observer accepts an updated argument or a returned state. |
+
+| [Admin tests](../tests/acceptance/v1_core/test_admin_order.py) | Expected behavior and result |
+|---|---|
+| `test_admin_one_share_with_live_off` | Permit the one-share admin round trip, leave the switch off and reject even one-share strategy entries before and after. The admin buy is refused. |
+| `test_admin_cannot_bypass_safety_switches` | Six controls pass. Server permission, global kill and account kill still apply with the toggle in either state. |
+| `test_admin_sell_uses_shared_close` | The test sell bypasses the ordinary live position close. |
+| `test_admin_sell_never_opens_short` | A manual sale during stop cancellation leaves zero to sell. The test sells again and opens a short. |
+| `test_interrupted_test_buy_recovers_fill` | Interrupt after the confirmed ₹100 buy. Recovery sends a zero trigger instead of protecting one share at ₹98. |
+
+### One scan and historical execution
+
+| [Scan tests](../tests/acceptance/v1_core/test_scan_inputs.py) | Expected behavior and result |
+|---|---|
+| `test_same_scan_with_explicit_inputs` | The same scan must receive candles, blocklist, weights and settings before sizing. The real LIVE and replay planner call stacks have no such common function. Named inputs can be grouped in a mapping or dataclass. |
+| `test_unreadable_weights_do_not_replace_saved_rsi` | With all weight on zero RSI, paper opens zero. Failing the weight read once opens three. |
+| `test_failed_scan_input_blocks_entries` | Paper still trades after blocklist history or trade-quality configuration fails. The account settings control passes. |
+| `test_live_scan_fails_closed` | Live still submits orders after weight or blocklist failure. The settings control blocks entry and trades when the read recovers. |
+| `test_replay_refuses_unreadable_inputs` | Replay trades after failed weight or quality reads and omits the blocklist read entirely. |
+| `test_replay_uses_prior_pattern_losses` | Four prior losses each for Marubozu 15M and 1H block all paper entries. Replay still takes 99, 98 and 97 shares on the same day. |
+
+[Candle tests](../tests/acceptance/v1_core/test_candle_execution.py) inject one signal on the completed 10:55 candle. The real planner and execution code run with a ₹100 entry, ₹2 risk, 2R target and trailing and partial exits off. Every case runs long and short.
+
+- `test_entry_next_open` passes both ways. The 11:00 open differs from the signal close, entry-bar close and subsequent open.
+- `test_candle_exit[stop,target,both,entry_bar]` fails in both directions. The engine misses intrabar touches and holds until square-off. If both levels trade, the stop wins, including on the entry bar.
+- `test_candle_exit[gap]` fails in both directions. A gap through the stop fills at the open, ₹97 long or ₹103 short. The engine reports ₹98 or ₹102.
+
+## Earlier target and original baseline
+
+The following sections record the previous 61 cases and their original failures on `f5ace6b5` on `fix/live-test-findings`. These baseline descriptions predate the redesign. Locks `target-v1-core-locked` and `target-v1-core-locked-2` remain unchanged.
 
 | Decision | Failing cases on the base | Passing controls |
 |---|---:|---:|

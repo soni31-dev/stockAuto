@@ -30,7 +30,7 @@ def _session():
     return rows
 
 
-async def _backtest(rows, profile):
+async def _backtest(rows, profile, *, on_plan=None):
     settings = parse_settings(profile)
     config = BacktestConfig(
         job_id="v1-replay", initial_capital=float(settings.total_capital),
@@ -48,6 +48,8 @@ async def _backtest(rows, profile):
     decisions = []
 
     def observe(frame, event, result):
+        if on_plan and event == "call" and frame.f_code is trade_gate.plan_trade.__code__:
+            on_plan(frame)
         if event == "return" and frame.f_code is trade_gate.plan_trade.__code__:
             decisions.append(result)
 
@@ -60,7 +62,7 @@ async def _backtest(rows, profile):
     return result, decisions
 
 
-async def _paper_day(rows, profile, monkeypatch):
+async def _paper_day(rows, profile, monkeypatch, *, seed_history=None):
     """Use the real scan and monitor without asking the market-data fake for orders."""
     from backend.api.routes import paper_trading as pt
     from tests.market_sim import ACCOUNT_ID
@@ -68,6 +70,8 @@ async def _paper_day(rows, profile, monkeypatch):
     from tests.test_order_paths_e2e import LiveSimBroker
 
     await reset_db(profile)
+    if seed_history:
+        await seed_history()
     day = SimulatedDay({SYMBOL: rows})
     day.install(monkeypatch)
     client = client_for(LiveSimBroker(day))

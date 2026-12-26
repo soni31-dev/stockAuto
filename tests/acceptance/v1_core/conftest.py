@@ -29,8 +29,11 @@ async def live_enabled(world):
 
 @pytest.fixture
 def open_pair(world, live_enabled, monkeypatch):
-    """Open 100 shares in each mode at 100 with a 98 stop, then advance to exits only."""
-    async def open_positions(price, *, partial=False, previous_low=99.5, **exit_settings):
+    """Open matching trades, or observe a specific mode when testing rejected entries."""
+    evaluate = pt.evaluate_preflight
+
+    async def open_positions(price, *, partial=False, previous_low=99.5,
+                             observe_mode=None, before_live=None, **exit_settings):
         settings = {**SETTINGS, "min_net_rr": 1, "partial_exit_1r": partial, **exit_settings}
         async with get_async_session() as session:
             for mode in ("PAPER", "LIVE"):
@@ -48,7 +51,6 @@ def open_pair(world, live_enabled, monkeypatch):
         clients = {ACCOUNT_ID: client_for(broker)}
         monkeypatch.setattr(pt, "_get_fyers_client", lambda: broker)
         monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: clients)
-        evaluate = pt.evaluate_preflight
 
         async def preflight(*args, **kwargs):
             return await evaluate(*args, **{**kwargs, "now": day.now})
@@ -58,12 +60,16 @@ def open_pair(world, live_enabled, monkeypatch):
             result = dict(funnel=Counter(), errors=[], trades_skipped=0, trades_opened=0,
                           skipped_reasons=[], trade_skips={})
             books = await pt._load_books(mode, clients, result)
+            if mode == "LIVE" and before_live:
+                before_live(broker)
             placed = await pt._place_trade(
                 mode, books, result, symbol=SYMBOL, timeframe="15M", direction="LONG",
                 pattern="Hammer", candle_time=day.now, stop=98, price=100, confidence=90,
                 size_multiplier=1, sector_config=SimpleNamespace(enabled=False),
                 live_config=config,
             )
+            if mode == observe_mode:
+                return broker, placed
             assert placed, (mode, result, world)
 
         [paper] = await paper_rows()
