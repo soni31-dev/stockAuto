@@ -76,7 +76,7 @@ Routes mount under `/api/v1`; `/health` and `/ws` are at root level.
 
 So when tracing "what happens on a scan," start at `_execute_paper_scan` in the route module, not in `core/`.
 
-Daily schedule (IST): 9:10 stock selection → 9:15 WS subscribe → 9:15–9:45 ORB capture → regime check every 15 min → full scan on each candle close → continuous exit monitoring → 15:00 new-entry cutoff (hardcoded in `_execute_paper_scan`, independent of the configurable time filter) → 15:20 auto square-off → 19:00 FII/DII scrape.
+Daily schedule (IST): 9:10 stock selection → 9:15 WS subscribe → regime check every 15 min → full scan on each candle close → continuous exit monitoring → 15:00 new-entry cutoff (hardcoded in `_execute_paper_scan`, independent of the configurable time filter) → 15:20 auto square-off → 19:00 FII/DII scrape.
 
 Per-candidate path: pattern detection → regime filter → 6-dimension scoring → `plan_trade` (size + after-charges filter, per account) → (live only) preflight → order.
 
@@ -123,6 +123,16 @@ React 19 + TypeScript + Vite + Tailwind v4 + shadcn/Base UI. `@/` aliases `front
 - **Non-fatal degradation at startup.** Startup sub-steps catch and log rather than aborting boot — keep that pattern; a broken scraper must not prevent the API from serving.
 - **Core engines are pure-ish.** Files in `core/` take config/data in and return frozen dataclasses; DB and broker I/O lives in `services/` and route modules. Follow this when adding engines — it's what makes them unit-testable without a DB.
 - **Rate limiting:** 100 req/min per IP (`api/middleware/rate_limit.py`). CORS restricted to `localhost:3000`.
+
+## Engineering rules (root fixes only)
+
+- For every bug or review finding, first identify the design choice that made it possible, and change that, not the symptom. State the root cause in the commit message.
+- Prefer removing a feature or code path over adding guards around it.
+- FYERS is the source of truth for orders, positions and stops. The app verifies and alerts; it does not maintain its own competing version of broker state.
+- Each safety rule lives in exactly one function that all paths must go through, backed by a DB constraint where possible.
+- No timing workarounds (wait N cycles, retry until consistent) as fixes.
+- Verify real broker behaviour with a live test before designing around an assumption.
+- Reviews must also answer: is there a simpler design that makes this class of bug impossible?
 
 ## Deployment
 
