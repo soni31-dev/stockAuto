@@ -2210,11 +2210,9 @@ async def send(
 
     if purpose == ENTRY:
         # New positions only: stop-losses and closes protect what is open.
-        if test_order and int(payload["qty"]) != 1:
-            why = "a test order is for one share only"
-        else:
-            why = (await new_orders_blocked(account_id, dashboard_switch=not test_order)
-                   or await _exposure(client, account_id, symbol))
+        why = ("a test order is for one share only"
+               if test_order and int(payload["qty"]) != 1
+               else await _exposure(client, account_id, symbol))
         if why:
             await withdraw(tag)
             return await refuse(why)
@@ -2260,6 +2258,21 @@ async def send(
             _ensure_journal()
             await store.record(tag, account_id, symbol, purpose,
                                {**payload, "orderTag": tag}, parent, request)
+        except Exception as exc:
+            await withdraw(tag)
+            return await refuse(f"the database could not save it first ({exc}). Stop-losses "
+                                f"at the broker stay in place")
+
+    # The entry switches are read here, after the slow steps, so that one turned off
+    # while the order was being prepared still stops it.
+    if purpose == ENTRY:
+        why = await new_orders_blocked(account_id, dashboard_switch=not test_order)
+        if why:
+            await withdraw(tag)
+            return await refuse(why)
+
+    if not prepared:
+        try:
             await store.attempted(tag)
         except Exception as exc:
             await withdraw(tag)

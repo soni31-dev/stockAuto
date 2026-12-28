@@ -2173,6 +2173,10 @@ async def _place_paper(
     ):
         skip("duplicate", "duplicate signal")
         return False
+    from backend.core.kill_switch import entries_stopped
+    if await entries_stopped(book.account_id):   # the insert is paper's dispatch
+        skip("killed", "the KILL SWITCH is on")
+        return False
     async with get_async_session() as session:
         session.add(_new_paper_position(
             book.account_id, book.settings, plan, symbol, timeframe, direction, pattern,

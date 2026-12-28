@@ -17,6 +17,7 @@ from backend.core.kill_switch import (
     audit_kill_switch_event,
     get_kill_switch_manager,
     notify_kill_switch_event,
+    require_saved,
     save_switch,
 )
 from backend.models.account import Account
@@ -369,7 +370,7 @@ async def kill_account_trading(
 
     ks_manager = get_kill_switch_manager()
     ks_result = ks_manager.stop_account(str(account.id))
-    await save_switch(ks_result)
+    saved = await save_switch(ks_result)
     await audit_kill_switch_event(ks_result)
     await notify_kill_switch_event(ks_result)
     # What the kill does not touch and the app does not manage: say so now.
@@ -377,6 +378,7 @@ async def kill_account_trading(
     from backend.services.order_recovery import report_outside
     await report_outside(get_account_auth_manager()._managers.get(str(account.id)),
                          str(account.id))
+    require_saved(saved)
     return _ks_result_to_dict(ks_result)
 
 
@@ -394,9 +396,10 @@ async def resume_account_trading(
 
     ks_manager = get_kill_switch_manager()
     ks_result = ks_manager.resume_account(str(account.id))
-    await save_switch(ks_result)
+    saved = await save_switch(ks_result)
     await audit_kill_switch_event(ks_result)
     await notify_kill_switch_event(ks_result)
+    require_saved(saved)
     return _ks_result_to_dict(ks_result)
 
 

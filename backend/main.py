@@ -112,86 +112,83 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("Symbol hold check failed (non-fatal): %s", e)
 
-        # Initialize trading orchestrator
-        try:
-            import asyncio as _asyncio
-            from backend.core.trading_orchestrator import TradingOrchestrator
-            from backend.core.risk_manager import RiskManager
+        # Initialize trading orchestrator. Not caught: see below.
+        import asyncio as _asyncio
+        from backend.core.trading_orchestrator import TradingOrchestrator
+        from backend.core.risk_manager import RiskManager
 
-            from backend.core.kill_switch import get_kill_switch_manager, load_switches
-            kill_switch = get_kill_switch_manager()
-            risk_manager = RiskManager()
+        from backend.core.kill_switch import get_kill_switch_manager, load_switches
+        kill_switch = get_kill_switch_manager()
+        risk_manager = RiskManager()
 
-            await load_switches()
+        await load_switches()
 
-            orchestrator = TradingOrchestrator(
-                kill_switch=kill_switch,
-                risk_manager=risk_manager,
-            )
-            orchestrator.set_active_accounts(accounts)
+        orchestrator = TradingOrchestrator(
+            kill_switch=kill_switch,
+            risk_manager=risk_manager,
+        )
+        orchestrator.set_active_accounts(accounts)
 
-            # Wire the live scan to the paper trading scan function
-            from backend.api.routes.paper_trading import _execute_paper_scan
-            orchestrator.set_run_live_scan(_execute_paper_scan)
+        # Wire the live scan to the paper trading scan function
+        from backend.api.routes.paper_trading import _execute_paper_scan
+        orchestrator.set_run_live_scan(_execute_paper_scan)
 
-            # Wire auto square-off, stock selection, regime check, FII/DII scraper
-            from backend.api.routes.paper_trading import (
-                _execute_auto_squareoff,
-                _execute_stock_selection,
-                _execute_regime_check,
-                _execute_fii_dii_scrape,
-            )
-            orchestrator.set_auto_square_off(_execute_auto_squareoff)
-            orchestrator.set_run_stock_selection(_execute_stock_selection)
-            orchestrator.set_run_regime_check(_execute_regime_check)
-            orchestrator.set_run_fii_dii(_execute_fii_dii_scrape)
-            from backend.services.orders import rotate_journal
-            orchestrator.set_rotate_journal(rotate_journal)
+        # Wire auto square-off, stock selection, regime check, FII/DII scraper
+        from backend.api.routes.paper_trading import (
+            _execute_auto_squareoff,
+            _execute_stock_selection,
+            _execute_regime_check,
+            _execute_fii_dii_scrape,
+        )
+        orchestrator.set_auto_square_off(_execute_auto_squareoff)
+        orchestrator.set_run_stock_selection(_execute_stock_selection)
+        orchestrator.set_run_regime_check(_execute_regime_check)
+        orchestrator.set_run_fii_dii(_execute_fii_dii_scrape)
+        from backend.services.orders import rotate_journal
+        orchestrator.set_rotate_journal(rotate_journal)
 
-            from backend.services.loss_limit import check_loss_limits
-            orchestrator.set_run_loss_monitor(check_loss_limits)
+        from backend.services.loss_limit import check_loss_limits
+        orchestrator.set_run_loss_monitor(check_loss_limits)
 
-            # Tick sizes: now (in the background) and every morning
-            from backend.services.symbol_master import load_symbol_master
-            orchestrator.set_run_symbol_master(load_symbol_master)
-            app.state.symbol_master_task = _asyncio.create_task(load_symbol_master())
+        # Tick sizes: now (in the background) and every morning
+        from backend.services.symbol_master import load_symbol_master
+        orchestrator.set_run_symbol_master(load_symbol_master)
+        app.state.symbol_master_task = _asyncio.create_task(load_symbol_master())
 
-            # Wire daily re-authentication
-            async def _daily_reauth():
-                """Re-authenticate all active accounts via TOTP."""
-                from sqlalchemy import select as _sel
-                from backend.models.account import Account
-                _mgr = get_account_auth_manager()
-                _db = get_async_session()
-                async with _db as _session:
-                    _result = await _session.execute(
-                        _sel(Account).where(Account.is_active == True)
-                    )
-                    _accounts = _result.scalars().all()
-                _ok = 0
-                for _acct in _accounts:
-                    try:
-                        _db2 = get_async_session()
-                        async with _db2 as _s2:
-                            _auth = await _mgr.authenticate_account(str(_acct.id), _s2)
-                            if _auth.success:
-                                _ok += 1
-                    except Exception as _e:
-                        logger.warning("Daily reauth failed for %s: %s", _acct.account_name, _e)
-                logger.info("Daily reauth: %d/%d accounts connected", _ok, len(_accounts))
+        # Wire daily re-authentication
+        async def _daily_reauth():
+            """Re-authenticate all active accounts via TOTP."""
+            from sqlalchemy import select as _sel
+            from backend.models.account import Account
+            _mgr = get_account_auth_manager()
+            _db = get_async_session()
+            async with _db as _session:
+                _result = await _session.execute(
+                    _sel(Account).where(Account.is_active == True)
+                )
+                _accounts = _result.scalars().all()
+            _ok = 0
+            for _acct in _accounts:
+                try:
+                    _db2 = get_async_session()
+                    async with _db2 as _s2:
+                        _auth = await _mgr.authenticate_account(str(_acct.id), _s2)
+                        if _auth.success:
+                            _ok += 1
+                except Exception as _e:
+                    logger.warning("Daily reauth failed for %s: %s", _acct.account_name, _e)
+            logger.info("Daily reauth: %d/%d accounts connected", _ok, len(_accounts))
 
-            orchestrator.set_run_daily_auth(_daily_reauth)
+        orchestrator.set_run_daily_auth(_daily_reauth)
 
-            # The scheduler always runs: the kill switches block new entries only,
-            # and what is open still needs its exits, loss limit and square-off.
-            orchestrator.start_scheduler()
-            _asyncio.create_task(orchestrator.start_exit_monitoring())
-            logger.info("Trading orchestrator started with exit monitoring (live scan every 5min)")
+        # The scheduler always runs: the kill switches block new entries only,
+        # and what is open still needs its exits, loss limit and square-off.
+        orchestrator.start_scheduler()
+        _asyncio.create_task(orchestrator.start_exit_monitoring())
+        logger.info("Trading orchestrator started with exit monitoring (live scan every 5min)")
 
-            app.state.orchestrator = orchestrator
-            app.state.kill_switch = kill_switch
-        except Exception as e:
-            logger.warning("Trading orchestrator startup failed: %s", e)
+        app.state.orchestrator = orchestrator
+        app.state.kill_switch = kill_switch
 
         # Say so whenever the service (re)starts: it may have been mid-order.
         try:
@@ -214,8 +211,13 @@ async def lifespan(app: FastAPI):
         logger.info("Startup auto-connect: skipping (another worker handling it)")
         from backend.core.kill_switch import load_switches
         await load_switches()
-    except Exception as e:
-        logger.warning("Startup auto-connect failed: %s", e)
+    except Exception:
+        # The accounts or the scheduler could not be started, so nothing is protecting
+        # open positions. Give up the lock and exit: the service is restarted.
+        logger.critical("Startup failed, exiting to be restarted", exc_info=True)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        raise
 
     yield
     logger.info("stock_Automation API shutting down")

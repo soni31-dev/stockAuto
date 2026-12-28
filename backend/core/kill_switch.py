@@ -11,6 +11,7 @@ import logging
 import threading
 from dataclasses import dataclass
 
+from fastapi import HTTPException
 from sqlalchemy import text
 
 from backend.database import get_async_session
@@ -154,10 +155,11 @@ _WRITE = text(
     "ON CONFLICT (parameter_name) DO UPDATE SET parameter_value = EXCLUDED.parameter_value")
 
 
-async def save_switch(result: KillSwitchResult) -> None:
+async def save_switch(result: KillSwitchResult) -> bool:
     """Write ONE change to system_config: a worker never writes back its whole memory.
 
-    A failed write alerts and leaves the switch as set here.
+    False if it was not saved: it alerts, leaves the switch as set here, and the
+    caller must report a failure.
     """
     stop = result.action == "stop"
     try:
@@ -175,11 +177,22 @@ async def save_switch(result: KillSwitchResult) -> None:
                     _WRITE, {"k": ACCOUNTS_KEY, "v": json.dumps(sorted(ids)), "t": "json"})
             await session.commit()
         get_kill_switch_manager().saved(result.account_id)
+        return True
     except Exception as exc:
         await send_critical_alert(
             "kill-switch-not-saved",
             f"KILL SWITCH {result.action} ({result.account_id}) could NOT be saved: {exc}. "
             f"It does not reach other workers or survive a restart. Press it again.")
+        return False
+
+
+def require_saved(saved: bool) -> None:
+    """A switch that wasn't saved is never acknowledged to whoever pressed it."""
+    if not saved:
+        raise HTTPException(
+            status_code=503,
+            detail="The switch could not be saved, so other processes and a restart "
+                   "won't see it. Press it again.")
 
 
 async def refresh_switches(session) -> None:

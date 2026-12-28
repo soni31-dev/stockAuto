@@ -323,8 +323,8 @@ def test_send_keeps_its_guards():
               if isinstance(n, ast.AsyncFunctionDef) and n.name == "send"]
     body = ast.get_source_segment(source, send)
     order = [body.index(s) for s in (
-        "new_orders_blocked(",          # ALLOW_LIVE_TRADING + kill switch, for entries
         "store.record(",                # saved first (one-active-close index on CLOSE)
+        "new_orders_blocked(",          # ALLOW_LIVE_TRADING + switches, read last
         "store.attempted(",             # CREATED -> SENDING, never twice
         "_journal(tag)",                # journaled, fsynced
         "client.place_order(",          # only then

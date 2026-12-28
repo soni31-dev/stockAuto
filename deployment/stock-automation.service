@@ -22,8 +22,8 @@ ExecReload=/bin/kill -HUP $MAINPID
 # Auto-restart on crash (watchdog)
 Restart=always
 RestartSec=5
-StartLimitBurst=5
-StartLimitIntervalSec=60
+# Never give up: a service that stays down leaves open positions unwatched.
+StartLimitIntervalSec=0
 
 # Note: WatchdogSec removed — uvicorn does not support sd_notify
 
