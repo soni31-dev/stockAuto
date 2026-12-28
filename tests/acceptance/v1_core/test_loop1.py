@@ -1,12 +1,12 @@
 """Loop 1 additions to lock 3. Exercise the admin boundary and exact historical fills."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from backend.api.routes import paper_trading as pt
 from backend.database import get_async_session
-from backend.services.account_auth_manager import get_account_auth_manager
 from backend.services.trading_account import save_settings
 from tests.acceptance.v1_core.test_admin_order import _off
 from tests.acceptance.v1_core.test_backtest import PROFILE
@@ -21,29 +21,35 @@ from tests.test_order_safety import SYMBOL
 pytestmark = pytest.mark.database
 
 
+@pytest.fixture
+def admin_broker(live_enabled, monkeypatch):
+    """Give the HTTP route its own flat account, independent of other API tests."""
+    broker = FakeBroker()
+    broker.cancel_order = Mock(wraps=broker.cancel_order)
+    auth = SimpleNamespace(_managers={ACCOUNT_ID: client_for(broker)})
+    monkeypatch.setattr("backend.api.routes.orders.get_account_auth_manager", lambda: auth)
+    return broker
+
+
 @pytest.mark.parametrize("live", [False, True], ids=["off", "on"])
 @pytest.mark.parametrize("phrase", [None, "", "BUY 2 SIM", "BUY 1 OTHER"],
                          ids=["missing", "empty", "wrong_size", "wrong_symbol"])
-async def test_exact_confirmation_required(live_enabled, live, phrase):
+async def test_exact_confirmation_required(admin_broker, live, phrase):
     """Reject a missing or mismatched typed BUY 1 SIM before any broker action or enqueue."""
     if not live:
         await _off()
-    broker = FakeBroker()
-    broker.cancel_order = Mock(wraps=broker.cancel_order)
-    get_account_auth_manager()._managers[ACCOUNT_ID] = client_for(broker)
     body = dict(account_id=ACCOUNT_ID, symbol=SYMBOL)
     if phrase is not None:
         body["confirm"] = phrase
     response = await post("/orders/live-test", body)
     assert response.status_code in (400, 422), response.text
-    assert not broker.sent and not broker.modified
-    broker.cancel_order.assert_not_called()
+    assert not admin_broker.sent and not admin_broker.modified
+    admin_broker.cancel_order.assert_not_called()
 
 
-async def test_admin_order_size_is_fixed(live_enabled):
+async def test_admin_order_size_is_fixed(admin_broker):
     """A caller cannot turn the admin operation into a larger trade by adding size fields."""
-    broker = FakeBroker()
-    get_account_auth_manager()._managers[ACCOUNT_ID] = client_for(broker)
+    broker = admin_broker
     body = dict(account_id=ACCOUNT_ID, symbol=SYMBOL, confirm="BUY 1 SIM", qty=20, quantity=20)
     response = await post("/orders/live-test", body)
     assert response.status_code in (200, 202, 400, 422), response.text
