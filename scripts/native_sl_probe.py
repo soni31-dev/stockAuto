@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Supervised probe of FYERS' native stop-loss on an INTRADAY entry.
+"""Supervised probe of FYERS' native stop-loss ("Smart SL") on an INTRADAY entry.
 
 STANDALONE. Not part of the app and never imported by it. It places REAL orders,
 outside the app's order path, order journal and safety checks: run it by hand,
@@ -8,17 +8,16 @@ watching FYERS, and only for this experiment.
 On the server (it reads the deployed app's config and account, nothing else):
 
     /opt/stock_automation/venv/bin/python native_sl_probe.py \\
-        --account NAME --symbol NSE:IDEA-EQ --stop-loss 0.50 --tick 0.01 \\
-        [--take-profit 1.00] [--exit-with market|position]
+        --account NAME --symbol NSE:SUZLON-EQ --stop-loss 1.24 --tick 0.01
 
---stop-loss / --take-profit are sent to FYERS unchanged. FYERS' order placement
-guide says they are points away from the price; its order page calls them a
-price. The books after the entry show which it is.
+--stop-loss is a rupee distance from the fill (seen on 28 Dec 2026). The Smart
+SL does not appear as a row in the API's order book, so at several points you
+are asked what the FYERS app shows. DON'T cancel or edit anything in the app.
 
 Buys ONE share (hard-coded), then waits for you to type each step's name:
-entry, books, modify, modify-position (optional), reconnect, exit, recheck, cancel.
-It ends by saying which of the six native stop-loss questions the run answered.
-Every request and raw response goes to a log directory, tokens redacted.
+entry, verify, modify, reconnect, exit, recheck, cancel. See
+docs/NATIVE_STOPLOSS_PLAN.md. Every request and raw response goes to a log
+directory, tokens redacted.
 """
 
 import argparse
@@ -32,11 +31,10 @@ from pathlib import Path
 
 QTY = 1  # the one-share limit: there is no option for it
 IST = timezone(timedelta(hours=5, minutes=30))
-BUY, SELL = 1, -1
+BUY = 1
 MARKET = 2
-CANCELLED, FILLED, REJECTED = 1, 2, 5
-ENDED = (CANCELLED, FILLED, REJECTED)  # anything else may still be working
-SDK_NO_ANSWER = (None, "Bad request", "invalid input please check your input")
+ENDED = (1, 2, 5)  # cancelled, filled, rejected; anything else may still be working
+TAG = "PROBE"      # never "SA...": the live app takes those for its own orders
 POSITIONS_URL = "https://api-t1.fyers.in/api/v3/positions"
 SECRET_KEYS = ("token", "secret", "password", "totp", "authorization", "auth_code", "pin")
 
@@ -77,26 +75,36 @@ QUESTIONS = {
     5: "Can the stop be identified, modified and verified after reconnecting?",
     6: "What happens on a gap through the stop?",
 }
+CANT = {
+    2: "Can't be tested with 1 share: it cannot fill partially.",
+    3: "Can't be tested with 1 share: there is no partial exit.",
+    6: "Can't be tested on purpose: it needs a real gap.",
+}
 
 
 class Probe:
     def __init__(self, client, patch_position, log: Log, args, ask=input, pause=time.sleep,
-                 login=None):
-        self.login = login  # a fresh (client, patch_position), for the reconnect step
-        self.answers: dict[int, str] = {}
+                 login=None, tag=None):
         self.client = client
         self.patch_position = patch_position
         self.log = log
-        self.symbol = args.symbol
         self.args = args
+        self.symbol = args.symbol
+        self.position_id = f"{args.symbol}-INTRADAY"
         self.ask = ask
         self.pause = pause
-        self.seen: set[str] = set()   # order ids that existed before the entry
+        self.login = login  # a fresh (client, patch_position), for the reconnect step
+        self.tag = tag or TAG + datetime.now(IST).strftime("%H%M%S")
+        self.answers: dict[int, str] = {}
+        self.findings: dict[str, str] = {}
+        self.entry_sent = False
         self.entry_id = None
-        self.leg_id = None
-        self.leg_seen = False
-        self.filled_without_leg = False
+        self.fill = 0.0
+        self.distance = args.stop_loss  # what this run last set the stopLoss to
+        self.pending_before_exit = False
         self.exit_sent = False
+        self.after_exit = None   # "pending" / "gone", as the FYERS app showed it
+        self.cancel_tried = False
 
     # ---- reads -------------------------------------------------------------
 
@@ -110,9 +118,12 @@ class Probe:
             response = {"s": "no-answer", "message": f"{type(exc).__name__}: {exc}"}
         self.log.write("response", call=name, data=response)
         if show:
-            print(f"\n--- {name} (raw) ---")
-            print(json.dumps(self.log.redact(response), indent=2, default=repr))
+            self.show(name, response)
         return response
+
+    def show(self, name, response):
+        print(f"\n--- {name} (raw) ---")
+        print(json.dumps(self.log.redact(response), indent=2, default=repr))
 
     def rows(self, name: str, key: str, show=False):
         """The symbol's rows, or None if FYERS didn't answer properly."""
@@ -124,242 +135,237 @@ class Probe:
     def orders(self, show=False):
         return self.rows("orderbook", "orderBook", show)
 
-    def net_qty(self, show=False):
+    def position(self, show=False):
+        """(net quantity, the INTRADAY row's stopLoss), or (None, None) if unreadable."""
         rows = self.rows("positions", "netPositions", show)
         if rows is None:
-            return None
-        return sum(int(r.get("netQty") or 0) for r in rows)
+            return None, None
+        net = sum(int(r.get("netQty") or 0) for r in rows)
+        row = next((r for r in rows if r.get("productType") == "INTRADAY"), {})
+        return net, float(row.get("stopLoss") or 0)
 
-    def working(self, orders):
-        return [o for o in orders if o.get("status") not in ENDED]
+    def tagged(self, row) -> bool:
+        return str(row.get("orderTag") or "").split(":", 1)[-1] == self.tag
 
     def books(self):
-        """Order book, trade book and positions, raw; then this symbol's summary."""
         self.orders(show=True)
         self.call("tradebook", show=True)
-        net = self.net_qty(show=True)
-        orders = self.orders()
-        print(f"\n=== {self.symbol}: net quantity {net if net is not None else 'UNREADABLE'} ===")
-        if orders is None:
-            print("Order book UNREADABLE. Look in FYERS.")
-            return
-        for o in orders:
-            if str(o.get("id")) in self.seen:
-                continue
-            print("  id={id} side={side} type={type} status={status} qty={qty} "
-                  "filled={filledQty} stopPrice={stopPrice} limitPrice={limitPrice} "
-                  "parentId={parentId}".format_map({k: o.get(k) for k in (
-                      "id", "side", "type", "status", "qty", "filledQty", "stopPrice",
-                      "limitPrice", "parentId")}))
-        self.find_leg(orders)
+        self.position(show=True)
 
-    def find_leg(self, orders):
-        legs = [o for o in self.working(orders)
-                if str(o.get("id")) not in self.seen and str(o.get("id")) != self.entry_id
-                and o.get("side") == SELL and float(o.get("stopPrice") or 0) > 0]
-        self.leg_id = str(legs[0]["id"]) if len(legs) == 1 else None
-        if self.leg_id:
-            self.leg_seen = True
-            parent = legs[0].get("parentId")
-            link = "matches the entry" if str(parent) == self.entry_id else "NOT the entry id"
-            print(f"Stop leg: {self.leg_id} (parentId {parent}: {link})")
-            self.answer_units(orders, legs[0])
-        else:
-            if not legs and any(str(o.get("id")) == self.entry_id and o.get("status") == FILLED
-                                for o in orders):
-                self.filled_without_leg = True
-            print(f"Stop leg: {len(legs)} working sell stops found in the order book; none chosen.")
+    def app_shows_pending(self):
+        while True:
+            typed = self.ask("Look in the FYERS app. Is a Smart SL for this symbol still "
+                             "pending? Type pending or gone: ").strip().lower()
+            self.log.write("app shows", smart_sl=typed)
+            if typed in ("pending", "gone"):
+                return typed == "pending"
 
-    def answer_units(self, orders, leg):
-        """Question 1, from the stop as FYERS first showed it (before any change)."""
-        if 1 in self.answers:
-            return
-        entry = next((o for o in orders if str(o.get("id")) == self.entry_id), {})
-        fill = float(entry.get("tradedPrice") or 0)
-        trigger, sent = float(leg.get("stopPrice") or 0), self.args.stop_loss
-        near = 2 * self.args.tick + 1e-9
-        if fill and abs((fill - trigger) - sent) <= near:
-            units = "POINTS from the fill price"
-        elif abs(trigger - sent) <= near:
-            units = "an absolute PRICE"
-        else:
-            units = "UNCLEAR: compare these by hand"
-        self.answers[1] = (f"Honoured. Sent {sent}, entry filled at {fill or 'unknown'}, stop "
-                           f"trigger {trigger}: {units}. Leg type {leg.get('type')}, "
-                           f"limitPrice {leg.get('limitPrice')}.")
+    def app_price(self):
+        """The Smart SL's price as the FYERS app shows it, or None for none."""
+        while True:
+            typed = self.ask("Look in the FYERS app. Type the pending Smart SL's price, "
+                             "or none: ").strip().lower()
+            self.log.write("app shows", smart_sl_price=typed)
+            if typed == "none":
+                return None
+            try:
+                return float(typed)
+            except ValueError:
+                pass
 
     # ---- steps -------------------------------------------------------------
 
     def preflight(self) -> bool:
-        orders, net = self.orders(), self.net_qty()
+        orders, (net, _) = self.orders(), self.position()
         holdings = self.rows("holdings", "holdings")
         if orders is None or net is None or holdings is None:
             print("Refused: FYERS' order book, positions and holdings must all be readable.")
             return False
-        if net != 0 or self.working(orders) or any(int(h.get("quantity") or 0) for h in holdings):
+        if (net != 0 or any(o.get("status") not in ENDED for o in orders)
+                or any(int(h.get("quantity") or 0) for h in holdings)):
             print(f"Refused: {self.symbol} already has a position, holding or working order. "
                   "Pick a symbol the account and the app are not using.")
             return False
-        self.seen = {str(o.get("id")) for o in orders}
         return True
-
-    def order(self, side: int, **extra):
-        payload = {
-            "symbol": self.symbol, "qty": QTY, "type": MARKET, "side": side,
-            "productType": "INTRADAY", "limitPrice": 0, "stopPrice": 0,
-            "validity": "DAY", "disclosedQty": 0, "offlineOrder": False,
-            "stopLoss": 0, "takeProfit": 0, **extra,
-        }
-        assert payload["qty"] == 1, "one share only"
-        return self.call("place_order", payload, show=True)
 
     def entry(self):
-        if not self.preflight():
+        if not self.preflight() or self.app_shows_pending():
+            print("Nothing sent.")
             return False
-        response = self.order(BUY, stopLoss=self.args.stop_loss,
-                              takeProfit=self.args.take_profit)
-        if response.get("s") != "ok":
-            print("\nThe entry was not accepted. If the message is not a clear rejection it "
-                  "may still have gone: check FYERS. Nothing is retried.")
+        payload = {
+            "symbol": self.symbol, "qty": QTY, "type": MARKET, "side": BUY,
+            "productType": "INTRADAY", "limitPrice": 0, "stopPrice": 0,
+            "validity": "DAY", "disclosedQty": 0, "offlineOrder": False,
+            "stopLoss": self.args.stop_loss, "takeProfit": 0, "orderTag": self.tag,
+        }
+        assert payload["qty"] == 1, "one share only"
+        self.entry_sent = True
+        response = self.call("place_order", payload, show=True)
         self.entry_id = str(response.get("id")) if response.get("id") else None
-        # The SDK's own "Bad request" means no real answer: that proves nothing.
-        if (response.get("s") == "error" and not self.entry_id
-                and response.get("message") not in SDK_NO_ANSWER):
-            self.answers[1] = f"The entry with stopLoss was rejected: {response.get('message')}"
+        if response.get("s") != "ok":
+            print("\nThe entry was not accepted. It may still have gone: check FYERS. "
+                  "Nothing is retried.")
         return True
 
-    def modify(self):
-        self.raise_stop()
+    def verify(self):
+        """Tag and stop as the books show them, then as the app shows them."""
+        orders = self.orders(show=True)
+        trades = self.rows("tradebook", "tradeBook", show=True)
+        net, stop = self.position(show=True)
+        if orders is None or trades is None or net is None:
+            print("A book is unreadable: type verify to try again.")
+            return
+        entry = next((o for o in orders if str(o.get("id")) == self.entry_id or self.tagged(o)), {})
+        if entry:
+            self.entry_id = str(entry.get("id"))
+        self.fill = float(entry.get("tradedPrice") or 0)
+        mine = [t for t in trades if str(t.get("orderNumber")) == self.entry_id]
+        self.findings["Order tag"] = (
+            f"sent {self.tag}; order book shows {entry.get('orderTag')} "
+            f"({'matches' if self.tagged(entry) else 'NOT ours'}); trade book shows "
+            f"{[t.get('orderTag') for t in mine]} "
+            f"({'matches' if mine and all(map(self.tagged, mine)) else 'NOT confirmed'})")
+        print(f"Order tag: {self.findings['Order tag']}")
+        print(f"Net {net}, fill {self.fill}, positions stopLoss {stop}, "
+              f"entry stopLoss {entry.get('stopLoss')}")
+        shown = self.app_price()
+        expected = round(self.fill - self.args.stop_loss, 2)
+        self.pending_before_exit = shown is not None
+        self.answers[1] = (
+            f"Sent stopLoss {self.args.stop_loss}, filled at {self.fill}; positions shows "
+            f"{stop}; the app shows {shown if shown is not None else 'no Smart SL'} "
+            f"(a distance from the fill would be {expected}).")
 
-    def raise_stop(self):
-        """Raise the stop leg's trigger one tick, then look for it in the order
-        book. True: verified. False: sent, not seen. None: nothing sent."""
-        orders = self.orders()
-        if orders is None:
-            print("Order book unreadable: nothing sent.")
+    def move_stop(self):
+        """Bring the stop one tick closer through the position endpoint, and check it.
+        A line saying what happened, or None if nothing was sent."""
+        net, stop = self.position()
+        if net != QTY or stop is None or abs(stop - self.distance) > self.args.tick / 2:
+            print(f"Nothing sent: FYERS shows net {net}, stopLoss {stop}; this run expects "
+                  f"{QTY} and {self.distance}.")
             return None
-        self.find_leg(orders)
-        if not self.leg_id:
-            typed = self.ask("Type the stop leg's order id (empty to send nothing): ").strip()
-            self.leg_id = typed or None
-        leg = next((o for o in self.working(orders)
-                    if str(o.get("id")) == self.leg_id and str(o.get("id")) not in self.seen), None)
-        if leg is None:
-            print("No working stop leg of this run: nothing sent.")
-            return None
-        tick, leg_id = self.args.tick, self.leg_id
-        target = round(float(leg["stopPrice"]) + tick, 2)
-        payload = {"id": leg_id, "type": leg.get("type"), "stopPrice": target}
-        if float(leg.get("limitPrice") or 0) > 0:
-            payload["limitPrice"] = round(float(leg["limitPrice"]) + tick, 2)
-        self.call("modify_order", payload, show=True)
-        self.pause(2)
-        self.books()
-        now = next((o for o in self.working(self.orders() or []) if str(o.get("id")) == leg_id), None)
-        verified = now is not None and abs(float(now.get("stopPrice") or 0) - target) < tick / 2
-        print(f"Modify {'VERIFIED' if verified else 'NOT verified'}: wanted trigger {target}, "
-              f"order book shows {now.get('stopPrice') if now else 'no working leg'}.")
-        return verified
-
-    def reconnect(self):
-        """Question 5: a new login and client, and nothing remembered about the leg."""
-        if self.login is None:
-            print("No login available.")
-            return
-        before, self.leg_id = self.leg_id, None
-        try:
-            self.client, self.patch_position = self.login()
-        except Exception as exc:  # noqa: BLE001 - the old client stays; try again
-            self.log.write("reconnect failed", error=str(exc))
-            print(f"Login failed: {self.log.redact(str(exc))}\nType reconnect to try again "
-                  "(wait 30 s: a TOTP code works once).")
-            self.leg_id = before
-            return
-        self.log.write("reconnected", leg_before=before)
-        orders = self.orders()
-        if orders is None:
-            print("Order book unreadable after the new login. Type reconnect to try again.")
-            return
-        self.find_leg(orders)
-        found = self.leg_id
-        if not found:
-            self.answers[5] = "After a new login NO stop leg could be identified."
-        verified = self.raise_stop()
-        if found:
-            self.answers[5] = (
-                f"After a new login the leg was identified ({found}, "
-                f"{'same id' if found == before else f'id before: {before}'}); modify by one tick "
-                + {True: "was verified in the order book.", False: "was NOT verified.",
-                   None: "was not sent."}[verified])
-
-    def modify_position(self):
-        """FYERS' other way: change the stop through the position (points)."""
-        typed = self.ask("New stop-loss in points (empty to send nothing): ").strip()
-        if not typed:
-            return
-        body = {"positionId": f"{self.symbol}-INTRADAY", "stopLoss": float(typed), "legType": 1}
+        new = round(stop - self.args.tick, 2)
+        body = {"positionId": self.position_id, "stopLoss": new, "legType": 1}
         self.log.write("request", call="patch_positions", data=body)
         try:
             response = self.patch_position(body)
         except Exception as exc:  # noqa: BLE001
             response = {"s": "no-answer", "message": f"{type(exc).__name__}: {exc}"}
         self.log.write("response", call="patch_positions", data=response)
-        print(json.dumps(self.log.redact(response), indent=2, default=repr))
+        self.show("patch_positions", response)
         self.pause(2)
-        self.books()
+        net, after = self.position(show=True)
+        orders = self.orders(show=True) or []
+        entry = next((o for o in orders if str(o.get("id")) == self.entry_id), {})
+        accepted = after is not None and abs(after - new) < self.args.tick / 2
+        if accepted:
+            self.distance = new
+        shown = self.app_price()
+        self.pending_before_exit = shown is not None
+        line = (f"asked for stopLoss {new}: answer {response.get('s')} "
+                f"({response.get('message')}); positions shows {after}, entry order "
+                f"{entry.get('stopLoss')}; the app shows {shown} "
+                f"(fill - {new} = {round(self.fill - new, 2)}). "
+                + ("VERIFIED in positions." if accepted else "NOT verified in positions."))
+        print(line)
+        return line
+
+    def modify(self):
+        line = self.move_stop()
+        if line:
+            self.findings["Modify via positions"] = line
+
+    def reconnect(self):
+        """Question 5: a new login, find the order by its tag, move the stop again."""
+        if self.login is None:
+            print("No login available.")
+            return
+        try:
+            self.client, self.patch_position = self.login()
+        except Exception as exc:  # noqa: BLE001 - the old client stays; try again
+            self.log.write("reconnect failed", error=str(exc))
+            print(f"Login failed: {self.log.redact(str(exc))}\nType reconnect to try again "
+                  "(wait 30 s: a TOTP code works once).")
+            return
+        self.log.write("reconnected")
+        orders = self.orders(show=True)
+        if orders is None:
+            print("Order book unreadable after the new login. Type reconnect to try again.")
+            return
+        found = [str(o.get("id")) for o in orders if self.tagged(o)]
+        line = self.move_stop()
+        self.answers[5] = (
+            f"After a new login the tag found {found or 'NOTHING'} (entry {self.entry_id}); "
+            + (line or "the stop was not moved."))
 
     def exit(self):
-        net = self.net_qty()
+        net, _ = self.position()
         if net != QTY:
-            print(f"Nothing sent: FYERS shows net {net} for {self.symbol}, not {QTY}. "
-                  "Selling now could open a short. Type books to look.")
+            print(f"Nothing sent: FYERS shows net {net} for {self.symbol}, not {QTY}.")
             return
-        if self.args.exit_with == "position":
-            # Never without an id: empty data would exit EVERY position.
-            self.call("exit_positions", {"id": f"{self.symbol}-INTRADAY"}, show=True)
-        else:
-            self.order(SELL)
+        self.pending_before_exit = self.app_shows_pending()
+        print("Exiting through the API. Do NOT cancel the Smart SL in the app.")
+        # Never without an id: empty data would exit EVERY position.
+        response = self.call("exit_positions", {"id": self.position_id}, show=True)
         self.exit_sent = True
+        self.findings["Exit position"] = f"{response.get('s')} ({response.get('message')})"
 
     def recheck(self):
-        self.pause(3)
+        self.pause(5)
         self.books()
-        orders = self.orders()
-        left = None if orders is None else [
-            o for o in self.working(orders) if str(o.get("id")) not in self.seen]
-        self.answer_cancelled(left)
-        if left is None:
-            print("\nCould not read the order book. CHECK FYERS for a working order.")
-        elif left:
-            print(f"\n*** STILL WORKING after the exit: {[o.get('id') for o in left]}. "
-                  "If it triggers, it can open a short. Type cancel. ***")
-        else:
-            print("\nNo order of this run is still working.")
-
-    def answer_cancelled(self, left):
-        """Question 4: only after our exit, with the share confirmed gone."""
-        if not self.exit_sent or 4 in self.answers or left is None or self.net_qty() != 0:
-            return
-        how = "a market sell" if self.args.exit_with == "market" else "the exit-position call"
-        if self.leg_seen:
-            outcome = (f"NO: still working {[o.get('id') for o in left]}" if left
-                       else "Yes: no order of this run is still working")
-            self.answers[4] = (f"{outcome} after {how}. Races were NOT tested, "
-                               "nor the other exit method.")
+        orders, (net, stop) = self.orders(), self.position()
+        working = None if orders is None else [
+            o.get("id") for o in orders if o.get("status") not in ENDED]
+        pending = self.app_shows_pending()
+        self.after_exit = "pending" if pending else "gone"
+        print(f"API: net {net}, positions stopLoss {stop}, working order rows {working}. "
+              f"App: Smart SL {self.after_exit}.")
+        # Only our exit, with the stop seen pending before it and nothing cancelled since.
+        if self.exit_sent and self.pending_before_exit and net == 0 and not self.cancel_tried:
+            self.answers[4] = (
+                ("NO: the Smart SL was still pending" if pending else
+                 "Yes: the Smart SL was gone")
+                + " after the exit-position call, with no manual cancel. Races were NOT "
+                  "tested, nor a market-sell exit.")
+        if pending:
+            print("\n*** THE SMART SL IS STILL PENDING. If it triggers it can open a short. "
+                  "Type cancel. ***")
 
     def cancel(self):
-        """Cancel what this run left working, one order at a time."""
-        orders = self.orders()
-        if orders is None:
-            print("Order book unreadable: cancel it in FYERS.")
+        """Remove what this run left behind. Only our stop, position and orders."""
+        net, _ = self.position()
+        if net != 0:
+            print(f"Nothing sent: FYERS shows net {net}. Removing the stop now would leave "
+                  "the share unprotected: exit first.")
             return
-        for o in self.working(orders):
-            if str(o.get("id")) in self.seen:
-                continue
+        orders = self.orders() or []
+        ours = [o for o in orders if o.get("status") not in ENDED
+                and (str(o.get("id")) == self.entry_id or self.tagged(o))]
+        if not ours and self.after_exit == "gone":
+            print("Nothing to cancel: the last recheck saw no pending Smart SL.")
+            return
+        for o in ours:
             if self.ask(f"Type cancel to cancel order {o.get('id')}: ").strip() == "cancel":
+                self.cancel_tried = True
                 self.call("cancel_order", {"id": o.get("id")}, show=True)
-        self.pause(2)
-        self.books()
+        if self.ask("Type remove to remove the stopLoss through positions: ").strip() == "remove":
+            self.cancel_tried = True
+            body = {"positionId": self.position_id, "stopLoss": None}
+            self.log.write("request", call="patch_positions", data=body)
+            try:
+                response = self.patch_position(body)
+            except Exception as exc:  # noqa: BLE001
+                response = {"s": "no-answer", "message": f"{type(exc).__name__}: {exc}"}
+            self.log.write("response", call="patch_positions", data=response)
+            self.show("patch_positions", response)
+        # The Smart SL has the entry order's id, so a cancel by that id may reach it.
+        if self.entry_id and self.ask(
+                f"Type cancel-id to send cancel for {self.entry_id}: ").strip() == "cancel-id":
+            self.cancel_tried = True
+            self.call("cancel_order", {"id": self.entry_id}, show=True)
+        self.recheck()
+        if self.after_exit == "pending":
+            print("*** STILL PENDING: cancel it by hand in the FYERS app now. ***")
 
     # ---- the supervised loop -----------------------------------------------
 
@@ -382,52 +388,46 @@ class Probe:
 
     def run(self):
         print(f"{self.symbol}, {QTY} share, INTRADAY, REAL MONEY. "
-              f"stopLoss={self.args.stop_loss} takeProfit={self.args.take_profit}")
+              f"stopLoss={self.args.stop_loss} tag={self.tag}")
         if not self.preflight():
             return
         if not self.step("entry", "BUY 1 share at market with the native stop", self.entry):
             return
-        later = {"modify-position": self.modify_position, "reconnect": self.reconnect,
-                 "cancel": self.cancel}
-        (self.step("books", "show the books and find the stop leg", self.books)
-         and self.step("modify", "raise the stop trigger by one tick", self.modify, later)
-         and self.step("modify-position", "change the stop through the position",
-                       self.modify_position, later)
-         and self.step("reconnect", "log in afresh, find the stop again and raise it one tick",
+        later = {"verify": self.verify, "reconnect": self.reconnect, "cancel": self.cancel}
+        (self.step("verify", "check the tag and the stop", self.verify)
+         and self.step("modify", "move the stop one tick closer via positions",
+                       self.modify, later)
+         and self.step("reconnect", "log in afresh, find the order and move the stop again",
                        self.reconnect, later)
-         and self.step("exit", f"sell the share early ({self.args.exit_with})", self.exit, later)
-         and self.step("recheck", "see whether the stop was cancelled", self.recheck, later)
-         and self.step("cancel", "cancel anything still working", self.cancel,
+         and self.step("exit", "exit the position through the API", self.exit, later)
+         and self.step("recheck", "see whether the Smart SL was cancelled", self.recheck, later)
+         and self.step("cancel", "cancel anything still pending", self.cancel,
                        {"recheck": self.recheck}))
 
     def final_state(self):
-        net, orders = self.net_qty(), self.orders()
-        left = None if orders is None else [
-            o.get("id") for o in self.working(orders) if str(o.get("id")) not in self.seen]
-        print(f"\nAt exit: {self.symbol} net quantity {net}, working orders from this run {left}.")
-        if net != 0 or left != []:
-            print("*** NOT CONFIRMED FLAT AND CLEAN. Check FYERS and close it there. ***")
+        net, stop = self.position()
+        orders = self.orders()
+        working = None if orders is None else [
+            o.get("id") for o in orders if o.get("status") not in ENDED]
+        print(f"\nAt exit: {self.symbol} net quantity {net}, working order rows {working}, "
+              f"Smart SL after the exit: {self.after_exit or 'not checked'}.")
+        if net != 0 or working != [] or (self.entry_sent and self.after_exit != "gone"):
+            print("*** NOT CONFIRMED FLAT AND CLEAN. Check the FYERS app for a position AND "
+                  "a pending Smart SL, and close them there. ***")
         self.summary()
         print(f"Log: {self.log.path}")
 
     def summary(self):
-        cant = {2: "Can't be tested with 1 share: it cannot fill partially.",
-                3: "Can't be tested with 1 share: there is no partial exit.",
-                6: "Can't be tested on purpose: it needs a real gap. The leg type and "
-                   "limitPrice under question 1 are a clue only."}
-        if 1 not in self.answers and self.filled_without_leg and not self.leg_seen:
-            self.answers[1] = ("The entry filled but NO stop order appeared in the order book. "
-                               "Check the raw positions answer for stopLoss fields.")
         print("\n=== The six questions ===")
         for n, question in QUESTIONS.items():
             if n in self.answers:
                 verdict = f"ANSWERED: {self.answers[n]}"
-            elif n in cant:
-                verdict = f"NOT ANSWERED. {cant[n]}"
             else:
-                verdict = "NOT ANSWERED by this run. Check the log."
+                verdict = f"NOT ANSWERED. {CANT.get(n, 'Not by this run; check the log.')}"
             print(f"({n}) {question}\n    {verdict}")
-        self.log.write("summary", answers=self.answers)
+        for name, line in self.findings.items():
+            print(f"{name}: {line}")
+        self.log.write("summary", answers=self.answers, findings=self.findings)
 
 
 # ---- connecting (server only) ----------------------------------------------
@@ -508,19 +508,16 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--account", required=True, help="account name, as on the dashboard")
     p.add_argument("--symbol", required=True, help="e.g. NSE:IDEA-EQ")
-    p.add_argument("--stop-loss", type=float, required=True, help="sent to FYERS unchanged")
-    p.add_argument("--take-profit", type=float, default=0, help="optional, sent unchanged")
+    p.add_argument("--stop-loss", type=float, required=True,
+                   help="rupee distance from the fill")
     p.add_argument("--tick", type=float, required=True, help="the symbol's tick size")
-    p.add_argument("--exit-with", choices=("market", "position"), default="market",
-                   help="market: a plain market sell (what the app does); "
-                        "position: FYERS' exit-position call")
     p.add_argument("--app-dir", default="/opt/stock_automation")
     p.add_argument("--log-dir", default=str(Path.home() / "native_sl_probe"))
     args = p.parse_args(argv)
     if not (args.symbol.startswith("NSE:") and args.symbol.endswith("-EQ")):
         p.error("--symbol must be an NSE equity, like NSE:IDEA-EQ")
-    if args.stop_loss <= 0 or args.take_profit < 0 or args.tick <= 0:
-        p.error("--stop-loss and --tick must be positive")
+    if args.stop_loss <= args.tick or args.tick <= 0:
+        p.error("--tick must be positive and --stop-loss larger than it")
     return args
 
 
