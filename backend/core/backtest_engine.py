@@ -8,22 +8,26 @@ to the trading tables.
 Replayed as they are not: order-book depth (the candle proxy is used, as when
 there is none), the adaptive blocklist (built from today's statistics) and
 per-sector flow (no history). Settings, weights, filters and the event calendar
-are today's. The replay sees one price per candle, its open, and checks the loss
-limit after that price's exits and entries; live, the monitor runs every 20 s and
-on a sharp move may stop the day before the scan has filled its stops.
+are today's. At each candle's open: exits (a gap through the stop fills at the
+open), then entries, then the loss limit. Then the candle's whole range, for what
+is still held: a stop or target it traded through fills at that level. A candle
+doesn't say which came first, so the stop wins, also against the target on the
+rest after a half sale in the same candle. The loss limit is checked once per
+candle; live, the monitor runs every 20 s and may stop the day sooner.
 """
 
 import asyncio
 import logging
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.core.exit_decision import PARTIAL_1R, STOP_LOSS, target_reason
 from backend.core.trading_settings import PAPER, TradingSettings
 from backend.models.backtest_trade import BacktestTrade
 
@@ -167,6 +171,14 @@ class _Market:
         row = self.rows[symbol][i - 1]
         return float(row[1] if row[0] + 300 > self.now.timestamp() else row[4])
 
+    def bar(self, symbol: str) -> list | None:
+        """The whole candle that opened in the five minutes up to ``now``."""
+        now = self.now.timestamp()
+        i = bisect_right(self.stamps.get(symbol, []), now)
+        if not i or self.rows[symbol][i - 1][0] + 300 <= now:
+            return None
+        return self.rows[symbol][i - 1]
+
     def history(self, data: dict) -> dict:
         """What the scan and the trailing stop ask a FYERS client for."""
         if data["range_from"] == data["range_to"]:     # "today": the replayed day
@@ -252,13 +264,14 @@ class FrozenBacktestEngine:
                 await self._enter(market, rules)
             halt = self._check_loss_limit(market, day, halt)
             self._mark_equity(market)
+            market.now = bar + timedelta(seconds=299)
+            self._walk_range(market)
 
         market.now = datetime.combine(day, _SQUARE_OFF, IST)
         self._close_all(market, "AUTO_SQUAREOFF")
         self._mark_equity(market)
 
     def _with_regime(self, rules, now: datetime):
-        from dataclasses import replace
         regime = "NEUTRAL"
         for logged_at, name in self._saved.regimes:
             if logged_at > now:
@@ -275,7 +288,40 @@ class FrozenBacktestEngine:
                 market, position, price, stop=position.stop_loss,
                 risk=scan._paper_risk(position),
                 partial_done=(position.slippage_applied or 0) >= 0.5)
+            if decision.reason == STOP_LOSS:     # gapped through: the open, never better
+                decision = replace(decision, price=price)
             scan._apply_paper_exit(self, position, decision, outcome, market.now)
+
+    def _walk_range(self, market: _Market) -> None:
+        """Exits inside the candle, from the levels its range traded through."""
+        from backend.api.routes import paper_trading as scan
+        outcome = {"positions_closed": 0}
+
+        def take(position, level: float, *reasons: str) -> None:
+            decision = scan._exit_decision(
+                market, position, level, stop=position.stop_loss,
+                risk=scan._paper_risk(position),
+                partial_done=(position.slippage_applied or 0) >= 0.5)
+            if decision.reason in reasons:
+                scan._apply_paper_exit(self, position, decision, outcome, market.now)
+
+        for position in self._open():
+            row = market.bar(position.symbol)
+            if row is None:
+                continue
+            side = 1 if position.direction == "LONG" else -1
+            high, low = row[2], row[3]
+            worst, best = (low, high) if side > 0 else (high, low)
+            risk, target_r = scan._paper_risk(position), float(position.target_r)
+            take(position, worst, STOP_LOSS)
+            # Nearest first: half at 1R lies on the way to the target.
+            for r in sorted({min(1.0, target_r), target_r}):
+                level = round(position.entry_price + side * r * risk, 2)
+                if position.status != "OPEN" or side * (best - level) < 0:
+                    break
+                take(position, level, PARTIAL_1R, target_reason(target_r))
+                if position.status == "OPEN" and position.stop_loss == position.entry_price:
+                    take(position, worst, STOP_LOSS)   # the rest, at breakeven
 
     def _close_all(self, market: _Market, reason: str) -> None:
         from backend.api.routes import paper_trading as scan
