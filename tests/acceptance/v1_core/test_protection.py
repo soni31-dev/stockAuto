@@ -50,7 +50,9 @@ async def restart(world, db_connection, monkeypatch, tmp_path):
 
     def boot(app=None):
         monkeypatch.setattr(kill_switch, "_kill_switch_instance", None)
-        return main.lifespan(app or FastAPI())
+        # Exercise the job owner's lifespan after it is separated from HTTP.
+        boot_worker = getattr(main, "worker_lifespan", main.lifespan)
+        return boot_worker(app or FastAPI())
 
     active = await db_connection.fetchval("SELECT is_active FROM accounts WHERE id=$1", ACCOUNT_ID)
     await db_connection.execute("UPDATE accounts SET is_active=true WHERE id=$1", ACCOUNT_ID)
