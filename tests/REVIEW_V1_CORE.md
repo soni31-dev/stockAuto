@@ -1,16 +1,16 @@
 # V1 core design review
 
-**Verdict — BLOCK MERGE.** Reviewed `redesign/v1-core` through `412655fd` against `target-v1-core-locked-2` at `3a70d24b`. The first check found the acceptance tree identical. All 61 locked cases pass. The strongest counterexample needs no outage. A qualifying buy offset a manual short, and the emergency sell left the account flat. The user should still have been short seven shares.
+**Verdict — BLOCK MERGE.** Reviewed `redesign/v1-core` through `8136aa18` against `target-v1-core-locked-2` at `3a70d24b`. The first check found the acceptance tree identical. All 61 lock-2 cases pass. The [extended target and named results](https://github.com/soni31-dev/stockAuto/blob/55693fdc2fc8bbefbd93bdd10a3aa5acfda96e1a/docs/TARGET_V1_CORE.md) reproduce 59 failures in 84 additional cases. The strongest counterexample needs no outage. A qualifying buy offset a manual short, and the emergency sell left the account flat. The user should still have been short seven shares.
 
 A **BLOCKER** is reachable during normal trading or after one failure. All findings marked below meet that threshold. Prices and order sequences are observations from the repository's fake broker. No live order was placed. Source paths below are relative to `backend/` unless stated otherwise.
 
 | Decision | Design verdict | Evidence |
 |---|---|---|
-| 1. Entry switches and continued protection | BLOCKER | A failed kill write reports success. Startup can serve traffic with zero protective schedulers. |
+| 1. Entry switches and continued protection | BLOCKER | A failed kill write reports success. Startup can serve traffic with zero protective schedulers. The authorized admin exception is refused. |
 | 2. Outside orders and positions | BLOCKER | Entry, recovery and stale close paths can trade manual exposure. |
 | 3. One settings-driven exit engine | BLOCKER | The normal decision is shared. Fill handling, settings and recovery can produce different stops. |
 | 4. Strategy cleanup and saved weights | BLOCKER on one failed read | Retired rules are out of the scan. Failed weight loading silently changes which trades qualify. |
-| 5. Replay parity | BLOCKER | The shared planner receives different candidates. The same candles and recent history produced zero paper trades and three backtest trades. |
+| 5. Replay parity | BLOCKER | The shared planner receives different candidates and replay misses intrabar exits. The same candles and recent history produced zero paper trades and three backtest trades. |
 
 ## 2. Ownership comes first
 
@@ -25,11 +25,15 @@ Reproduce with `FakeBroker("lost_before")`, `enter(client)`, an untagged buy of 
 
 **BLOCKER — (b) Yes, two workers can act on the same position.** The deployment starts two workers (`deployment/stock-automation.service:19`). The startup file lock selects one scheduler. The other worker can acquire a client through reconnect (`api/routes/accounts.py:297–330`) and serve a manual close. The scan advisory lock serializes scans only. `_position_lock` is process-local (`api/routes/paper_trading.py:599,1891–1919,2379,2426–2459`, `api/routes/orders.py:251–277,352–357`).
 
-I modeled that interleaving with two independent PostgreSQL sessions in one process. Both loaded the same OPEN ten-share row. The manual close finished and left net zero. An untagged buy of seven followed. The second session passed its stale row to `_close_live_position` and sold seven. The unique indexes in migration 054, lines 43–49, protect **unfinished** closes. The first close was terminal. The stop lock covers stop operations. Neither revalidates the open position before the second close (`api/routes/paper_trading.py:1206–1229,1294–1300,1338–1370`). A fresh flat reading would have prevented another sell. I did not launch two server processes.
+I modeled that interleaving with two independent PostgreSQL sessions in one process. Both loaded the same OPEN ten-share row. The manual close finished and left net zero. An untagged buy of seven followed. The second session passed its stale row to `_close_live_position` and sold seven. The unique indexes in migration 054, lines 43–49, protect **unfinished** closes. The first close was terminal. The stop lock covers stop operations. Neither revalidates the open position before the second close (`api/routes/paper_trading.py:1206–1229,1294–1300,1338–1370`). A fresh flat reading would have prevented another sell.
 
-**What the design protects.** Startup and monitoring report outside exposure, and the dashboard lists outside quantities and working orders (`services/order_recovery.py:995–1048`, `api/routes/positions.py:211–270`). The watchdog separates stops by attachment, tag or recorded ID (`services/stop_watchdog.py:234–280`). `modify_stop` requires an accepted app stop. I found no reachable direct cancellation or modification of a wholly untagged, unrecorded manual order in these paths. `cancel` itself trusts its callers (`services/orders.py:2203–2221,2845–2886`). The confirmed violations concern the underlying shares. Capping a close by the smaller of recorded and broker quantities protects the locked 10 + 4 case only while those ten shares still belong to the app.
+The extended target also ran a second Python process while the scheduler owner was active. With the same SQL records and a copy of the fake broker book, it modified the owner's stop, cancelled it and submitted a new entry on another symbol. Each call reached the broker once. This tests execution authority separately from the stale-row interleaving. The HTTP test, close and scan paths also reached execution in the web process. Web startup itself sent a recovery stop.
 
-**Separate operational risk — standalone native-stop experiment.** The new `scripts/native_sl_probe.py` explicitly runs outside the app. Its supervised steps bypass the switches and journal. It checks for a clean symbol before entry, but a manual order can arrive later. A sole new sell stop is selected even when its parent differs from the entry, and cancel offers every new working order in that symbol for confirmation (lines 138–162, 186–205, 251–261). Position modification targets the symbol directly and exit checks aggregate quantity (209–235). Require a proven link to this run before allowing mutations. This was a source review only. I did not run the live script.
+**What the design protects.** Startup and monitoring report outside exposure, and the dashboard lists outside quantities and working orders (`services/order_recovery.py:995–1048`, `api/routes/positions.py:211–270`). The watchdog separates stops by attachment, tag or recorded ID (`services/stop_watchdog.py:234–280`). I found no automatic watchdog path selecting a wholly untagged, unrecorded manual order. At the order boundary, however, a stale command with the manual stop ID reached the fake cancellation endpoint. The equivalent modification was refused. `cancel` trusts callers while `modify_stop` requires an accepted app stop (`services/orders.py:2203–2221,2845–2886`).
+
+Capping a close by recorded and broker quantity only works while the recorded shares still belong to the app. With ten shares filled and five already sold, a stale row caused a sale of ten, consuming five manual shares. Even when trade evidence was absent, foreign, untagged or unreadable, the app cancelled the stop and sold. Require net fills attributable to our tagged orders before acting.
+
+**Separate operational risk — standalone native-stop experiment.** `scripts/native_sl_probe.py` runs outside the app and bypasses its switches and journal. The clean-symbol check cannot rule out a later manual order. A sole new sell stop is selected even with a different parent. Checking again after login does not prove the link. Modification accepts a new working ID and cancellation offers every new working order for confirmation (lines 156–166, 193–203, 231–255, 350–360). Position modification targets the symbol and exit uses aggregate quantity (295–323). Verify the link to this run before mutating anything. I reviewed this standalone experiment by source only and excluded it from application acceptance.
 
 ## 1. Switches and protective jobs
 
@@ -41,7 +45,7 @@ I modeled that interleaving with two independent PostgreSQL sessions in one proc
 
 **BLOCKER — One startup error disables all protection.** Fail the first database connection after acquiring the startup lock, restore it, then start a second lifespan while the first is serving. Both yielded with **zero orchestrators**. The owner catches the exception and retains the lock until shutdown. The other worker skips setup. Scheduler construction errors are also swallowed (`main.py:38–52,185–194,210–233`). Fail startup of the trading worker if it cannot own and start protection.
 
-**(d) Requiring live-on for the test buy is correct.** It is a real entry. Keep both checks (`services/live_test_order.py:61–66,132–133`, `services/orders.py:1997–2015,2047–2052`). The UI omits the dashboard prerequisite (`frontend/src/components/system/LiveTestOrder.tsx:56–60`). Explain that turning it on also enables automatic entries for eligible accounts (`api/routes/paper_trading.py:2324–2338`).
+**BLOCKER — The authorized admin test cannot run with live off.** Loop 1 permits one share with server permission on and both kills off. The preflight and order boundary both apply the strategy toggle (`services/live_test_order.py:61–66,132–133`, `services/orders.py:1997–2015,2047–2052`). A valid request returns 409. Turning on live to run the test would also enable eligible strategies. Preserve the admin and exact `BUY 1 <symbol>` check (`api/routes/orders.py:387–405`), fixed quantity (`services/live_test_order.py:93–99`), server permission and kill checks. Scope the exception to the validated test command. A qualifying live-off scan correctly stays on paper.
 
 **BLOCKER — The test sell bypasses the normal close.** Sell the test share manually while the test cancels its stop. The test then sold another share, leaving **−1**. It checks flatness only after submitting the sell (`services/live_test_order.py:205–224,242–271`). A CLOSE label can therefore create new exposure even with entries disabled. Route this through the same ownership and close checks.
 
@@ -58,7 +62,7 @@ The normal scans call `core/exit_decision.py:37–71` through `api/routes/paper_
 
 The scan removes the directional veto, ORB signal, duplicate event source and smart time-stop. Real regime scoring and the HIGH calendar gate remain. Migration 065 archives retired settings while retaining historical range data. The locked API, UI and default checks pass. Saved weights feed the scan (`api/routes/paper_trading.py:1747–1761,2272–2275,2359–2375,2519–2524`).
 
-**BLOCKER — A failed read silently changes the strategy.** `core/dimension_integration_engine.py:110–137` substitutes defaults on a failed query. Use the locked strategy fixture at 11:00, threshold 40, minimum net R/R 1, all weight on RSI, and indicator points EMA 25, RSI 0, MACD 20, support/VWAP 20. With saved weights there were zero entries. Fail that one SELECT on the same candles and **three entries** open with no scan errors. Skip entries on missing configuration and keep managing open positions.
+**BLOCKER — A failed read silently changes the strategy.** `core/dimension_integration_engine.py:110–137` substitutes defaults on a failed query. Use the locked strategy fixture at 11:00, threshold 40, minimum net R/R 1, all weight on RSI, and indicator points EMA 25, RSI 0, MACD 20, support/VWAP 20. With saved weights there were zero entries. Fail that one SELECT on the same candles and **three entries** open with no scan errors. The extended tests also show LIVE submissions after a failed weight or blocklist read, paper entries after failed blocklist or trade-quality reads, and replay entries with missing inputs. The account settings failure controls pass. Skip entries on missing configuration and keep managing open positions.
 
 ## 5. Backtest and paper replay
 
@@ -66,42 +70,62 @@ The scan removes the directional veto, ORB signal, duplicate event source and sm
 
 I used the locked RELIANCE session and profile, seeded four closed losses on other symbols the previous day for each of Marubozu 15M and 1H, and set the blocklist clock to the simulated day. Paper rejected both patterns and made **zero trades**. The backtest with that history available made **three trades of 99, 98 and 97 shares**. The locked case starts with empty history. Replay also omits the sector adjustment and always uses the candle proxy where a scan can use depth (`api/routes/paper_trading.py:1608–1630,1769–1770`). The API picks the first usable active PAPER profile by account name (`api/routes/backtest.py:131–142,203–205`). State which account and history a comparison uses.
 
-**(c) Only the forming bar uses its open for the price sample.** Completed candles retain OHLCV. At five seconds into each bar the forming candle and mark use its open. This avoids looking ahead and matches the locked fake's price feed (`core/backtest_engine.py:153–168,245–254,269–278`, `tests/market_sim.py:72–96,138–151`). A move from ₹100 through a ₹98 stop to ₹97 and back before the next observation is invisible to both scan samples. A resting broker stop can trigger and the live loss monitor can observe intermediate prices every 20 seconds. This is a fidelity limitation for live claims. The blocklist discrepancy independently breaks paper equality. Do not use future highs or lows to price the current decision.
+**BLOCKER — Historical exits miss the candle range and misprice stop gaps.** Completed candles retain OHLCV. Five seconds into each bar the engine samples its open, manages positions once and then enters. There is no evaluation of the range held after entry (`core/backtest_engine.py:153–168,245–254,269–278`, `tests/market_sim.py:72–96,138–151`). Even the matching paper fixture can miss a round trip through a trigger. The shared decision returns the stop level when the opening price has already crossed it (`core/exit_decision.py:55–60`).
+
+With a ₹100 entry, ₹2 risk and 2R target, both long and short runs missed intrabar stops, targets, simultaneous touches and entry-bar exits. Exact touches also waited until square-off. A gap through the stop booked ₹98 instead of ₹97 long and ₹102 instead of ₹103 short. Next-open entries and gaps past the target (₹105 long, ₹95 short) passed. Use completed signals for next-open entries. For the time held, check the opening gap and then the high and low, including equality. Fill gaps at the open and other hits at the trigger. Give the stop priority when both levels are touched. Keep the range unavailable to the decision that opened the trade.
 
 ## Simpler design and release checks
 
 1. **One supervised trading worker owns execution.** HTTP workers submit durable commands. Serialize changes for each account and symbol, including test orders, manual actions, recovery and scheduled exits. Process switch changes in the same order as entry dispatch. Re-read the current position and validate its version before acting. Keep the broker journal and unique active-order constraint for crash recovery.
-2. **Require proof of ownership at the broker boundary.** Block new entries on conflicting outside exposure or working orders. Link fills to the app's order ID or tag and subtract confirmed exits. An aggregate net quantity can cap an exit but cannot prove ownership. When attribution is ambiguous, leave outside orders alone, show the discrepancy and alert. The seven-share, pending-buy and stale-session cases must send no order against those shares.
-3. **One decision and fill transition.** Persist the profile, confirmed fill, reason, quantity and requested next stop. Apply that transition on immediate, delayed and simulated fills. The test order can use the same entry and close path. Require identical remaining protection after a lost partial reply.
-4. **One scan with explicit inputs.** Supply time, market observations, account settings and as-of trade history to the same scan. Rebuild rolling gates from replay history. Compare the same input snapshots and disclose unavailable depth or intrabar data. Repeat the parity test with losing history.
+2. **Require proof of ownership at the broker boundary.** Block new entries on conflicting outside exposure or working orders. Sum trade-book fills linked to our tagged orders and subtract confirmed exits. Check the order itself before every cancellation or modification. An aggregate net quantity can cap an exit but cannot prove ownership. When attribution is ambiguous, leave outside orders alone, show the discrepancy and alert. The seven-share, pending-buy and stale-session cases must send no order against those shares.
+3. **One decision and fill transition.** Persist the profile, confirmed fill, reason, quantity and requested next stop. Apply that transition on immediate, delayed and simulated fills. The authorized one-share test uses the same entry and close path with only the dashboard toggle waived for its buy. Require identical remaining protection after a lost partial reply.
+4. **One scan with explicit inputs.** Supply time, market observations, account settings and as-of trade history to the same scan. Rebuild rolling gates from replay history. Compare the same input snapshots and disclose unavailable depth or intrabar data. Use one candle execution model for simulated exits and repeat the parity test with losing history.
+
+## Locked reproductions
+
+The following modules live under `tests/acceptance/v1_core/` on `target/v1-core`. Counts include parameter variants. The [target document](https://github.com/soni31-dev/stockAuto/blob/55693fdc2fc8bbefbd93bdd10a3aa5acfda96e1a/docs/TARGET_V1_CORE.md) gives each test name and its observed result.
+
+| Module | Failed | What the failures expose |
+|---|---:|---|
+| `test_switch_failures.py` | 6 | Global and account kill writes, late live-off and kill changes, database and scheduler startup failures |
+| `test_execution.py` | 7 | Missing worker isolation, second process, web startup, test order with either toggle, manual close and scan |
+| `test_tagged_fills.py` | 11 | Manual short, pending and lost entries, missing trade evidence, stale quantities and closes, cancellation of a manual stop |
+| `test_admin_order.py` | 4 | Refused exception, separate close, accidental short and interrupted buy |
+| `test_fill_transition.py` | 5 | Wrong fill price, lost settings, missing partial, recovered stop and separate state transitions |
+| `test_scan_inputs.py` | 10 | Different scans, missing inputs and omitted loss history |
+| `test_candle_execution.py` | 10 | Intrabar stops, targets, both-hit priority, entry-bar exits and stop gaps in both directions |
+| `test_loop1.py` | 6 | Exact stop, target and simultaneous touches in both directions |
 
 ## Verification
 
-The full run and temporary probes used `130e3bee`. During review the branch advanced to `412655fd`, changing only `CLAUDE.md` and adding the standalone experiment. I repeated the lock check and ran acceptance and guards together on the new tip. Outside the locked tree, `tests/conftest.py` resets additional state and stubs switches for the in-memory order store. Database-marked cases use the real store. `tests/market_sim.py` adds switch setup and reset.
+The first check on the current redesign found identical acceptance trees. The application, test, deployment and database trees have not changed since the earlier review at `412655fd`. The standalone probe changed. The original 14 temporary counterexamples now have locked regression coverage.
 
 ```text
-git diff --exit-code target-v1-core-locked-2 130e3bee -- tests/acceptance/
+git diff --exit-code target-v1-core-locked-2 origin/redesign/v1-core -- tests/acceptance/
 exit 0, no output
-git rev-parse target-v1-core-locked-2:tests/acceptance 130e3bee:tests/acceptance
+git rev-parse target-v1-core-locked-2:tests/acceptance origin/redesign/v1-core:tests/acceptance
 2c11ff67589ede9bb3777d94da7ca60b91145825
 2c11ff67589ede9bb3777d94da7ca60b91145825
+git diff --exit-code 412655fd 8136aa18 -- backend frontend tests deployment database
+exit 0, no output
 
-TEST_DATABASE_URL=postgresql://amit@127.0.0.1:55436/stock_automation_v1_review_test scripts/check_target.sh 1
-PASS  acceptance lock
-PASS  database safety
-PASS  acceptance           61 passed
-PASS  full suite           4414 passed, 2 skipped, 11 warnings
-PASS  guards               125 passed, 1 warning
-PASS  migration round-trip 6 passed
-
-TEST_DATABASE_URL=postgresql://amit@127.0.0.1:55436/stock_automation_v1_probe_test python3 -m pytest -c pytest.ini -p tests.conftest -qs /private/tmp/test_v1probes.py --randomly-seed=1
-14 failed in 27.71s
-
-git diff --exit-code target-v1-core-locked-2 HEAD -- tests/acceptance/
-git diff --exit-code 130e3bee HEAD -- backend frontend tests scripts/check_target.sh
-both exit 0 at 412655fd
-TEST_DATABASE_URL=postgresql://amit@127.0.0.1:55436/stock_automation_v1_review_test python3 -m pytest -q --tb=short --show-capture=no --randomly-seed=1 tests/acceptance/v1_core tests/test_*guard*.py tests/test_audit_invariants.py tests/test_sdk_sealed.py tests/test_runtime_seal_probes.py
-186 passed, 1 warning
+TEST_DATABASE_URL=postgresql://amit@127.0.0.1:55436/stock_automation_loop1_test python3 -m pytest -q --tb=short --show-capture=no --randomly-seed=1 tests/acceptance/v1_core
+61 passed
 ```
 
-The last run used temporary review probes outside the checkout, each asserting the desired safety or parity outcome described above. All 14 reached assertion failures. They are separate from the locked suite. Both databases used a disposable loopback PostgreSQL 15 cluster. The repository bootstrap reported legacy migration errors as documented in `scripts/create_test_db.sh`. The cluster was stopped after verification.
+For the expanded run I used an isolated checkout of `8136aa18` and a dedicated loopback PostgreSQL 15 test cluster. The bootstrap reported the legacy migration errors documented in `scripts/create_test_db.sh`. The overlay contained only acceptance tests and the checker. The published lock 3 remains at `fbb1487`. Lock 4 at `55693fd` adds the Loop 1 boundary cases while preserving the previous tests.
+
+```text
+git restore --source=target-v1-core-locked-4 --staged --worktree -- tests/acceptance/ scripts/check_target.sh
+git diff --exit-code 8136aa18 -- backend frontend database deployment
+exit 0, no output
+TEST_DATABASE_URL=postgresql://amit@127.0.0.1:55436/stock_automation_loop1_test PYTEST_ADDOPTS='--junitxml=/private/tmp/loop1-verification.xml' scripts/check_target.sh 1
+PASS  acceptance lock
+PASS  database safety
+FAIL  acceptance           59 failed, 86 passed
+FAIL  full suite           59 failed, 4439 passed, 2 skipped, 11 warnings
+PASS  guards               125 passed, 1 warning
+PASS  migration round-trip 6 passed
+```
+
+The two failure lists matched by pytest ID. They contain the 53 lock-3 failures plus six exact touches. The other 25 additions passed. A first full run exposed a test setup problem when the admin size check received an already occupied fake account. The final fixture binds a fresh flat fake at the HTTP route. The size assertions are unchanged. In a separate disposable clone the checker rejected an edit to either `test_execution.py` or `test_loop1.py` before database access.
