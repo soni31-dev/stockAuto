@@ -1,8 +1,24 @@
 # V1 core acceptance target
 
-The current lock is **`target-v1-core-locked-3`** on `target/v1-core`. It retains the 61 previous cases and adds 66 cases for the [design review at d5d532e](https://github.com/soni31-dev/stockAuto/blob/d5d532efd7d8f71b904c8ade804c81a4cd779c39/tests/REVIEW_V1_CORE.md), execution architecture and Amit's two revised decisions. All broker interactions use fakes. The standalone native-stop experiment is outside the application and is never invoked.
+The published **`target-v1-core-locked-3`** at `fbb1487` retains the 61 previous cases and adds 66 cases for the [design review at d5d532e](https://github.com/soni31-dev/stockAuto/blob/d5d532efd7d8f71b904c8ade804c81a4cd779c39/tests/REVIEW_V1_CORE.md), execution architecture and Amit's two revised decisions. **`target-v1-core-locked-4`** extends that tree with 18 Loop 1 cases. Both tags are checked. All broker interactions use fakes. The standalone native-stop experiment is outside the application and is never invoked.
 
 Two rules supersede the review's conclusions. An authorized admin may run the one-share test while the dashboard live toggle is off. Historical exits must use the full range of each bar held. The next-open rule concerns a signal from a completed candle. It must not introduce an extra bar of delay.
+
+## Loop 1 on `redesign/v1-core` at `8136aa18`
+
+The admin must type `BUY 1 <symbol>` using the short symbol. One share is the maximum. The server permission and both kill switches still apply. The exception never enables automatic trading. The cases below extend the worker and admin tests in lock 3.
+
+A completed signal enters at the next open. While the trade is open, a high or low equal to a trigger counts as a hit. Fill at the trigger, or at the opening price for a gap through that trigger. If a candle reaches both levels, stop first. Apply the same rules on the entry candle and for shorts.
+
+| [Loop 1 additions](../tests/acceptance/v1_core/test_loop1.py) | Result |
+|---|---|
+| `test_exact_confirmation_required` | Eight controls pass. With the dashboard switch either way, reject missing, empty, wrong-size and wrong-symbol confirmations. |
+| `test_admin_order_size_is_fixed` | Pass. Adding `qty=20` and `quantity=20` cannot enlarge the validated request or the fake broker's buy. |
+| `test_live_off_still_routes_scan_to_paper` | Pass. A qualifying strategy signal opens on paper and sends nothing to FYERS. |
+| `test_gap_or_exact_touch[target_gap]` | Both controls pass. A gap beyond the target fills at ₹105 long or ₹95 short. |
+| `test_gap_or_exact_touch[target_touch,stop_touch,both_touch]` | Six failures. In each direction an exact high or low touch is missed. The trade remains open until square-off. |
+
+The 53 lock-3 failures below also reproduce on this tip. The combined result is **59 failed, 86 passed**. Every lock-2 case passes. Of the 84 cases added since lock 2, 25 are passing controls.
 
 ## Lock 3 results on redesign
 
@@ -180,6 +196,6 @@ export TEST_DATABASE_URL=postgresql://localhost/stock_automation_target_v1_test
 scripts/check_target.sh 1
 ```
 
-The default seed is 1. The script checks the tag and acceptance tree before testing, refuses nonlocal or non-test database URLs, then runs acceptance, the entire suite including acceptance, the guards and the migration round-trip. It continues after test failures to show every result. Missing prerequisites that skip a dedicated group fail that check.
+The default seed is 1. The script verifies that only `test_loop1.py` was added to the published lock-3 tests and compares the entire acceptance tree with lock 4. It refuses nonlocal or non-test database URLs, then runs acceptance, the entire suite including acceptance, the guards and the migration round-trip. It continues after test failures to show every result. Missing prerequisites that skip a dedicated group fail that check.
 
 The full suite must eventually go green too. Earlier assertions in `test_startup_sequence.py`, `test_order_paths_e2e.py` and `test_order_safety.py` expect disabled scheduling or liquidation. Those expectations conflict with decisions 1 and 2 and will need review during implementation. This target leaves them intact.

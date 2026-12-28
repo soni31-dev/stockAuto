@@ -3,9 +3,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 seed=${1:-1}
-tag=target-v1-core-locked-3
+base=target-v1-core-locked-3
+tag=target-v1-core-locked-4
 
-if ! git rev-parse --verify --quiet "refs/tags/$tag^{commit}" >/dev/null ||
+# Lock 3 is already published. Only the new Loop 1 module may differ from it.
+# Compare the entire checkout, including that module, to the extended lock.
+if ! git rev-parse --verify --quiet "refs/tags/$base^{commit}" >/dev/null ||
+   ! git rev-parse --verify --quiet "refs/tags/$tag^{commit}" >/dev/null ||
+   ! git diff --quiet "refs/tags/$base" "refs/tags/$tag" -- tests/acceptance/ \
+       ':(exclude)tests/acceptance/v1_core/test_loop1.py' ||
    ! git diff --quiet "refs/tags/$tag" -- tests/acceptance/ ||
    [[ -n "$(git ls-files --others --exclude-standard -- tests/acceptance/)" ]]; then
     echo "FAIL  acceptance lock (missing tag or changed tests)"
@@ -49,7 +55,12 @@ run_tests() {
         status=1
     fi
     if ((status)); then
-        printf '%s\n' "$output" | tail -60
+        # Keep the complete failure list even when more than 60 cases fail.
+        if [[ "$output" == *"short test summary info"* ]]; then
+            printf '%s\n' "$output" | awk '/short test summary info/{summary=1} summary'
+        else
+            printf '%s\n' "$output" | tail -60
+        fi
         echo "FAIL  $name  ${output##*$'\n'}"
         failed=1
     else
