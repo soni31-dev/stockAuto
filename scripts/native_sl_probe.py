@@ -16,7 +16,8 @@ guide says they are points away from the price; its order page calls them a
 price. The books after the entry show which it is.
 
 Buys ONE share (hard-coded), then waits for you to type each step's name:
-entry, books, modify, modify-position (optional), exit, recheck, cancel.
+entry, books, modify, modify-position (optional), reconnect, exit, recheck, cancel.
+It ends by saying which of the six native stop-loss questions the run answered.
 Every request and raw response goes to a log directory, tokens redacted.
 """
 
@@ -35,6 +36,7 @@ BUY, SELL = 1, -1
 MARKET = 2
 CANCELLED, FILLED, REJECTED = 1, 2, 5
 ENDED = (CANCELLED, FILLED, REJECTED)  # anything else may still be working
+SDK_NO_ANSWER = (None, "Bad request", "invalid input please check your input")
 POSITIONS_URL = "https://api-t1.fyers.in/api/v3/positions"
 SECRET_KEYS = ("token", "secret", "password", "totp", "authorization", "auth_code", "pin")
 
@@ -67,8 +69,21 @@ class Log:
         os.fsync(self._fd)
 
 
+QUESTIONS = {
+    1: "Does INTRADAY honour stopLoss, and in what units?",
+    2: "Are partial entry fills protected immediately?",
+    3: "Does FYERS resize protection after partial/manual exits?",
+    4: "Does closing the position cancel the stop automatically, including races?",
+    5: "Can the stop be identified, modified and verified after reconnecting?",
+    6: "What happens on a gap through the stop?",
+}
+
+
 class Probe:
-    def __init__(self, client, patch_position, log: Log, args, ask=input, pause=time.sleep):
+    def __init__(self, client, patch_position, log: Log, args, ask=input, pause=time.sleep,
+                 login=None):
+        self.login = login  # a fresh (client, patch_position), for the reconnect step
+        self.answers: dict[int, str] = {}
         self.client = client
         self.patch_position = patch_position
         self.log = log
@@ -79,6 +94,9 @@ class Probe:
         self.seen: set[str] = set()   # order ids that existed before the entry
         self.entry_id = None
         self.leg_id = None
+        self.leg_seen = False
+        self.filled_without_leg = False
+        self.exit_sent = False
 
     # ---- reads -------------------------------------------------------------
 
@@ -141,11 +159,34 @@ class Probe:
                 and o.get("side") == SELL and float(o.get("stopPrice") or 0) > 0]
         self.leg_id = str(legs[0]["id"]) if len(legs) == 1 else None
         if self.leg_id:
+            self.leg_seen = True
             parent = legs[0].get("parentId")
             link = "matches the entry" if str(parent) == self.entry_id else "NOT the entry id"
             print(f"Stop leg: {self.leg_id} (parentId {parent}: {link})")
+            self.answer_units(orders, legs[0])
         else:
+            if not legs and any(str(o.get("id")) == self.entry_id and o.get("status") == FILLED
+                                for o in orders):
+                self.filled_without_leg = True
             print(f"Stop leg: {len(legs)} working sell stops found in the order book; none chosen.")
+
+    def answer_units(self, orders, leg):
+        """Question 1, from the stop as FYERS first showed it (before any change)."""
+        if 1 in self.answers:
+            return
+        entry = next((o for o in orders if str(o.get("id")) == self.entry_id), {})
+        fill = float(entry.get("tradedPrice") or 0)
+        trigger, sent = float(leg.get("stopPrice") or 0), self.args.stop_loss
+        near = 2 * self.args.tick + 1e-9
+        if fill and abs((fill - trigger) - sent) <= near:
+            units = "POINTS from the fill price"
+        elif abs(trigger - sent) <= near:
+            units = "an absolute PRICE"
+        else:
+            units = "UNCLEAR: compare these by hand"
+        self.answers[1] = (f"Honoured. Sent {sent}, entry filled at {fill or 'unknown'}, stop "
+                           f"trigger {trigger}: {units}. Leg type {leg.get('type')}, "
+                           f"limitPrice {leg.get('limitPrice')}.")
 
     # ---- steps -------------------------------------------------------------
 
@@ -181,13 +222,22 @@ class Probe:
             print("\nThe entry was not accepted. If the message is not a clear rejection it "
                   "may still have gone: check FYERS. Nothing is retried.")
         self.entry_id = str(response.get("id")) if response.get("id") else None
+        # The SDK's own "Bad request" means no real answer: that proves nothing.
+        if (response.get("s") == "error" and not self.entry_id
+                and response.get("message") not in SDK_NO_ANSWER):
+            self.answers[1] = f"The entry with stopLoss was rejected: {response.get('message')}"
         return True
 
     def modify(self):
+        self.raise_stop()
+
+    def raise_stop(self):
+        """Raise the stop leg's trigger one tick, then look for it in the order
+        book. True: verified. False: sent, not seen. None: nothing sent."""
         orders = self.orders()
         if orders is None:
             print("Order book unreadable: nothing sent.")
-            return
+            return None
         self.find_leg(orders)
         if not self.leg_id:
             typed = self.ask("Type the stop leg's order id (empty to send nothing): ").strip()
@@ -196,15 +246,51 @@ class Probe:
                     if str(o.get("id")) == self.leg_id and str(o.get("id")) not in self.seen), None)
         if leg is None:
             print("No working stop leg of this run: nothing sent.")
-            return
-        tick = self.args.tick
-        payload = {"id": self.leg_id, "type": leg.get("type"),
-                   "stopPrice": round(float(leg["stopPrice"]) + tick, 2)}
+            return None
+        tick, leg_id = self.args.tick, self.leg_id
+        target = round(float(leg["stopPrice"]) + tick, 2)
+        payload = {"id": leg_id, "type": leg.get("type"), "stopPrice": target}
         if float(leg.get("limitPrice") or 0) > 0:
             payload["limitPrice"] = round(float(leg["limitPrice"]) + tick, 2)
         self.call("modify_order", payload, show=True)
         self.pause(2)
         self.books()
+        now = next((o for o in self.working(self.orders() or []) if str(o.get("id")) == leg_id), None)
+        verified = now is not None and abs(float(now.get("stopPrice") or 0) - target) < tick / 2
+        print(f"Modify {'VERIFIED' if verified else 'NOT verified'}: wanted trigger {target}, "
+              f"order book shows {now.get('stopPrice') if now else 'no working leg'}.")
+        return verified
+
+    def reconnect(self):
+        """Question 5: a new login and client, and nothing remembered about the leg."""
+        if self.login is None:
+            print("No login available.")
+            return
+        before, self.leg_id = self.leg_id, None
+        try:
+            self.client, self.patch_position = self.login()
+        except Exception as exc:  # noqa: BLE001 - the old client stays; try again
+            self.log.write("reconnect failed", error=str(exc))
+            print(f"Login failed: {self.log.redact(str(exc))}\nType reconnect to try again "
+                  "(wait 30 s: a TOTP code works once).")
+            self.leg_id = before
+            return
+        self.log.write("reconnected", leg_before=before)
+        orders = self.orders()
+        if orders is None:
+            print("Order book unreadable after the new login. Type reconnect to try again.")
+            return
+        self.find_leg(orders)
+        found = self.leg_id
+        if not found:
+            self.answers[5] = "After a new login NO stop leg could be identified."
+        verified = self.raise_stop()
+        if found:
+            self.answers[5] = (
+                f"After a new login the leg was identified ({found}, "
+                f"{'same id' if found == before else f'id before: {before}'}); modify by one tick "
+                + {True: "was verified in the order book.", False: "was NOT verified.",
+                   None: "was not sent."}[verified])
 
     def modify_position(self):
         """FYERS' other way: change the stop through the position (points)."""
@@ -233,6 +319,7 @@ class Probe:
             self.call("exit_positions", {"id": f"{self.symbol}-INTRADAY"}, show=True)
         else:
             self.order(SELL)
+        self.exit_sent = True
 
     def recheck(self):
         self.pause(3)
@@ -240,6 +327,7 @@ class Probe:
         orders = self.orders()
         left = None if orders is None else [
             o for o in self.working(orders) if str(o.get("id")) not in self.seen]
+        self.answer_cancelled(left)
         if left is None:
             print("\nCould not read the order book. CHECK FYERS for a working order.")
         elif left:
@@ -247,6 +335,17 @@ class Probe:
                   "If it triggers, it can open a short. Type cancel. ***")
         else:
             print("\nNo order of this run is still working.")
+
+    def answer_cancelled(self, left):
+        """Question 4: only after our exit, with the share confirmed gone."""
+        if not self.exit_sent or 4 in self.answers or left is None or self.net_qty() != 0:
+            return
+        how = "a market sell" if self.args.exit_with == "market" else "the exit-position call"
+        if self.leg_seen:
+            outcome = (f"NO: still working {[o.get('id') for o in left]}" if left
+                       else "Yes: no order of this run is still working")
+            self.answers[4] = (f"{outcome} after {how}. Races were NOT tested, "
+                               "nor the other exit method.")
 
     def cancel(self):
         """Cancel what this run left working, one order at a time."""
@@ -288,11 +387,14 @@ class Probe:
             return
         if not self.step("entry", "BUY 1 share at market with the native stop", self.entry):
             return
-        later = {"modify-position": self.modify_position, "cancel": self.cancel}
+        later = {"modify-position": self.modify_position, "reconnect": self.reconnect,
+                 "cancel": self.cancel}
         (self.step("books", "show the books and find the stop leg", self.books)
          and self.step("modify", "raise the stop trigger by one tick", self.modify, later)
          and self.step("modify-position", "change the stop through the position",
                        self.modify_position, later)
+         and self.step("reconnect", "log in afresh, find the stop again and raise it one tick",
+                       self.reconnect, later)
          and self.step("exit", f"sell the share early ({self.args.exit_with})", self.exit, later)
          and self.step("recheck", "see whether the stop was cancelled", self.recheck, later)
          and self.step("cancel", "cancel anything still working", self.cancel,
@@ -305,7 +407,27 @@ class Probe:
         print(f"\nAt exit: {self.symbol} net quantity {net}, working orders from this run {left}.")
         if net != 0 or left != []:
             print("*** NOT CONFIRMED FLAT AND CLEAN. Check FYERS and close it there. ***")
+        self.summary()
         print(f"Log: {self.log.path}")
+
+    def summary(self):
+        cant = {2: "Can't be tested with 1 share: it cannot fill partially.",
+                3: "Can't be tested with 1 share: there is no partial exit.",
+                6: "Can't be tested on purpose: it needs a real gap. The leg type and "
+                   "limitPrice under question 1 are a clue only."}
+        if 1 not in self.answers and self.filled_without_leg and not self.leg_seen:
+            self.answers[1] = ("The entry filled but NO stop order appeared in the order book. "
+                               "Check the raw positions answer for stopLoss fields.")
+        print("\n=== The six questions ===")
+        for n, question in QUESTIONS.items():
+            if n in self.answers:
+                verdict = f"ANSWERED: {self.answers[n]}"
+            elif n in cant:
+                verdict = f"NOT ANSWERED. {cant[n]}"
+            else:
+                verdict = "NOT ANSWERED by this run. Check the log."
+            print(f"({n}) {question}\n    {verdict}")
+        self.log.write("summary", answers=self.answers)
 
 
 # ---- connecting (server only) ----------------------------------------------
@@ -337,7 +459,8 @@ async def load_credentials(account_name: str):
 
 
 def connect(args, log: Log, log_dir: Path):
-    """A FYERS client of the probe's own, from a fresh TOTP login."""
+    """A function that logs in afresh (TOTP) and returns the probe's own
+    (client, patch_position). The database is read once, here."""
     os.chdir(args.app_dir)  # the app reads config/.env from its own directory
     sys.path.insert(0, args.app_dir)
     import requests
@@ -348,27 +471,37 @@ def connect(args, log: Log, log_dir: Path):
     creds = asyncio.run(load_credentials(args.account))
     log.secrets += [creds[k] for k in ("totp_secret", "pin", "secret_key")
                     if len(creds[k]) >= 6]
-    try:
-        token = auto_login(**creds)["access_token"]
-    except Exception as exc:  # noqa: BLE001
-        sys.exit(f"Login failed: {log.redact(str(exc))}")
-    log.secrets.append(token)
     app_id = creds["app_id"]
 
-    for candidate in (token, f"{app_id}:{token}"):  # the same two forms the app tries
-        client = fyersModel.FyersModel(client_id=app_id, token=candidate,
-                                       is_async=False, log_path=str(log_dir))
-        profile = client.get_profile()
-        if profile.get("s") == "ok":
-            def patch_position(body, header=f"{app_id}:{candidate}"):
-                reply = requests.patch(POSITIONS_URL, json=body, timeout=15,
-                                       headers={"Authorization": header, "version": "3"})
-                try:
-                    return reply.json()
-                except ValueError:
-                    return {"s": "error", "status": reply.status_code, "text": reply.text}
-            return client, patch_position
-    sys.exit(f"FYERS rejected the token: {log.redact(profile)}")
+    def login():
+        token = auto_login(**creds)["access_token"]
+        log.secrets.append(token)
+        for candidate in (token, f"{app_id}:{token}"):  # the same two forms the app tries
+            client = fyersModel.FyersModel(client_id=app_id, token=candidate,
+                                           is_async=False, log_path=str(log_dir))
+            profile = client.get_profile()
+            if profile.get("s") == "ok":
+                return client, patcher(f"{app_id}:{candidate}")
+        raise RuntimeError(f"FYERS rejected the token: {log.redact(profile)}")
+
+    def patcher(header):
+        def patch_position(body):
+            reply = requests.patch(POSITIONS_URL, json=body, timeout=15,
+                                   headers={"Authorization": header, "version": "3"})
+            try:
+                return reply.json()
+            except ValueError:
+                return {"s": "error", "status": reply.status_code, "text": reply.text}
+        return patch_position
+
+    return login
+
+
+def first_login(login, log: Log):
+    try:
+        return login()
+    except Exception as exc:  # noqa: BLE001 - nothing has been sent yet
+        sys.exit(f"Login failed: {log.redact(str(exc))}")
 
 
 def parse_args(argv=None):
@@ -397,9 +530,10 @@ def main():
     log_dir.mkdir(parents=True, mode=0o700)
     os.umask(0o077)  # the SDK's own log files too
     log = Log(log_dir)
-    client, patch_position = connect(args, log, log_dir)
+    login = connect(args, log, log_dir)
+    client, patch_position = first_login(login, log)
     log.write("start", args={k: v for k, v in vars(args).items()})
-    probe = Probe(client, patch_position, log, args)
+    probe = Probe(client, patch_position, log, args, login=login)
     try:
         probe.run()
     except (KeyboardInterrupt, EOFError):
