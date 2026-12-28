@@ -91,20 +91,16 @@ class TradeQualityConfig:
 
 
 async def load_trade_quality_config(session) -> TradeQualityConfig:
-    """Load all trade_quality rows in a single query."""
+    """Load all trade_quality rows in a single query. Raises if they can't be read."""
     from sqlalchemy import text
 
-    try:
-        result = await session.execute(
-            text(
-                "SELECT parameter_name, parameter_value "
-                "FROM system_config WHERE category = 'trade_quality'"
-            )
+    result = await session.execute(
+        text(
+            "SELECT parameter_name, parameter_value "
+            "FROM system_config WHERE category = 'trade_quality'"
         )
-        params = {r.parameter_name: r.parameter_value for r in result.fetchall()}
-    except Exception as exc:
-        logger.warning("Failed to load trade_quality config (%s); using defaults", exc)
-        return TradeQualityConfig.defaults()
+    )
+    params = {r.parameter_name: r.parameter_value for r in result.fetchall()}
 
     if not params:
         return TradeQualityConfig.defaults()

@@ -108,19 +108,16 @@ class DimensionWeightConfig:
 
     @classmethod
     def from_database(cls, session) -> "DimensionWeightConfig":
+        """Raises if the weights can't be read: defaults are not the saved weights."""
         from sqlalchemy import text
 
-        try:
-            rows = session.execute(
-                text(
-                    "SELECT parameter_name, parameter_value "
-                    "FROM system_config WHERE category = 'dimension_weights'"
-                )
-            ).fetchall()
-            params = {r.parameter_name: r.parameter_value for r in rows}
-        except Exception:
-            logger.warning("Failed to load dimension weight config, using defaults")
-            return cls()
+        rows = session.execute(
+            text(
+                "SELECT parameter_name, parameter_value "
+                "FROM system_config WHERE category = 'dimension_weights'"
+            )
+        ).fetchall()
+        params = {r.parameter_name: r.parameter_value for r in rows}
 
         if not params:
             return cls()

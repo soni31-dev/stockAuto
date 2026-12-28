@@ -6,7 +6,7 @@ Story 17.1 & 17.2: Paper Trading Mode and Performance Tracking
 import asyncio
 import functools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -21,7 +21,8 @@ from backend.services.fyers_rate_limiter import priority_calls
 from backend.api.dependencies import get_current_user, get_db, require_admin
 from backend.core.adaptive_blocklist import (
     BlocklistEngine,
-    fetch_pattern_stats,
+    fetch_pattern_history,
+    pattern_stats,
     is_pattern_blocked,
 )
 from backend.core.config import get_settings
@@ -48,7 +49,7 @@ from backend.core.symbol_cooldown import (
     fetch_last_big_loss,
 )
 from backend.core.time_filter import check_entry_time
-from backend.core.trade_quality_config import load_trade_quality_config
+from backend.core.trade_quality_config import TradeQualityConfig, load_trade_quality_config
 from backend.core.volume_profile import (
     VolumeProfileConfig,
     build_profile,
@@ -1642,15 +1643,50 @@ class _ScanRules:
     """What a candidate is judged by; the same for a paper scan and a backtest."""
 
     detector: object
-    dim_engine: object
     tq_cfg: object
-    min_confidence: int
     order_flow: Callable            # (symbol, direction, candles) -> score
+    # These three are set from the scan's inputs by _scan_symbol.
+    dim_engine: object = None
+    min_confidence: int = 100
     blocklist: dict = field(default_factory=dict)
     regime: str = "NEUTRAL"
     fii_bias: object = None
     fii_adjuster: object = None
     sector_delta: Callable | None = None    # async (symbol, direction) -> points
+
+
+@dataclass(frozen=True)
+class _ScanInputs:
+    """What decides an entry besides candles and settings. All of it, or no entry."""
+
+    weights: object
+    quality: object
+    history: list                   # closed paper trades, for the blocklist
+
+    def blocklist(self, now: datetime | None = None, since: Sequence = ()) -> dict:
+        """(pattern, timeframe) decisions as of ``now``; ``since`` adds closed
+        positions that are not in the history (a replay's own)."""
+        config = self.quality.blocklist
+        if not config.enabled:
+            return {}
+        rows = [*self.history, *(
+            (p.pattern_name, p.timeframe, p.pnl, p.exit_time)
+            for p in since if p.status == "CLOSED")]
+        return BlocklistEngine(config).evaluate_batch(pattern_stats(rows, config), now=now)
+
+
+async def _load_scan_inputs(before: datetime | None = None) -> _ScanInputs:
+    """For a scan or a replay. Raises if any of it can't be read: a default is
+    not the saved value, and would admit trades the saved one refuses."""
+    from backend.core.dimension_integration_engine import DimensionWeightConfig
+
+    async with get_async_session() as session:
+        weights = await session.run_sync(DimensionWeightConfig.from_database)
+    async with get_async_session() as session:
+        quality = await load_trade_quality_config(session)
+        history = (await fetch_pattern_history(session, quality.blocklist, before)
+                   if quality.blocklist.enabled else [])
+    return _ScanInputs(weights, quality, history)
 
 
 @dataclass(frozen=True)
@@ -1944,6 +1980,26 @@ async def _signals(symbol: str, tf_candles_map: dict, rules: _ScanRules, scan_re
         funnel["after_mtf"] += 1
         yield _Signal(pattern.name, pattern.direction.value, tf_label, candle_time,
                       pattern.stop_loss, final_score)
+
+
+async def _scan_symbol(
+    symbol: str, *, candles: dict, weights, settings: dict, blocklist: dict,
+    rules: _ScanRules, scan_result: dict, take: Callable,
+) -> bool:
+    """The one way from a stock's candles to sizing, for paper, live and replay.
+
+    ``settings`` is {account: TradingSettings}. ``take(signal, settings)`` sizes
+    and places; True ends it: one trade per symbol.
+    """
+    from backend.core.dimension_integration_engine import DimensionIntegrationEngine
+
+    rules = replace(
+        rules, dim_engine=DimensionIntegrationEngine(weights), blocklist=blocklist,
+        min_confidence=min((s.confidence_threshold for s in settings.values()), default=100))
+    async for signal in _signals(symbol, candles, rules, scan_result):
+        if await take(signal, settings):
+            return True
+    return False
 
 
 def _exclusive_scan(fn):
@@ -2328,14 +2384,9 @@ async def _execute_paper_scan():
 
         from backend.services.stock_universe import EXPANDED_UNIVERSE, FNO_MIDCAP_ADDITIONS
         from backend.core.pattern_detector import PatternDetector
-        from backend.core.dimension_integration_engine import (
-            DimensionIntegrationEngine, DimensionWeightConfig)
         from backend.core.timeframe_scanner import TimeframeScanner
 
         detector = PatternDetector()
-        async with get_async_session() as weight_session:     # the saved weights
-            dim_engine = DimensionIntegrationEngine(
-                await weight_session.run_sync(DimensionWeightConfig.from_database))
         scanner = TimeframeScanner(detector)
 
         # Load scan_universe_mode from DB: "30" = F&O midcaps only, "80" = full universe
@@ -2361,28 +2412,27 @@ async def _execute_paper_scan():
             scan_universe_mode, len(symbols), len(BANNED_SYMBOLS),
         )
 
-        # --- TRADE-QUALITY FILTERS: load config + compute one-shot decisions ---
-        tq_cfg = None
+        # Weights, quality filters and blocklist history, once per scan. Unreadable
+        # means no new entry; what is open is managed all the same.
+        inputs = None
         blocklist_decisions: dict = {}
         try:
-            db_cfg = get_async_session()
-            async with db_cfg as cfg_session:
-                tq_cfg = await load_trade_quality_config(cfg_session)
-                # Pre-compute pattern blocklist once per scan
-                if tq_cfg.blocklist.enabled:
-                    stats = await fetch_pattern_stats(cfg_session, tq_cfg.blocklist)
-                    blocklist_decisions = BlocklistEngine(tq_cfg.blocklist).evaluate_batch(stats)
-                    blocked_count = sum(1 for d in blocklist_decisions.values() if d.blocked)
-                    logger.info(
-                        "Adaptive blocklist: %d/%d (pattern,timeframe) pairs blocked",
-                        blocked_count, len(blocklist_decisions),
-                    )
+            inputs = await _load_scan_inputs()
+            blocklist_decisions = inputs.blocklist()
+            if blocklist_decisions:
+                logger.info(
+                    "Adaptive blocklist: %d/%d (pattern,timeframe) pairs blocked",
+                    sum(1 for d in blocklist_decisions.values() if d.blocked),
+                    len(blocklist_decisions),
+                )
         except Exception as exc:
-            logger.warning("Trade-quality config load failed: %s; using defaults", exc)
-
-        if tq_cfg is None:
-            from backend.core.trade_quality_config import TradeQualityConfig
-            tq_cfg = TradeQualityConfig.defaults()
+            inputs = None
+            scan_result["errors"].append(f"Scan inputs unreadable: {str(exc)[:100]}")
+            await send_critical_alert(
+                "scan-inputs",
+                f"No new trades: the scan's saved weights, filters or trade history can't "
+                f"be read ({exc}). Open positions are still managed.")
+        tq_cfg = inputs.quality if inputs else TradeQualityConfig.defaults()
 
         # Load live-trading config — controls paper-vs-live branching at order time.
         # Kept conservative: live_trading_enabled defaults to false until operator
@@ -2542,13 +2592,13 @@ async def _execute_paper_scan():
             set.intersection(*({p["symbol"] for p in b.open} for b in books.values()))
             if books else set()
         )
-        min_confidence = min(
-            (b.settings.confidence_threshold for b in books.values()), default=100)
         smallest_capital = min(
             (float(b.settings.total_capital) for b in books.values()), default=0.0)
 
         # Skip new-entry phase if global gates already failed
-        if not books:
+        if inputs is None:
+            symbols = []
+        elif not books:
             logger.warning("Scan: no account may open %s trades — no new entries", mode)
             symbols = []
         elif new_entries_blocked_eod:
@@ -2583,9 +2633,8 @@ async def _execute_paper_scan():
         fii_bias, fii_adjuster = await _load_fii_dii_bias()
 
         rules = _ScanRules(
-            detector=detector, dim_engine=dim_engine, tq_cfg=tq_cfg,
-            min_confidence=min_confidence, order_flow=_live_order_flow(fyers_client),
-            blocklist=blocklist_decisions, regime=current_regime_dir,
+            detector=detector, tq_cfg=tq_cfg,
+            order_flow=_live_order_flow(fyers_client), regime=current_regime_dir,
             fii_bias=fii_bias, fii_adjuster=fii_adjuster, sector_delta=_sector_flow_delta,
         )
 
@@ -2639,19 +2688,25 @@ async def _execute_paper_scan():
                 scan_result["symbols_scanned"] += 1
                 funnel["fetched"] += 1
 
-                async for signal in _signals(symbol, tf_candles_map, rules, scan_result):
-                    # Each account sizes it, checks it's worth taking after
-                    # charges, and places it.
-                    if await _place_trade(
+                # Each account sizes it, checks it's worth taking after charges,
+                # and places it.
+                async def take(signal, settings):
+                    return await _place_trade(
                         mode, books, scan_result,
                         symbol=symbol, timeframe=signal.timeframe,
                         direction=signal.direction, pattern=signal.pattern,
                         candle_time=signal.candle_time, stop=signal.stop, price=ltp,
                         confidence=signal.confidence, size_multiplier=event_size_multiplier,
                         sector_config=tq_cfg.sector, live_config=live_cfg,
-                    ):
-                        open_symbols.add(symbol)
-                        break  # One trade per symbol
+                    )
+
+                if await _scan_symbol(
+                    symbol, candles=tf_candles_map, weights=inputs.weights,
+                    settings={a: b.settings for a, b in books.items()},
+                    blocklist=blocklist_decisions, rules=rules, scan_result=scan_result,
+                    take=take,
+                ):
+                    open_symbols.add(symbol)
 
             except Exception as e:
                 scan_result["errors"].append(f"{symbol}: {str(e)[:80]}")

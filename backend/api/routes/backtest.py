@@ -239,6 +239,8 @@ async def _run_backtest_task(job_id: str) -> None:
                 )
                 engine = FrozenBacktestEngine(bt_config)
                 bt_result = await engine.run(historical_data)
+                if bt_result.error:
+                    raise RuntimeError(f"Nothing was replayed: {bt_result.error}")
 
                 # Save trades to database
                 await save_backtest_trades(session, job_id, bt_result.trades)

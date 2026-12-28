@@ -19,6 +19,7 @@ core BlocklistEngine is unit-testable without a database.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterable
@@ -172,22 +173,21 @@ class BlocklistEngine:
 # ---------------------------------------------------------------------------
 
 
-async def fetch_pattern_stats(
-    session,
-    config: BlocklistConfig,
-) -> list[PatternStats]:
-    """Compute rolling per-(pattern, timeframe) stats from paper_positions.
+_SUFFIX = r"\s*\([^)]+\)\s*$"       # "Hammer (15M)" is the Hammer pattern
 
-    Uses a window function over the last `lookback_trades` CLOSED trades per
-    (base_pattern_name, timeframe). Returns one PatternStats per pair with
-    sufficient data.
-    """
+
+async def fetch_pattern_history(
+    session, config: BlocklistConfig, before: datetime | None = None,
+) -> list[tuple]:
+    """The last ``lookback_trades`` closed paper trades of every (pattern,
+    timeframe), as (pattern, timeframe, pnl, exit_time). ``before`` leaves out
+    what was closed from then on, for a replay of the past."""
     from sqlalchemy import text
 
-    query = text("""
+    earlier = "AND exit_time < :before" if before else ""
+    query = text(f"""
         WITH ranked AS (
             SELECT
-                -- Strip "(timeframe)" suffix from pattern name for grouping
                 regexp_replace(pattern_name, '\\s*\\([^)]+\\)\\s*$', '') AS base_pattern,
                 timeframe,
                 pnl,
@@ -202,34 +202,37 @@ async def fetch_pattern_stats(
             WHERE status = 'CLOSED'
               AND pnl IS NOT NULL
               AND pattern_name IS NOT NULL
+              {earlier}
         )
-        SELECT
-            base_pattern AS pattern_name,
-            timeframe,
-            COUNT(*) AS total_trades,
-            SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
-            SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END) AS losses,
-            MAX(exit_time) AS last_trade_at
-        FROM ranked
-        WHERE rn <= :lookback
-        GROUP BY base_pattern, timeframe
+        SELECT base_pattern, timeframe, pnl, exit_time FROM ranked WHERE rn <= :lookback
     """)
-    result = await session.execute(query, {"lookback": config.lookback_trades})
-    rows = result.fetchall()
+    params = {"lookback": config.lookback_trades}
+    if before:
+        params["before"] = before
+    return [tuple(row) for row in (await session.execute(query, params)).fetchall()]
+
+
+def pattern_stats(history: Iterable[tuple], config: BlocklistConfig) -> list[PatternStats]:
+    """Rolling stats per (pattern, timeframe) from closed trades as
+    ``fetch_pattern_history`` gives them."""
+    trades: dict[tuple[str, str], list] = {}
+    for name, timeframe, pnl, at in history:
+        trades.setdefault((re.sub(_SUFFIX, "", name), timeframe), []).append((at, pnl))
 
     stats: list[PatternStats] = []
-    for r in rows:
-        total = int(r.total_trades or 0)
-        wins = int(r.wins or 0)
-        win_rate = (wins / total * 100.0) if total > 0 else 0.0
+    oldest = datetime.min.replace(tzinfo=IST)
+    for (name, timeframe), rows in trades.items():
+        rows.sort(key=lambda r: r[0] or oldest, reverse=True)
+        last = rows[:config.lookback_trades]
+        wins = sum(1 for _, pnl in last if pnl > 0)
         stats.append(PatternStats(
-            pattern_name=r.pattern_name,
-            timeframe=r.timeframe,
-            total_trades=total,
+            pattern_name=name,
+            timeframe=timeframe,
+            total_trades=len(last),
             wins=wins,
-            losses=int(r.losses or 0),
-            last_trade_at=r.last_trade_at,
-            win_rate_pct=win_rate,
+            losses=len(last) - wins,
+            last_trade_at=last[0][0],
+            win_rate_pct=wins / len(last) * 100.0,
         ))
     return stats
 
@@ -240,9 +243,7 @@ def is_pattern_blocked(
     timeframe: str,
 ) -> tuple[bool, str]:
     """Convenience lookup. Returns (blocked, reason)."""
-    # Strip "(timeframe)" suffix to match how stats are grouped
-    import re
-    base = re.sub(r"\s*\([^)]+\)\s*$", "", pattern_name).strip()
+    base = re.sub(_SUFFIX, "", pattern_name).strip()
     decision = decisions.get((base, timeframe))
     if decision is None:
         return (False, "NO_HISTORY")

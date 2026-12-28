@@ -6,9 +6,10 @@ the clock and the market, and holds the positions in memory. It writes nothing
 to the trading tables.
 
 Replayed as they are not: order-book depth (the candle proxy is used, as when
-there is none), the adaptive blocklist (built from today's statistics) and
-per-sector flow (no history). Settings, weights, filters and the event calendar
-are today's. At each candle's open: exits (a gap through the stop fills at the
+there is none) and per-sector flow (no history). Settings, weights, filters and
+the event calendar are today's; if the weights, filters or trade history can't
+be read, nothing is replayed. The adaptive blocklist is built from the paper
+trades closed before the first replayed day, plus the replay's own. At each candle's open: exits (a gap through the stop fills at the
 open), then entries, then the loss limit. Then the candle's whole range, for what
 is still held: a stop or target it traded through fills at that level. A candle
 doesn't say which came first, so the stop wins, also against the target on the
@@ -65,17 +66,16 @@ class BacktestResult:
     total_pnl: float = 0.0             # after charges
     max_drawdown: float = 0.0
     trades: list[dict[str, Any]] = field(default_factory=list)
+    error: str | None = None            # why nothing was replayed
 
 
 async def _saved_inputs() -> SimpleNamespace:
-    """What the paper scan reads from the database besides the account's profile,
-    read the same way. Like the scan, a part that can't be read is left at its default."""
+    """What scores candidates besides the scan's inputs. Like the scan, a part
+    that can't be read is left at its default."""
     from sqlalchemy import select, text
 
-    from backend.core.dimension_integration_engine import DimensionWeightConfig
     from backend.core.fii_dii_adjustment import FIIDIIAdjustmentConfig
     from backend.core.fii_dii_bias import FIIDIIBiasConfig
-    from backend.core.trade_quality_config import TradeQualityConfig, load_trade_quality_config
     from backend.database import get_async_session
     from backend.models.fii_dii_data import FIIDIIData
 
@@ -86,9 +86,6 @@ async def _saved_inputs() -> SimpleNamespace:
         except Exception as exc:
             logger.warning("Backtest uses a default for %s: %s", load.__name__, exc)
             return default
-
-    async def weights(session):
-        return await session.run_sync(DimensionWeightConfig.from_database)
 
     async def fii_bias(session):
         return await session.run_sync(FIIDIIBiasConfig.from_database)
@@ -115,8 +112,6 @@ async def _saved_inputs() -> SimpleNamespace:
 
     return SimpleNamespace(
         watchlists=await read(watchlists, {}),
-        weights=await read(weights, None),
-        quality=await read(load_trade_quality_config, TradeQualityConfig.defaults()),
         regimes=await read(regimes, []),
         fii_rows=await read(fii_rows, []),
         fii_bias=await read(fii_bias, None),
@@ -199,6 +194,7 @@ class FrozenBacktestEngine:
         self._peak = 0.0
         self._claims: set = set()
         self._saved: SimpleNamespace | None = None
+        self._inputs = None                 # the scan's, read by run()
 
     def add(self, position) -> None:        # the exit code records a part-sale here
         self.positions.append(position)
@@ -223,15 +219,22 @@ class FrozenBacktestEngine:
             for stamp in stamps:
                 moment = datetime.fromtimestamp(stamp, IST)
                 days[moment.date()].add(moment)
-        for day in sorted(days):
-            if not config.start_date or day >= config.start_date:
-                await self._replay_day(market, day, sorted(days[day]))
+        replayed = [d for d in sorted(days) if not config.start_date or d >= config.start_date]
+        if replayed:
+            from backend.api.routes.paper_trading import _load_scan_inputs
+            try:
+                self._inputs = await _load_scan_inputs(
+                    before=datetime.combine(replayed[0], time(0), IST))
+            except Exception as exc:
+                logger.error("Nothing replayed, the scan's inputs can't be read: %s", exc)
+                return BacktestResult(job_id=config.job_id, error=str(exc))
+        for day in replayed:
+            await self._replay_day(market, day, sorted(days[day]))
 
         return self._result()
 
     async def _replay_day(self, market: _Market, day: date, bars: list) -> None:
         from backend.api.routes import paper_trading as scan
-        from backend.core.dimension_integration_engine import DimensionIntegrationEngine
         from backend.core.fii_dii_adjustment import FIIDIIAdjuster
         from backend.core.fii_dii_bias import resolve_effective_bias
         from backend.core.market_calendar import is_trading_day
@@ -245,9 +248,7 @@ class FrozenBacktestEngine:
         bias = resolve_effective_bias(seen, saved.fii_bias)
         rules = scan._ScanRules(
             detector=PatternDetector(),
-            dim_engine=DimensionIntegrationEngine(saved.weights),
-            tq_cfg=saved.quality,
-            min_confidence=config.settings.confidence_threshold,
+            tq_cfg=self._inputs.quality,
             order_flow=lambda symbol, direction, candles:
                 scan._candle_order_flow_score(candles, direction),
             fii_bias=bias.effective_bias if bias else None,
@@ -387,6 +388,7 @@ class FrozenBacktestEngine:
         notes = {"funnel": counts.funnel, "score_histogram": {}, "skipped_reasons": [],
                  "trades_skipped": 0, "patterns_found": 0}
         today = now.replace(hour=0, minute=0, second=0).timestamp()
+        blocklist = self._inputs.blocklist(now=now, since=self.positions)
         picks = self._saved.watchlists.get(now.date(), [])
         for symbol in scan.order_by_priority(list(market.rows), picks):
             if not market.visible(symbol, today):      # nothing traded in it today
@@ -401,11 +403,18 @@ class FrozenBacktestEngine:
             ltp = candles.get("LTP")
             if error or len(candles["5M"]) < 5 or not ltp:
                 continue
-            async for signal in scan._signals(symbol, candles, rules, notes):
-                if self._place(market, rules, symbol, signal, ltp, size):
-                    break      # One trade per symbol
+            async def take(signal, settings):
+                return self._place(
+                    market, rules, symbol, signal, ltp, size, settings[_ACCOUNT])
 
-    def _place(self, market, rules, symbol, signal, price: float, size: float) -> bool:
+            await scan._scan_symbol(
+                symbol, candles=candles, weights=self._inputs.weights,
+                settings={_ACCOUNT: self.config.settings}, blocklist=blocklist,
+                rules=rules, scan_result=notes, take=take)
+
+    def _place(
+        self, market, rules, symbol, signal, price: float, size: float, settings,
+    ) -> bool:
         """``_place_trade`` and ``_place_paper`` for the one replayed account."""
         from backend.api.routes import paper_trading as scan
         from backend.core.sector_limits import check_sector_limits
@@ -419,7 +428,7 @@ class FrozenBacktestEngine:
                 open_positions=held, config=rules.tq_cfg.sector).allowed:
             return False
         plan = plan_trade(
-            self.config.settings, self._state(market, now.date(), None),
+            settings, self._state(market, now.date(), None),
             direction=signal.direction, entry=price,
             stop=round_stop(symbol, signal.stop, signal.direction),
             confidence=signal.confidence, size_multiplier=size)
@@ -430,7 +439,7 @@ class FrozenBacktestEngine:
             return False
         self._claims.add(claim)
         position = scan._new_paper_position(
-            _ACCOUNT, self.config.settings, plan, symbol, signal.timeframe,
+            _ACCOUNT, settings, plan, symbol, signal.timeframe,
             signal.direction, signal.pattern, signal.confidence)
         position.entry_time = now
         self.add(position)

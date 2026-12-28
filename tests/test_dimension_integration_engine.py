@@ -122,11 +122,11 @@ class TestDimensionWeightConfigDefaults:
         assert cfg.order_flow_weight == 0.35
         assert cfg.macd_weight == 0.10
 
-    def test_from_database_error_fallback(self):
+    def test_from_database_error_is_raised(self):
         mock_session = MagicMock()
         mock_session.execute.side_effect = Exception("DB down")
-        cfg = DimensionWeightConfig.from_database(mock_session)
-        assert cfg.order_flow_weight == 0.30
+        with pytest.raises(Exception, match="DB down"):
+            DimensionWeightConfig.from_database(mock_session)
 
     def test_from_database_invalid_value_fallback(self):
         rows = [
