@@ -1068,10 +1068,7 @@ def _apply_paper_exit(
 
     if decision.reason == PARTIAL_1R:
         half = decision.quantity
-        pos.quantity -= half
-        pos.slippage_applied = 1.0  # Mark partial taken
-        pos.earlier_exits = [*(pos.earlier_exits or []), [float(decision.price), half]]
-        pos.stop_loss = decision.new_stop
+        apply_partial_fill(pos, half, float(decision.price), decision.new_stop)
         # Record the partial exit as a separate closed trade
         session.add(PaperPosition(
             account_id=pos.account_id, owner_account_id=pos.owner_account_id,
@@ -1303,7 +1300,12 @@ async def _close_live(
         # The order is gone for good: book what it filled, and forget its id
         # so a retry can't count that same fill again.
         if filled:
-            _book_partial_exit(position, filled, fill_price)
+            # An unconfirmed partial exit left standing moves the stop when it is booked.
+            close = await orders.store.last_close(getattr(position, "id", None))
+            part_exit = (close is not None and close.order_id == order_id
+                         and (close.request or {}).get("breakeven"))
+            apply_partial_fill(position, filled, fill_price,
+                               breakeven(position) if part_exit else None)
         await orders.store.finish_order(account_id, order_id, outcome, db_session)
         position.sl_order_id = None
 
@@ -1358,7 +1360,8 @@ async def _close_live(
                 f"twice: cancel it in FYERS, or close the position there")
         try:
             close_tag = await orders.prepare(
-                account_id, payload, orders.CLOSE, position_id=getattr(position, "id", None))
+                account_id, payload, orders.CLOSE, position_id=getattr(position, "id", None),
+                request={"breakeven": True} if part else None)
             tags.append(close_tag)
             sl_tag = await orders.prepare(
                 account_id, _restored_sl(position), orders.STOP_LOSS)
@@ -1441,7 +1444,7 @@ async def _close_live(
         account_id, order_id, orders.FILLED if filled else orders.CANCELLED, db_session)
     if filled < quantity:
         if filled:
-            _book_partial_exit(position, filled, fill_price)
+            apply_partial_fill(position, filled, fill_price)
         await _replace_protective_sl(
             fyers_client, position, sl_tag,
             proven=None if proof is None else proof - sign * filled)
@@ -1477,10 +1480,7 @@ async def _finish_partial_exit(
         position.account_id, order_id, orders.FILLED if filled else orders.CANCELLED,
         db_session)
     if filled:
-        _book_partial_exit(position, filled, price)
-        if position.quantity > 0:
-            position.sl_price = float(
-                round_stop(position.symbol, position.entry_price, position.direction))
+        apply_partial_fill(position, filled, price, breakeven(position))
     if proof is not None:
         proof -= filled if position.direction == "LONG" else -filled
     await _replace_protective_sl(fyers_client, position, sl_tag, proven=proof)
@@ -1496,18 +1496,34 @@ _CLOSE_FILL_POLLS = 6
 _CLOSE_FILL_POLL_SECONDS = 0.5
 
 
-def _book_partial_exit(position: Position, quantity: int, price: float) -> None:
-    """Move ``quantity`` of an open position into its partial-exit fields."""
-    prev_qty = getattr(position, "partial_exit_qty", None) or 0
-    prev_price = float(getattr(position, "partial_exit_price", None) or 0)
-    total = prev_qty + quantity
-    position.partial_exit_price = round((prev_qty * prev_price + quantity * price) / total, 4)
-    position.partial_exit_qty = total
-    position.partial_exit_time = datetime.now(IST)
-    _add_exit_fill(position, quantity, price)
+def apply_partial_fill(position, quantity: int, price: float, stop: float | None = None):
+    """THE change a partial exit fill makes to an open position, paper or live, however the
+    fill was learnt: fewer shares, the fill on record, and the stop at ``stop`` if given."""
+    if isinstance(position, PaperPosition):
+        position.earlier_exits = [*(position.earlier_exits or []), [float(price), quantity]]
+        position.slippage_applied = 1.0  # Mark partial taken
+    else:
+        prev_qty = getattr(position, "partial_exit_qty", None) or 0
+        prev_price = float(getattr(position, "partial_exit_price", None) or 0)
+        total = prev_qty + quantity
+        position.partial_exit_price = round(
+            (prev_qty * prev_price + quantity * price) / total, 4)
+        position.partial_exit_qty = total
+        position.partial_exit_time = datetime.now(IST)
+        _add_exit_fill(position, quantity, price)
     position.quantity -= quantity
+    if stop is not None and position.quantity > 0:
+        if isinstance(position, PaperPosition):
+            position.stop_loss = stop
+        else:
+            position.sl_price = stop
     logger.warning("%s: %d exited @ %.2f, %d still open",
                    position.symbol, quantity, price, position.quantity)
+
+
+def breakeven(position) -> float:
+    """Where the stop goes once half is banked: the entry price, on a tick."""
+    return float(round_stop(position.symbol, position.entry_price, position.direction))
 
 
 def _add_exit_fill(position, quantity: int, price: float) -> None:
@@ -2221,6 +2237,8 @@ async def _place_live(
         direction=direction, quantity=plan.quantity, entry_price=float(plan.entry),
         stop_loss_price=float(plan.stop), pattern_name=f"{pattern} ({timeframe})",
         confidence_score=confidence, partial_exit_1r=book.settings.partial_exit_1r,
+        target_r=float(book.settings.target_r),
+        trailing_enabled=book.settings.trailing_enabled,
     )
     async with get_async_session() as session:
         result = await execute_live_trade(book.manager, request, session)

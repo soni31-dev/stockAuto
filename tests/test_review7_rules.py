@@ -368,7 +368,7 @@ class TestLiveTestOrderSell:
         r = await self._run(broker)
         assert not r.json()["passed"]
         assert broker.net == {SYMBOL: 0} and closes(broker) == []
-        assert await positions() == []
+        assert [p.status for p in await positions()] == ["CLOSED"]
 
 
 class TestLiveTestOrderStop:

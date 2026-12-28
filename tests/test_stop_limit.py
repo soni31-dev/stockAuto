@@ -956,9 +956,11 @@ class TestTheLiveTestOrder:
 
     @staticmethod
     def without_a_row(broker):
+        """The row is gone once the share is sold."""
         real = broker.positions
         broker.positions = lambda: {**real(), "netPositions": [
-            p for p in real()["netPositions"] if p["symbol"] != SYMBOL]}
+            p for p in real()["netPositions"] if p["symbol"] != SYMBOL or not any(
+                o["side"] < 0 and o["filledQty"] for o in broker.orders)]}
 
     async def test_a_row_at_zero_is_flat(self, world, monkeypatch):
         result = await self._run(monkeypatch, StopLimitBroker())

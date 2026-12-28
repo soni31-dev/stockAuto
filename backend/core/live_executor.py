@@ -61,7 +61,11 @@ class LiveTradeRequest:
     stop_loss_price: float
     pattern_name: str
     confidence_score: int
-    partial_exit_1r: bool = False
+    # The exit profile, fixed before the order goes (see with_exit_profile).
+    partial_exit_1r: bool | None = None
+    target_r: float | None = None
+    trailing_enabled: bool | None = None
+    stop_pct: float | None = None   # the stop this far from the FILL, not at stop_loss_price
 
 
 @dataclass(frozen=True)
@@ -224,6 +228,7 @@ async def execute_live_trade(
     Returns:
         LiveExecutionResult with outcome and order_ids.
     """
+    request = await with_exit_profile(request)
     tag = orders.new_tag()
     sl_tag = exit_tag = None
     with orders.in_progress(tag):
@@ -273,20 +278,40 @@ def _failed(code: str, message: str | None, entry_order_id=None) -> LiveExecutio
         sl_order_id=None, error_code=code, error_message=message)
 
 
-async def _exit_settings(account_id: str) -> tuple[Decimal, bool]:
-    """The account's LIVE exit settings, stamped on the position it is about to open.
+async def with_exit_profile(request: LiveTradeRequest) -> LiveTradeRequest:
+    """The request with its exit profile filled in from the account's LIVE settings.
 
-    Read here, where every live position is written, so no way of entering can skip them.
-    A position that exists must be recorded, so unusable settings fall back to the defaults,
-    and the read has its own session: a failed one must not abort the caller's transaction.
+    Done before the order is sent and saved with it, so nothing that happens after the fill
+    can change what was authorised. A position that exists must be recorded, so unusable
+    settings fall back to the defaults.
     """
+    if None not in (request.partial_exit_1r, request.target_r, request.trailing_enabled):
+        return request
     try:
         async with get_async_session() as session:
-            settings = await load_settings(session, account_id, "LIVE")
+            settings = await load_settings(session, request.account_id, "LIVE")
     except SettingsUnavailable as exc:
         logger.error("Default exit settings used: %s", exc)
         settings = TradingSettings
-    return settings.target_r, settings.trailing_enabled
+    return replace(
+        request,
+        partial_exit_1r=bool(settings.partial_exit_1r if request.partial_exit_1r is None
+                             else request.partial_exit_1r),
+        target_r=float(settings.target_r if request.target_r is None else request.target_r),
+        trailing_enabled=bool(settings.trailing_enabled if request.trailing_enabled is None
+                              else request.trailing_enabled))
+
+
+def _at_fill(client, entry_tag: str, request: LiveTradeRequest) -> LiveTradeRequest:
+    """At what it really cost, not the price the signal was judged at."""
+    price = orders.fill_price_by_tag(client, entry_tag)
+    if price:
+        request = replace(request, entry_price=price)
+    if request.stop_pct and request.entry_price > 0:
+        side = 1 if request.direction.upper() == "LONG" else -1
+        request = replace(
+            request, stop_loss_price=request.entry_price * (1 - side * request.stop_pct))
+    return request
 
 
 async def protect_entry(
@@ -306,6 +331,7 @@ async def protect_entry(
     ``sl_order_id``: it has one already. ``place_stop=False``: it may have
     one, so don't place another.
     """
+    request = await with_exit_profile(request)      # (already done, unless an old intent)
     # Nothing is claimed for an order that shows as filled with no fill in the trade book:
     # the entry stays ACCEPTED and recovery comes back to it.
     if (sl_order_id is None and place_stop
@@ -316,6 +342,15 @@ async def protect_entry(
             f"{request.symbol} (account {request.account_id}): the entry is not yet shown in "
             f"FYERS' trade book, so it has NO STOP-LOSS. It will be protected once it is.")
         return _failed("FILL_UNCONFIRMED", "no fill in the trade book yet", entry_order_id)
+
+    # Read after the wait: a fill can take a moment to show.
+    request = _at_fill(fyers_client, entry_tag, request)
+    if request.entry_price <= 0:       # no price to stop from: recovery comes back to it
+        await send_critical_alert(
+            f"fill-unconfirmed:{request.account_id}:{request.symbol}",
+            f"{request.symbol} (account {request.account_id}): the entry's fill price can't "
+            f"be read, so it has NO STOP-LOSS. It will be protected once it can.")
+        return _failed("FILL_UNCONFIRMED", "no fill price in the trade book", entry_order_id)
 
     # 2. Place protective SL order
     if sl_order_id is None and place_stop:
@@ -344,6 +379,7 @@ async def protect_entry(
                 if isinstance(outcome, LiveExecutionResult):
                     return outcome
                 request, sl_resp = outcome
+                request = _at_fill(fyers_client, entry_tag, request)
 
             if orders.is_unknown(sl_resp):
                 # It may be there. Exiting now could leave it behind to open the
@@ -379,7 +415,6 @@ async def protect_entry(
 
     # 3. Persist Position row
     try:
-        target_r, trailing_enabled = await _exit_settings(request.account_id)
         sl_distance = abs(float(request.entry_price) - float(request.stop_loss_price))
         position = Position(
             account_id=request.account_id,
@@ -394,8 +429,8 @@ async def protect_entry(
             initial_sl_distance=Decimal(str(sl_distance)),
             opened_at=datetime.now(timezone.utc),
             partial_exit_1r=request.partial_exit_1r,
-            target_r=target_r,
-            trailing_enabled=trailing_enabled,
+            target_r=Decimal(str(request.target_r)),
+            trailing_enabled=request.trailing_enabled,
         )
         db.add(position)
         await db.commit()

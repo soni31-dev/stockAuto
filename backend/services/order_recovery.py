@@ -564,8 +564,10 @@ async def settle_exit(client, intent, position, session) -> bool:
         else:
             await mark(orders.FILLED)
     else:
-        from backend.api.routes.paper_trading import _book_partial_exit
-        _book_partial_exit(position, found["filled"], found["price"])
+        from backend.api.routes.paper_trading import apply_partial_fill, breakeven
+        apply_partial_fill(
+            position, found["filled"], found["price"],
+            breakeven(position) if (intent.request or {}).get("breakeven") else None)
         if position.sl_order_id == found["id"]:
             position.sl_order_id = None
         await mark(orders.FILLED)

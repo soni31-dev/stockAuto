@@ -85,6 +85,11 @@ class MemoryIntentStore(IntentStore):
     async def unfinished(self, account_id=None, symbol=None):
         return self._where(lambda r: r.status in ACTIVE, account_id, symbol)
 
+    async def last_close(self, position_id):
+        found = [r for r in self.rows.values()
+                 if (r.position_id, r.purpose) == (position_id, "CLOSE")]
+        return found[-1] if found else None
+
     async def last_child(self, parent, purpose):
         found = [r for r in self.rows.values() if (r.parent_tag, r.purpose) == (parent, purpose)]
         return found[-1] if found else None

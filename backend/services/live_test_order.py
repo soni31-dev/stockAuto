@@ -2,10 +2,12 @@
 
 Buy 1 share at market, confirm the fill, place its stop-loss and confirm it
 is working, tighten it by one tick (orders.modify_stop) and confirm FYERS shows
-the new trigger, cancel it and confirm that, sell the share at market and confirm
-the fill, and check FYERS shows the position flat. Every order goes through
-orders.send, so each one is saved, tagged and journaled before it is sent,
-exactly as a real trade's are.
+the new trigger, record the position, close it the way every live position is
+closed (cancel the stop, confirmed, then sell), and check FYERS shows it flat.
+Every order goes through orders.send, so each one is saved, tagged and journaled
+before it is sent, exactly as a real trade's are. The admin's test is the one
+entry the dashboard's live-trading switch does not stop; the server permission
+and the kill switches do.
 
 If a step fails after the share was bought, the share is recorded as a live
 position (with its stop-loss if it has one) so that the system manages it and
@@ -16,13 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from decimal import Decimal
 
 from sqlalchemy import select
 
 from backend.core.live_executor import (
-    LiveTradeRequest, _build_entry_order, _build_exit_order, _build_sl_order, protect_entry,
+    LiveTradeRequest, _build_entry_order, _build_sl_order, protect_entry, with_exit_profile,
 )
 from backend.core.tick_size import tick_for
 from backend.database import get_async_session
@@ -30,7 +32,7 @@ from backend.models.position import Position
 from backend.services import orders
 from backend.services.critical_alert import send_critical_alert
 from backend.services.order_recovery import (
-    broker_positions, log_decision, position_row, restore_stop_after_rejection)
+    broker_positions, log_decision, position_row)
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +62,7 @@ def _filled(found) -> bool:
 
 async def run(client, account_id: str, symbol: str, username: str) -> dict:
     account_id = str(account_id)
-    why = await orders.new_orders_blocked(account_id)
+    why = await orders.new_orders_blocked(account_id, dashboard_switch=False)
     if why:
         raise TestOrderRefused(why)
     if client is None or getattr(client, "_fyers_model", None) is None:
@@ -90,28 +92,29 @@ async def run(client, account_id: str, symbol: str, username: str) -> dict:
                        "ok" if ok else "FAILED", info)
         return ok
 
-    request = LiveTradeRequest(
+    request = await with_exit_profile(LiveTradeRequest(
         account_id=account_id, symbol=symbol, timeframe="TEST", direction="LONG",
         quantity=1, entry_price=0.0, stop_loss_price=0.0, pattern_name="LIVE TEST ORDER",
-        confidence_score=0)
+        confidence_score=0, partial_exit_1r=False, stop_pct=STOP_BELOW))
     entry_payload = _build_entry_order(request)
     entry_tag = await orders.prepare(account_id, entry_payload, orders.ENTRY,
                                      request=asdict(request))
     bought = price = sl_id = None
+    recorded = False        # it has its position row
     with orders.in_progress(entry_tag):
         try:
-            bought, price, sl_id = await _cycle(
+            bought, price, sl_id, recorded = await _cycle(
                 client, account_id, symbol, request, entry_payload, entry_tag, step)
         except Exception as exc:
             step("unexpected error", False, message=str(exc))
         passed = all(s["ok"] for s in steps)
         if bought and not passed:
             # Hand the share to the system to manage, with whatever stop it has.
-            request = LiveTradeRequest(**{**asdict(request), "entry_price": price,
-                                          "stop_loss_price": price * (1 - STOP_BELOW)})
-            async with get_async_session() as s:
-                await protect_entry(client, request, s, entry_tag, bought,
-                                    sl_order_id=sl_id, place_stop=False)
+            if not recorded:
+                async with get_async_session() as s:
+                    await protect_entry(
+                        client, _filled_at(request, price), s, entry_tag, bought,
+                        sl_order_id=sl_id, place_stop=False)
             await send_critical_alert(
                 f"test-order:{entry_tag}",
                 f"LIVE TEST ORDER for {symbol} (account {account_id}) FAILED after buying 1 "
@@ -127,23 +130,27 @@ async def run(client, account_id: str, symbol: str, username: str) -> dict:
     return {"passed": passed, "symbol": symbol, "steps": steps}
 
 
+def _filled_at(request: LiveTradeRequest, price: float) -> LiveTradeRequest:
+    return replace(request, entry_price=price, stop_loss_price=price * (1 - STOP_BELOW))
+
+
 async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, step):
-    """Returns (entry order id if it bought, fill price, working stop-loss id)."""
+    """Returns (entry order id if the share is still ours, fill price, working stop-loss id,
+    whether it has its position row)."""
     resp = await orders.send(client, account_id, entry_payload, orders.ENTRY,
-                             tag=entry_tag, prepared=True)
+                             tag=entry_tag, prepared=True, test_order=True)
     if not step("buy 1 at market", resp.success, tag=entry_tag, order_id=resp.order_id,
                 message=resp.message):
-        return None, None, None
+        return None, None, None, False
     found = await _wait_for(client, entry_tag, _filled)
     if not step("buy filled", isinstance(found, dict) and found["filled"] >= 1,
                 found=found if isinstance(found, dict) else str(found)):
         if isinstance(found, dict) and found["status"] in orders.ORDER_LIVE:
             await orders.cancel(client, account_id, found["id"], "test order: buy didn't fill")
-        return None, None, None
+        return None, None, None, False
     bought, price = found["id"], found["price"]
 
-    stop = LiveTradeRequest(**{**asdict(request), "entry_price": price,
-                               "stop_loss_price": price * (1 - STOP_BELOW)})
+    stop = _filled_at(request, price)
     sl_payload = _build_sl_order(stop)
     sl_tag = await orders.prepare(account_id, sl_payload, orders.STOP_LOSS, parent=entry_tag)
     await orders.wait_until_held(client, account_id, symbol, 1, sl_payload["qty"])
@@ -151,7 +158,7 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
                                   tag=sl_tag, prepared=True)
     if not step("stop-loss placed", resp.success, tag=sl_tag, order_id=resp.order_id,
                 trigger=sl_payload["stopPrice"], message=resp.message):
-        return bought, price, None
+        return bought, price, None, False
     found = await _wait_for(client, sl_tag, lambda f: f["status"] in orders.ORDER_LIVE)
     live = isinstance(found, dict) and found["status"] in orders.ORDER_LIVE
     # FYERS may hold our SL-M as a stop-limit with a limit below the trigger. That is
@@ -169,7 +176,7 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
                 fyers_type=shown_stop.type if isinstance(shown_stop, orders.StopRow) else None,
                 fyers_limit=shown_stop.limit if isinstance(shown_stop, orders.StopRow) else None,
                 message=how):
-        return bought, price, (found["id"] if live else None)
+        return bought, price, (found["id"] if live else None), False
     sl_id = found["id"]
 
     # Tighten it by one tick, through the only code that may (orders.modify_stop),
@@ -202,49 +209,53 @@ async def _cycle(client, account_id, symbol, request, entry_payload, entry_tag, 
     elif change.unknown and isinstance(shown, float):
         trigger = max(trigger, shown)       # whatever FYERS shows is what it has
 
-    # Its stop-loss goes first, and only on FYERS' word: cancelled, or filled
-    # while the cancel was on its way (then the share is sold already).
-    ended = await orders.cancel_and_confirm(client, account_id, sl_id,
-                                            "test order: cancel its stop-loss", quantity=1)
-    if ended is not None and ended["filled"]:
+    # From here it is an ordinary live position, closed the way every one is.
+    async with get_async_session() as session:
+        recorded = await protect_entry(
+            client, stop, session, entry_tag, bought, sl_order_id=sl_id, place_stop=False)
+    if not recorded.success:
+        step("position recorded", False, message=recorded.error_message)
+        return bought, price, sl_id, False
+    from backend.api.routes import paper_trading as pt
+    async with pt._position_lock, get_async_session() as session:
+        position = await session.get(Position, recorded.position_id)
+        position.sl_price = trigger
+        await session.commit()
+        closed = await pt._close_live_position(client, position, "TEST_ORDER", None, session)
+        await session.commit()
+        left_stop = position.sl_order_id
+
+    old = orders.order_by_id(client, sl_id)
+    old = old if isinstance(old, dict) else None
+    if old is not None and old["filled"]:
         step("stop-loss cancelled", False, message="it filled instead: the share is sold",
-             found=ended)
-        await orders.note(sl_tag, orders.FILLED, sl_id)
-        await orders.note(entry_tag, orders.FILLED)     # bought, and sold by the stop
-        return None, price, None
-    if not step("stop-loss cancelled", ended is not None, found=ended or "not shown ended"):
-        await orders.store.cancel_unconfirmed(account_id, sl_id, True)
-        return bought, price, sl_id     # in doubt: no sell beside it
-    await orders.note(sl_tag, orders.CANCELLED, sl_id)
+             found=old)
+        return None, price, None, True
+    step("stop-loss cancelled", old is not None and old["status"] in orders.ORDER_DEAD,
+         found=old or "not shown ended")
+    close = await orders.store.last_close(recorded.position_id)
+    sold = orders.find(client, close.tag) if close is not None else orders.ABSENT
+    sold = sold if isinstance(sold, dict) else None
+    step("sell 1 at market", sold is not None, tag=close.tag if close else None,
+         order_id=sold["id"] if sold else None,
+         message=sold["message"] if sold else "FYERS shows no sell; see the alerts")
+    if not closed or sold is None:
+        if sold is not None:
+            step("sell filled", False, found=sold)
+        if closed:      # found already sold (by hand, say): nothing is open or to protect
+            return None, price, None, True
+        # Only what FYERS shows working is a stop-loss: not an unfilled sell's id.
+        row = orders.stop_row(client, left_stop) if left_stop else None
+        working = (left_stop if isinstance(row, orders.StopRow) and row.working
+                   and row.trigger else None)
+        if working and working != sl_id:
+            step("stop-loss put back", True, order_id=working)
+        return bought, price, working, True
+    if not step("sell filled", sold["filled"] >= 1, found=sold):
+        return bought, price, None, True
 
-    exit_payload = _build_exit_order(stop)
-    close_tag = await orders.prepare(account_id, exit_payload, orders.CLOSE, parent=entry_tag)
-    resp = await orders.send(client, account_id, exit_payload, orders.CLOSE,
-                             tag=close_tag, prepared=True)
-
-    async def stop_back(why: str):
-        """FYERS explicitly rejected the sell: the share gets its stop back."""
-        sl_back = await restore_stop_after_rejection(
-            client, account_id, symbol, "LONG", trigger, cap=1,
-            parent=entry_tag, why=f"LIVE TEST ORDER: {why}")
-        step("stop-loss put back", sl_back is not None, order_id=sl_back)
-        return bought, price, sl_back
-
-    if not step("sell 1 at market", resp.success, tag=close_tag, order_id=resp.order_id,
-                message=resp.message):
-        if not orders.is_unknown(resp):
-            return await stop_back(f"FYERS rejected the sell ({resp.message})")
-        return bought, price, None      # may yet fill: no stop beside it
-    found = await _wait_for(client, close_tag, _filled)
-    if not step("sell filled", isinstance(found, dict) and found["filled"] >= 1,
-                found=found if isinstance(found, dict) else str(found)):
-        if isinstance(found, dict) and found["status"] in orders.ORDER_DEAD:
-            return await stop_back(f"FYERS shows the sell rejected ({found['message']})")
-        return bought, price, None
-    await orders.note(close_tag, orders.FILLED, found["id"])
-
-    await _check_flat(client, symbol, step, bought, found["id"])
-    return None, price, None        # sold: nothing left to manage
+    await _check_flat(client, symbol, step, bought, sold["id"])
+    return None, price, None, True      # sold: nothing left to manage
 
 
 async def _check_flat(client, symbol: str, step, bought_id: str, sold_id: str) -> None:

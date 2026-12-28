@@ -956,6 +956,15 @@ class IntentStore:
                 {"t": parent, "p": purpose})).mappings().first()
         return Intent(**row) if row else None
 
+    async def last_close(self, position_id) -> Intent | None:
+        """The newest close saved for this position."""
+        async with get_async_session() as s:
+            row = (await s.execute(text(
+                f"SELECT {self._COLUMNS} FROM order_intents WHERE position_id = :p "
+                "AND purpose = :c ORDER BY created_at DESC LIMIT 1"),
+                {"p": position_id, "c": CLOSE})).mappings().first()
+        return Intent(**row) if row else None
+
 
 store = IntentStore()
 
@@ -1261,6 +1270,20 @@ async def owned(client, account_id, symbol: str) -> int | None:
         return net if fills else None
     except Exception as exc:
         logger.warning("Trade book unreadable (owned): %s", exc)
+        return None
+
+
+def fill_price_by_tag(client, tag: str) -> float | None:
+    """The average price the trade book shows for this tag's fills; None if it shows none."""
+    try:
+        with priority_calls():
+            trades = client._fyers_model.tradebook()
+        fills = [(int(t["tradedQty"]), float(t["tradePrice"]))
+                 for t in trades.get("tradeBook") or [] if _tag_of(t) == tag]
+        total = sum(q for q, _ in fills)
+        return sum(q * p for q, p in fills) / total if total else None
+    except Exception as exc:
+        logger.warning("Fill price of %s unreadable: %s", tag, exc)
         return None
 
 
@@ -2133,11 +2156,12 @@ async def symbol_in_doubt(account_id, symbol: str, exclude_tag: str | None = Non
     return None, False
 
 
-async def new_orders_blocked(account_id) -> str | None:
+async def new_orders_blocked(account_id, *, dashboard_switch: bool = True) -> str | None:
     """Why no new position may be opened in this account, if it may not.
 
     ALLOW_LIVE_TRADING in the server's .env overrides everything else; then the
     kill switch and the dashboard's live-trading switch must both allow it.
+    ``dashboard_switch=False`` is the admin's one-share test order, and only that.
     """
     if not get_settings().allow_live_trading:
         return "ALLOW_LIVE_TRADING is off on the server"
@@ -2148,7 +2172,7 @@ async def new_orders_blocked(account_id) -> str | None:
             await refresh_switches(session)
             if get_kill_switch_manager().is_account_stopped(str(account_id)):
                 return "the KILL SWITCH is on"
-            if not await is_live_mode(session):
+            if dashboard_switch and not await is_live_mode(session):
                 return "live trading is switched off"
     except Exception as exc:
         return f"no new position: the entry switches can't be read ({exc})"
@@ -2159,6 +2183,7 @@ async def send(
     client, account_id, payload: dict, purpose: str, *,
     tag: str | None = None, parent: str | None = None, request: dict | None = None,
     prepared: bool = False, check_room: bool = False, proven: int | None = None,
+    test_order: bool = False,
 ) -> OrderResponse:
     """Place one order: exactly one attempt, ever.
 
@@ -2185,8 +2210,11 @@ async def send(
 
     if purpose == ENTRY:
         # New positions only: stop-losses and closes protect what is open.
-        why = (await new_orders_blocked(account_id)
-               or await _exposure(client, account_id, symbol))
+        if test_order and int(payload["qty"]) != 1:
+            why = "a test order is for one share only"
+        else:
+            why = (await new_orders_blocked(account_id, dashboard_switch=not test_order)
+                   or await _exposure(client, account_id, symbol))
         if why:
             await withdraw(tag)
             return await refuse(why)

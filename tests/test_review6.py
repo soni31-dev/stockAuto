@@ -482,9 +482,11 @@ class TestLiveTestOrder:
         tags = {o["orderTag"].split(":", 1)[1] for o in broker.orders}
         assert tags <= orders._journaled()
         assert [(i.purpose, i.status) for i in await all_intents()] == [
-            ("ENTRY", "FILLED"), ("STOP_LOSS", "CANCELLED"), ("CLOSE", "FILLED")]
+            ("ENTRY", "FILLED"), ("STOP_LOSS", "CANCELLED"), ("CLOSE", "FILLED"),
+            ("STOP_LOSS", "CANCELLED")]     # the restore stop, saved and never needed
         await recover(client)
-        assert len(broker.sent) == 3 and await positions() == []
+        [p] = await positions()     # closed like any live position
+        assert len(broker.sent) == 3 and p.status == "CLOSED"
 
     async def test_close_rejection_after_test_stop_cancel_keeps_position_protected(
             self, world, every_alert):
