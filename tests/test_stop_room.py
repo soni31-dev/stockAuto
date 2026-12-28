@@ -25,6 +25,8 @@ from tests.test_stop_limit import (
     watch,
 )
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 
 async def cycle(client, times=1):
     for _ in range(times):
@@ -320,15 +322,15 @@ class TestOneNewStopAfterAnOversizedOne:
         assert old["status"] == 6 and len(broker.sent) == sent
         assert (await orders.get_hold(ACCOUNT_ID, SYMBOL)).state == orders.OVERSIZED
 
-    async def test_the_trade_book_gone_after_the_cancel_the_positions_still_size_it(
+    async def test_the_trade_book_gone_after_the_cancel_nothing_is_placed(
             self, world, watch, monkeypatch):
         broker, client, old = await self.partly_sold(monkeypatch)
         real = broker.tradebook
         broker.tradebook = lambda data=None: (
             real() if old["status"] == 6 else {"s": "error"})
+        sent = len(broker.sent)
         await cycle(client, 3)
-        [new] = working(broker)
-        assert new["qty"] == 6
+        assert len(broker.sent) == sent and working(broker) == []
 
     async def test_neither_book_after_the_cancel_leaves_the_banner(
             self, world, watch, monkeypatch):
@@ -428,16 +430,24 @@ class TestTheCheckBeforePlacing:
         broker.net[SYMBOL] = 0
         assert (await orders.send_stop(client, ACCOUNT_ID, sl(10))).success
 
-    async def test_a_book_down_uses_the_smaller_of_the_positions_and_the_last_held(
+    async def test_a_close_survives_the_trade_book_failing_after_its_cancel(
             self, world, watch, monkeypatch):
-        """The trade book fails after the books last said 10 held; the positions say 12."""
+        """Ownership was proven before the stop was cancelled: the close still goes."""
+        broker, client = await opened(monkeypatch)
+        real, stop = broker.tradebook, broker.stop()
+        broker.tradebook = lambda data=None: (
+            {"s": "error"} if stop["status"] == 1 else real())
+        monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: {ACCOUNT_ID: client})
+        assert await pt.close_live_positions("KILL_SWITCH") == (1, 1)
+        assert broker.net[SYMBOL] == 0 and working(broker) == []
+
+    async def test_without_the_trade_book_no_stop_is_placed(self, world, watch, monkeypatch):
+        """Positions and an earlier reading don't prove the shares are still ours."""
         broker, client = await opened(monkeypatch)
         broker.stop()["status"] = 1
         assert await orders.held_from_fyers(client, ACCOUNT_ID, SYMBOL) == 10
         no_trade_book(broker)
-        broker.net[SYMBOL] = 12
-        await self.refused(broker, client, sl(11), "only 10")
-        assert (await orders.send_stop(client, ACCOUNT_ID, sl(10))).success
+        await self.refused(broker, client, sl(10), "doesn't prove")
 
     async def test_two_checks_that_disagree_use_the_smaller_and_alert(
             self, world, watch, monkeypatch):
@@ -511,18 +521,13 @@ class TestTheCheckBeforePlacing:
         broker, client = await opened(monkeypatch)
         assert (await orders.modify_stop(client, ACCOUNT_ID, broker.stop()["id"], 99.0)).success
 
-    async def test_the_entry_stop_beside_the_users_own_closes_nothing(
-            self, world, watch, monkeypatch):
-        """A stop is working already: an exit beside it could sell twice."""
+    async def test_no_entry_beside_the_users_own_stop(self, world, watch, monkeypatch):
         broker = StopLimitBroker()
         put_stop(broker, SYMBOL, side=-1, qty=10, tag=None)
-        client = client_for(broker)
-        monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: {ACCOUNT_ID: client})
-        result = await enter(client)
-        assert result.success and result.sl_order_id is None
-        assert [o["type"] for o in broker.orders] == [4, 2]      # the user's, and our entry
-        [position] = await positions()
-        assert position.sl_order_id is None
+        sent = len(broker.sent)
+        result = await enter(client_for(broker))
+        assert not result.success and len(broker.sent) == sent
+        assert await positions() == []
 
     async def test_the_entry_stop_waits_for_the_trade_book(self, world, watch, monkeypatch):
         broker = StopLimitBroker()

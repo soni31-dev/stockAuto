@@ -306,6 +306,17 @@ async def protect_entry(
     ``sl_order_id``: it has one already. ``place_stop=False``: it may have
     one, so don't place another.
     """
+    # Nothing is claimed for an order that shows as filled with no fill in the trade book:
+    # the entry stays ACCEPTED and recovery comes back to it.
+    if (sl_order_id is None and place_stop
+            and not await orders.wait_for_fills(fyers_client, entry_tag)
+            and not _still_filling(fyers_client, entry_tag)):
+        await send_critical_alert(
+            f"fill-unconfirmed:{request.account_id}:{request.symbol}",
+            f"{request.symbol} (account {request.account_id}): the entry is not yet shown in "
+            f"FYERS' trade book, so it has NO STOP-LOSS. It will be protected once it is.")
+        return _failed("FILL_UNCONFIRMED", "no fill in the trade book yet", entry_order_id)
+
     # 2. Place protective SL order
     if sl_order_id is None and place_stop:
         sl_payload = _build_sl_order(request)

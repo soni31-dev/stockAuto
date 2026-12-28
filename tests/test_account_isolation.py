@@ -11,6 +11,8 @@ from backend.services import critical_alert
 from backend.services.broker_api import OrderResponse
 from tests.fake_broker import cancels_show_in_book
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 ACCT_A, ACCT_B = "acct-a", "acct-b"
 
 
@@ -43,6 +45,9 @@ def _client(close_ok=True, message="", ltp=101.0):
 
 
 class _Session:
+    dirty = ()
+    refresh = AsyncMock()
+
     def __init__(self, rows):
         self.rows = rows
         self.commit = AsyncMock()

@@ -23,6 +23,8 @@ from backend.services.fyers_client import FyersAuthManager  # noqa: E402
 from backend.services.orders import OrderPathViolation, _gate_close, _gate_open  # noqa: E402
 from tests.test_order_path_guard import ORDER_ENDPOINTS  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("long_shares_are_held")
+
 ORDER_METHODS = sorted(
     {n for n in dir(fyersModel.FyersModel) if not n.startswith("_")} - orders.READ_METHODS
     | ORDER_ENDPOINTS)
@@ -232,8 +234,8 @@ def test_connect_sdk_hands_nothing_back():
 async def test_orders_send_still_reaches_it(account, network, order_store):
     """The one way: orders.send. (Its HTTP call is made, and trapped here.)"""
     orders._ensure_journal()
-    resp = await orders.send(account, "11111111-1111-4111-8111-111111111111", dict(ORDER),
-                             orders.CLOSE)
+    resp = await orders.send(account, "11111111-1111-4111-8111-111111111111",
+                             dict(ORDER, side=-1), orders.CLOSE)
     assert resp.unknown        # no network: FYERS may or may not have it
     assert ("POST", "https://api-t1.fyers.in/api/v3/orders/sync") in network
 

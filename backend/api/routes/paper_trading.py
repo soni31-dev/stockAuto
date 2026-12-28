@@ -17,6 +17,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.services.fyers_rate_limiter import priority_calls
 from backend.api.dependencies import get_current_user, get_db, require_admin
 from backend.core.adaptive_blocklist import (
     BlocklistEngine,
@@ -1198,6 +1199,12 @@ async def _close_live(
 
     flat = f"{reason}|BROKER_ALREADY_FLAT"
 
+    # The row as it is now, not as the caller read it: it may have been closed since.
+    if position not in db_session.dirty:
+        await db_session.refresh(position)
+    if position.status == "CLOSED":
+        return True
+
     # A held symbol (its stop-loss didn't match the position): nothing is touched. Closing
     # would cancel the stop first, and its replacement is held back too.
     hold = await orders.known_hold(account_id, symbol)
@@ -1212,7 +1219,16 @@ async def _close_live(
         return await refuse(f"the database is not working ({exc})")
 
     # 1. Look before touching anything: with the state unknown, the SL stays.
+    proof = None    # signed shares the trade book proved ours, before anything is cancelled
     net = _broker_net_qty(fyers_client, position.symbol)
+    if net:
+        # Only what our own fills bought is ours to close. With no proof, nothing is
+        # touched, the stop-loss included.
+        ours = await orders.owned(fyers_client, account_id, symbol)
+        if ours is None:
+            return await refuse("FYERS' trade book doesn't prove these shares are ours")
+        proof = ours
+        net = _capped(net, ours, sign)
     if net is None:
         # Not known to be closed — unless our own exit order says it filled.
         state = (_order_state(fyers_client, position.sl_order_id)
@@ -1234,7 +1250,7 @@ async def _close_live(
 
         None: done, go on. Otherwise what to return.
         """
-        nonlocal net
+        nonlocal net, proof
         order_id = position.sl_order_id
         # Gone only on FYERS' word: it shows that order cancelled, rejected or
         # filled. An acknowledged cancel, or a book that doesn't list it, proves
@@ -1292,6 +1308,12 @@ async def _close_live(
         position.sl_order_id = None
 
         net = _broker_net_qty(fyers_client, symbol)
+        if net:
+            ours = await orders.owned(fyers_client, account_id, symbol)
+            if ours is None and proof is not None:
+                ours = proof - sign * filled    # what was proven, less what the stop took
+            proof = ours
+            net = net if ours is None else _capped(net, ours, sign)
         if net is None:
             await _replace_protective_sl(fyers_client, position, sl_tag)
             return await refuse("the broker's positions became unreadable")
@@ -1354,7 +1376,7 @@ async def _close_live(
 
     if part and net and position.partial_exit_qty:
         # Some of it has been sold already (by the SL or an earlier try).
-        await _replace_protective_sl(fyers_client, position, sl_tag)
+        await _replace_protective_sl(fyers_client, position, sl_tag, proven=proof)
         await db_session.commit()
         return False
 
@@ -1367,7 +1389,8 @@ async def _close_live(
     quantity = min(part or position.quantity, position.quantity, abs(net))
     payload["qty"] = quantity
     resp = await orders.send(
-        fyers_client, account_id, payload, orders.CLOSE, tag=close_tag, prepared=True)
+        fyers_client, account_id, payload, orders.CLOSE, tag=close_tag, prepared=True,
+        proven=proof)
     if orders.is_unknown(resp):
         # Not sent again — and no new stop-loss either, whatever the books
         # show: if the close does exist, the two together would sell twice.
@@ -1387,7 +1410,8 @@ async def _close_live(
         # way, goes back at once, for what FYERS holds (or held just before).
         if position.sl_order_id is None:
             held = net if held is None or held * sign <= 0 else held
-            await _replace_protective_sl(fyers_client, position, sl_tag, quantity=abs(held))
+            await _replace_protective_sl(
+                fyers_client, position, sl_tag, quantity=abs(held), proven=proof)
         return await refuse(f"FYERS rejected the close of {quantity}: {error}")
 
     logger.warning("LIVE CLOSE ORDER placed: %s %s qty=%d reason=%s orderid=%s",
@@ -1405,7 +1429,8 @@ async def _close_live(
     filled, fill_price, status = state or (0, 0.0, None)
     if part:
         return await _finish_partial_exit(
-            fyers_client, position, order_id, quantity, state, db_session, refuse, sl_tag)
+            fyers_client, position, order_id, quantity, state, db_session, refuse, sl_tag,
+            proof)
     if filled < quantity and status not in _DEAD_ORDER_STATUSES:
         # Not known to have filled (it may not even be listed yet). Keep it as the standing exit order: the next attempt cancels it and
         # accounts for its fills before sending anything else.
@@ -1417,7 +1442,9 @@ async def _close_live(
     if filled < quantity:
         if filled:
             _book_partial_exit(position, filled, fill_price)
-        await _replace_protective_sl(fyers_client, position, sl_tag)
+        await _replace_protective_sl(
+            fyers_client, position, sl_tag,
+            proven=None if proof is None else proof - sign * filled)
         return await refuse(f"close order {order_id} ended with {filled}/{quantity} filled")
 
     return await finish(fill_price or exit_price, reason)
@@ -1425,7 +1452,7 @@ async def _close_live(
 
 async def _finish_partial_exit(
     fyers_client, position: Position, order_id: str, quantity: int, state, db_session, refuse,
-    sl_tag: str,
+    sl_tag: str, proof: int | None,
 ) -> bool:
     """Book a partial exit's fills and protect what's left."""
     if state is not None and state[2] in _LIVE_ORDER_STATUSES:
@@ -1454,7 +1481,9 @@ async def _finish_partial_exit(
         if position.quantity > 0:
             position.sl_price = float(
                 round_stop(position.symbol, position.entry_price, position.direction))
-    await _replace_protective_sl(fyers_client, position, sl_tag)
+    if proof is not None:
+        proof -= filled if position.direction == "LONG" else -filled
+    await _replace_protective_sl(fyers_client, position, sl_tag, proven=proof)
     await db_session.commit()
     return False
 
@@ -1507,6 +1536,14 @@ def _broker_net_qty(fyers_client, symbol: str) -> int | None:
     return None
 
 
+def _capped(net: int, ours: int, sign: int) -> int:
+    """The broker's net limited to our shares: never more than our fills bought. The
+    opposite side is returned as it is, for the caller to refuse."""
+    if net * sign < 0:
+        return net
+    return sign * min(net * sign, max(ours * sign, 0))
+
+
 def _order_state(fyers_client, order_id: str) -> tuple[int, float, int | None] | None:
     """(filled quantity, average price, status) of an order.
 
@@ -1542,7 +1579,7 @@ def _restored_sl(position: Position) -> dict:
 
 async def _replace_protective_sl(
     fyers_client, position: Position, tag: str | None = None, *,
-    quantity: int | None = None,
+    quantity: int | None = None, proven: int | None = None,
 ) -> None:
     """Place a new SL after the old one was cancelled (a failed or partial close).
 
@@ -1550,13 +1587,18 @@ async def _replace_protective_sl(
     FYERS shows held, if that is not what the row says (never more than it).
     """
     payload = _restored_sl(position)
+    ours = await orders.owned(fyers_client, position.account_id, position.symbol)
+    ours = proven if ours is None else ours
+    sold_by = 1 if position.direction == "LONG" else -1
+    if ours is not None and ours * sold_by > 0:     # a stale row must not cost the stop
+        quantity = min(quantity or payload["qty"], abs(ours))
     if quantity is not None and 0 < quantity < payload["qty"]:
         payload["qty"] = quantity
         await orders.withdraw(tag)          # saved for the row's quantity
         tag = None
     resp = await orders.send_stop(
         fyers_client, position.account_id, payload,
-        tag=tag, prepared=tag is not None)
+        tag=tag, prepared=tag is not None, proven=proven)
     if orders.is_unknown(resp):
         return      # already alerted; recovery attaches it or places another
     if resp.success and resp.order_id:
@@ -2429,40 +2471,42 @@ async def _execute_paper_scan():
                     )
                     live_open_pos = live_pos_result.scalars().all()
 
-                    for lpos in live_open_pos:
-                        try:
-                            live_fyers = await _own_account_client(
-                                lpos, all_live_clients, "Live monitoring"
-                            )
-                            if live_fyers is None:
-                                continue
+                    # Managing an open position never waits behind the scan's bulk data.
+                    with priority_calls():
+                        for lpos in live_open_pos:
+                            try:
+                                live_fyers = await _own_account_client(
+                                    lpos, all_live_clients, "Live monitoring"
+                                )
+                                if live_fyers is None:
+                                    continue
 
-                            quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
-                            if quote.get("s") != "ok" or not quote.get("d"):
-                                continue
+                                quote = live_fyers._fyers_model.quotes(data={"symbols": lpos.symbol})
+                                if quote.get("s") != "ok" or not quote.get("d"):
+                                    continue
 
-                            ltp = float(quote["d"][0]["v"]["lp"])
-                            decision = _exit_decision(
-                                live_fyers._fyers_model, lpos, ltp, stop=lpos.sl_price,
-                                # R is fixed at entry; the stop trails.
-                                risk=lpos.initial_sl_distance or abs(
-                                    float(lpos.entry_price) - float(lpos.sl_price)),
-                                partial_done=bool(lpos.partial_exit_qty))
-                            if decision.trail_from is not None:
-                                try:
-                                    await _trail_live_stop(
-                                        live_fyers, lpos, decision.trail_from)
-                                except Exception as exc:
-                                    logger.debug("Trail SL update failed for %s: %s", lpos.symbol, exc)
-                            elif decision.reason and await _apply_live_exit(
-                                live_fyers, lpos, decision, live_session, scan_result
-                            ):
-                                continue
+                                ltp = float(quote["d"][0]["v"]["lp"])
+                                decision = _exit_decision(
+                                    live_fyers._fyers_model, lpos, ltp, stop=lpos.sl_price,
+                                    # R is fixed at entry; the stop trails.
+                                    risk=lpos.initial_sl_distance or abs(
+                                        float(lpos.entry_price) - float(lpos.sl_price)),
+                                    partial_done=bool(lpos.partial_exit_qty))
+                                if decision.trail_from is not None:
+                                    try:
+                                        await _trail_live_stop(
+                                            live_fyers, lpos, decision.trail_from)
+                                    except Exception as exc:
+                                        logger.debug("Trail SL update failed for %s: %s", lpos.symbol, exc)
+                                elif decision.reason and await _apply_live_exit(
+                                    live_fyers, lpos, decision, live_session, scan_result
+                                ):
+                                    continue
 
-                            scan_result["positions_updated"] += 1
+                                scan_result["positions_updated"] += 1
 
-                        except Exception as exc:
-                            logger.debug("Live position update failed for %s: %s", lpos.symbol, exc)
+                            except Exception as exc:
+                                logger.debug("Live position update failed for %s: %s", lpos.symbol, exc)
 
                     await live_session.commit()
             except Exception as exc:

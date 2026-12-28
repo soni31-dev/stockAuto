@@ -12,6 +12,8 @@ from backend.api.routes import paper_trading as pt
 from backend.services.broker_api import OrderResponse
 from tests.fake_broker import cancels_show_in_book
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 
 def _position(direction="LONG", quantity=4):
     return SimpleNamespace(
@@ -36,6 +38,7 @@ def _client(*, cancel_ok=True, fills=0, net_qty=4, close_ok=True):
     client._fyers_model.positions.return_value = {
         "s": "ok", "netPositions": [{"symbol": "NSE:TEST-EQ", "netQty": net_qty}],
     }
+    client._fyers_model.tradebook.return_value = {"s": "ok", "tradeBook": []}
     return cancels_show_in_book(client)
 
 

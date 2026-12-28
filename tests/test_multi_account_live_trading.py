@@ -18,6 +18,8 @@ import pytest
 from backend.core.live_executor import LiveTradeRequest
 from backend.services.broker_api import OrderResponse
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 IST = timezone(timedelta(hours=5, minutes=30))
 
 # ---------------------------------------------------------------------------
@@ -39,6 +41,15 @@ def _ok(order_id: str) -> OrderResponse:
 
 def _err(msg: str) -> OrderResponse:
     return OrderResponse(order_id="", status="error", message=msg, success=False)
+
+
+@pytest.fixture(autouse=True)
+def entries_are_proven_filled(monkeypatch):
+    """These fakes keep no trade book: take each accepted entry as filled in full."""
+    async def filled(client, tag):
+        return 10_000
+
+    monkeypatch.setattr("backend.services.orders.wait_for_fills", filled)
 
 
 def _make_fyers_client(acct_id: str, entry_ok: bool = True, sl_ok: bool = True):

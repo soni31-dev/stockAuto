@@ -20,7 +20,7 @@ from tests.test_order_safety import (  # noqa: F401  (fixtures)
 )
 from tests.test_review9_live import unconfirmed_cancel
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("long_shares_are_held")]
 
 STOP = {"symbol": SYMBOL, "qty": 10, "type": 3, "side": -1, "stopPrice": 98.0,
         "productType": "INTRADAY"}

@@ -26,6 +26,17 @@ class FakeBroker:
         self.book_up = self.positions_up = True
         self.pending_market = False
 
+    def lose_books_on_send(self):
+        """The books are readable for the checks before an order, then go down as it goes."""
+        real = self.place_order
+
+        def place(data):
+            self.book_up = False
+            return real(data)
+
+        self.place_order = place
+        return self
+
     def place_order(self, data):
         self.sent.append(data)
         answer = self.answers.pop(0) if self.answers else "ok"

@@ -33,6 +33,8 @@ from backend.core.live_preflight import (
 )
 from backend.services.broker_api import OrderResponse
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -83,6 +85,15 @@ class TestOrderPayloads:
 # ---------------------------------------------------------------------------
 # Live executor — execution paths
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def entries_are_proven_filled(monkeypatch):
+    """These fakes keep no trade book: take each accepted entry as filled in full."""
+    async def filled(client, tag):
+        return 10_000
+
+    monkeypatch.setattr("backend.services.orders.wait_for_fills", filled)
 
 
 class _FakeFyers:

@@ -20,6 +20,8 @@ from tests.fake_broker import FakeBroker, client_for
 from tests.market_sim import ACCOUNT_ID, SETTINGS, SimulatedDay, reset_db, synthetic_candles
 from tests.test_order_safety import SYMBOL, alerts, enter, positions, world  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 MARKET = {s: synthetic_candles(s, seed=1) for s in EXPANDED_UNIVERSE[:20]}
 
 
@@ -220,8 +222,7 @@ async def test_the_20_second_monitor_recovers_through_orders(world, monkeypatch,
     """check_loss_limits (every 20 s) -> resolve_orders -> protect_entry -> orders.send."""
     from backend.services.loss_limit import check_loss_limits
     from tests.test_order_safety import protected_once
-    broker = FakeBroker("lost_after")
-    broker.book_up = False
+    broker = FakeBroker("lost_after").lose_books_on_send()
     client = client_for(broker)
     assert (await enter(client)).error_code == "ENTRY_UNKNOWN"
     monkeypatch.setattr(pt, "_get_all_fyers_clients", lambda: {ACCOUNT_ID: client})

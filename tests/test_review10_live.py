@@ -13,7 +13,7 @@ from tests.fake_broker import FakeBroker, client_for
 from tests.market_sim import ACCOUNT_ID
 from tests.test_order_safety import DatabaseDown, alerts, world  # noqa: F401 (fixtures)
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("long_shares_are_held")]
 
 
 async def test_global_kill_switch_action_is_persisted_in_audit_log(world):
@@ -38,7 +38,7 @@ async def test_concurrent_journals_keep_each_accounts_symbol_scope(world, monkey
     symbols = [f"NSE:SCOPE{i}-EQ" for i in range(count)]
     items = []
     for i, (account, symbol) in enumerate(zip(accounts, symbols)):
-        payload = {"symbol": symbol, "qty": 1, "type": 2, "side": 1, "stopPrice": 0}
+        payload = {"symbol": symbol, "qty": 1, "type": 2, "side": -1, "stopPrice": 0}
         tag = await orders.prepare(account, payload, orders.STOP_LOSS)
         items.append((account, symbol, tag, payload, client_for(FakeBroker())))
 

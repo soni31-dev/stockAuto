@@ -23,6 +23,8 @@ from backend.services.fyers_rate_limiter import (
     wrap_fyers_model,
 )
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 IST = timezone(timedelta(hours=5, minutes=30))
 
 

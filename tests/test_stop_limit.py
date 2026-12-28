@@ -28,6 +28,8 @@ from tests.fake_broker import FakeBroker, client_for
 from tests.market_sim import ACCOUNT_ID
 from tests.test_order_safety import SYMBOL, alerts, enter, positions, world  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 BUFFER = 0.985      # FYERS' limit: about 1.5% below the trigger (156.48 for 158.86)
 
 
@@ -440,6 +442,7 @@ class TestTheStopQuantityInTheMonitor:
             assert resp.status == "not_sent" and len(broker.sent) == sent
             assert "on hold" in resp.message
         other = {**order, "symbol": "NSE:OTHER-EQ"}
+        broker.net["NSE:OTHER-EQ"] = 5      # the shares that close takes
         assert not await orders.is_blocked(ACCOUNT_ID, "NSE:OTHER-EQ")
         assert (await orders.send(client, ACCOUNT_ID, other, orders.CLOSE)).status != "not_sent"
 

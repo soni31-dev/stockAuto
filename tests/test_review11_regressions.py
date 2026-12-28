@@ -16,6 +16,8 @@ from backend.services import orders
 from tests.fake_broker import FakeBroker, client_for
 from tests.market_sim import ACCOUNT_ID
 
+pytestmark = pytest.mark.usefixtures("long_shares_are_held")
+
 
 URL = "https://api-t1.fyers.in/api/v3/orders/sync"
 BODY = {"symbol": "NSE:SIM-EQ", "qty": 10, "type": 1, "side": -1,

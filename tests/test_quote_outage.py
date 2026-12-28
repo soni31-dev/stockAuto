@@ -20,7 +20,7 @@ from backend.services.trading_account import load_state, save_settings
 from tests.fake_broker import FakeBroker, client_for
 from tests.market_sim import ACCOUNT_ID, SETTINGS, SimulatedDay, reset_db, synthetic_candles
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("holdings_are_ours")]
 
 IST = timezone(timedelta(hours=5, minutes=30))
 SYMBOL = "NSE:SIM-EQ"

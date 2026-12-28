@@ -51,6 +51,7 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
+from backend.services.fyers_rate_limiter import priority_calls
 from backend.core.config import get_settings
 from backend.database import get_async_session
 from backend.services.broker_api import OrderResponse
@@ -760,6 +761,23 @@ class IntentStore:
                 {"ids": sorted({o for _, o in pairs})})).all()
         return {(str(a), str(o)) for a, o in rows} & pairs
 
+    async def tags(self, account_id, symbol: str | None = None) -> dict[str, int | None]:
+        """Every recorded order's tag and side, for one account (and symbol)."""
+        sql = ("SELECT tag, payload->>'side' FROM order_intents WHERE account_id = :a"
+               + (" AND symbol = :s" if symbol else ""))
+        async with self._session() as s:
+            rows = await s.execute(text(sql), {"a": str(account_id), "s": symbol})
+            return {r[0]: int(r[1]) if r[1] else None for r in rows}
+
+    async def knows(self, account_id, order_id) -> bool:
+        """Is this an order id we sent, or a position's recorded exit?"""
+        async with self._session() as s:
+            return (await s.execute(text(
+                "SELECT 1 FROM order_intents WHERE account_id::text = :a AND order_id = :o "
+                "UNION ALL SELECT 1 FROM positions WHERE account_id::text = :a "
+                "AND sl_order_id = :o LIMIT 1"),
+                {"a": str(account_id), "o": str(order_id)})).first() is not None
+
     async def by_order_id(self, account_id, order_id) -> Intent | None:
         async with get_async_session() as s:
             row = (await s.execute(text(
@@ -1191,6 +1209,127 @@ def hold_blocks(hold: Hold, purpose: str | None, quantity: int | None = None) ->
         return None
     return (f"{hold.symbol} is on hold ({hold.state}): {hold.why}. Nothing is sent in it "
             f"until it is settled with FYERS")
+
+
+# --- What is ours -------------------------------------------------------------
+#
+# Only fills that carry a tag we recorded are ours. A position, an intent, an
+# order's acknowledgement, a tag that merely looks like ours or an equal net
+# quantity prove nothing: the shares may be the user's.
+
+async def our_tags(account_id, symbol: str | None = None) -> dict[str, int | None]:
+    """The tags of the orders we recorded for this account (and symbol), each with its
+    side. From the journal (side unknown) when the database can't be read."""
+    try:
+        return await store.tags(account_id, symbol)
+    except Exception as exc:
+        logger.error("Our orders are read from the journal (database: %s)", exc)
+    try:
+        events = _journaled().events
+    except OSError as exc:
+        logger.error("Order journal unreadable: %s", exc)
+        return {}
+    return {e[1]: None for e in events if e[0] == _SEND_ENTRY and e[2] == str(account_id)
+            and (symbol is None or e[3] == symbol)}
+
+
+def _tag_of(row: dict) -> str:
+    return str(row.get("orderTag") or "").split(":", 1)[-1]
+
+
+async def owned(client, account_id, symbol: str) -> int | None:
+    """Our net shares in ``symbol``: bought less sold by the fills FYERS' trade book shows
+    under our tags. 0: we bought (or sold) and have since closed it. None: no proof either
+    way (the trade book can't be read, or shows no fill of ours), so nothing may be sent."""
+    tags = await our_tags(account_id, symbol)
+    try:
+        with priority_calls():      # a close must not be refused for our own data budget
+            trades = client._fyers_model.tradebook()
+        if not isinstance(trades, dict) or trades.get("s") != "ok":
+            return None
+        fills = [t for t in trades.get("tradeBook") or [] if _tag_of(t) in tags]
+        net, rows = 0, None
+        for t in fills:
+            side = tags[_tag_of(t)] or int(t.get("side") or 0)
+            if side not in (1, -1):     # the database is down and the trade doesn't say
+                if rows is None:
+                    with priority_calls():
+                        book = client._fyers_model.orderbook()
+                    rows = {str(o.get("id")): o for o in book.get("orderBook") or []}
+                side = int(rows[str(t.get("orderNumber"))]["side"])
+            net += side * int(t.get("tradedQty") or 0)
+        return net if fills else None
+    except Exception as exc:
+        logger.warning("Trade book unreadable (owned): %s", exc)
+        return None
+
+
+def filled_by_tag(client, tag: str) -> int | None:
+    """Shares the trade book shows filled under this tag; None if it can't be read."""
+    try:
+        with priority_calls():
+            trades = client._fyers_model.tradebook()
+        if not isinstance(trades, dict) or trades.get("s") != "ok":
+            return None
+        return sum(int(t.get("tradedQty") or 0) for t in trades.get("tradeBook") or []
+                   if _tag_of(t) == tag)
+    except Exception as exc:
+        logger.warning("Trade book unreadable: %s", exc)
+        return None
+
+
+async def wait_for_fills(client, tag: str) -> int:
+    """The shares proven filled under this tag, giving a just-sent order time to show."""
+    for attempt in range(_VISIBLE_POLLS):
+        filled = filled_by_tag(client, tag)
+        if filled:
+            return filled
+        if attempt < _VISIBLE_POLLS - 1:
+            await asyncio.sleep(_VISIBLE_PAUSE)
+    return 0
+
+
+async def _is_our_order(client, account_id, order_id) -> bool:
+    """May we cancel it? Our records know the id, or its row carries one of our tags."""
+    try:
+        if await store.knows(account_id, order_id):
+            return True
+    except Exception as exc:
+        logger.error("Order ids unreadable (%s); judging %s by its tag", exc, order_id)
+    tags = await our_tags(account_id)
+    try:
+        with priority_calls():
+            book = client._fyers_model.orderbook()
+        return any(str(o.get("id")) == str(order_id) and _tag_of(o) in tags
+                   for o in book.get("orderBook") or [])
+    except Exception as exc:
+        logger.warning("Order book unreadable: %s", exc)
+        return False
+
+
+async def _exposure(client, account_id, symbol: str) -> str | None:
+    """Why no new position may be opened in ``symbol`` now; None if everything FYERS shows
+    in it is ours. An entry would net against outside shares, or join an outside order."""
+    try:
+        with priority_calls():
+            net = positions_net(client)
+            book = client._fyers_model.orderbook()
+        rows = book.get("orderBook") if book.get("s") == "ok" else None
+    except Exception as exc:
+        logger.warning("Order book unreadable: %s", exc)
+        net = rows = None
+    if net is None or rows is None:
+        return "FYERS' positions and order book can't both be read"
+    tags = await our_tags(account_id, symbol)
+    outside = net.get(symbol, 0)
+    if outside:
+        outside -= await owned(client, account_id, symbol) or 0
+    foreign = [o for o in rows if o.get("symbol") == symbol
+               and o.get("status") in ORDER_LIVE and _tag_of(o) not in tags]
+    if outside or foreign:
+        return (f"FYERS shows {outside} shares and {len(foreign)} working order(s) in "
+                f"{symbol} that are not ours; they are left alone")
+    return None
 
 
 async def is_blocked(account_id, symbol: str) -> bool:
@@ -2019,7 +2158,7 @@ async def new_orders_blocked(account_id) -> str | None:
 async def send(
     client, account_id, payload: dict, purpose: str, *,
     tag: str | None = None, parent: str | None = None, request: dict | None = None,
-    prepared: bool = False, check_room: bool = False,
+    prepared: bool = False, check_room: bool = False, proven: int | None = None,
 ) -> OrderResponse:
     """Place one order: exactly one attempt, ever.
 
@@ -2046,7 +2185,8 @@ async def send(
 
     if purpose == ENTRY:
         # New positions only: stop-losses and closes protect what is open.
-        why = await new_orders_blocked(account_id)
+        why = (await new_orders_blocked(account_id)
+               or await _exposure(client, account_id, symbol))
         if why:
             await withdraw(tag)
             return await refuse(why)
@@ -2070,6 +2210,20 @@ async def send(
             logger.warning("%s NOT sent: %s", what, why)
             refused = await refuse(why)
             return OrderResponse(status=NO_ROOM, message=refused.message)
+
+    # A stop-loss or close never takes more than our own fills bought.
+    if purpose != ENTRY:
+        ours = await owned(client, account_id, symbol)
+        # A close proves ownership before it cancels the stop; a trade book that fails in
+        # between must not leave the position with neither.
+        ours = proven if ours is None else ours
+        if ours is None or -int(payload["side"]) * ours < int(payload["qty"]):
+            await withdraw(tag)
+            refused = await refuse(
+                "FYERS' trade book doesn't prove these shares are ours"
+                if ours is None else f"only {ours} of these shares are ours")
+            return (OrderResponse(status=NO_ROOM, message=refused.message)
+                    if purpose == STOP_LOSS else refused)
 
     tag = tag or new_tag()
     _scope[tag] = (account_id, symbol)
@@ -2203,6 +2357,10 @@ def _journal_call(kind: str, order_id: str, *more: str) -> None:
 async def cancel(client, account_id, order_id, why: str) -> OrderResponse:
     """Cancel one order at FYERS. One attempt; the caller checks what became
     of it (find), as a lost answer may still have cancelled it."""
+    if not await _is_our_order(client, account_id, order_id):
+        logger.error("Cancel of %s NOT sent: it is not one of our orders", order_id)
+        return OrderResponse(order_id=str(order_id), status="not_sent",
+                             message="not sent: it is not one of our orders")
     try:
         _journal_call(_CANCEL, order_id)
     except OSError as exc:

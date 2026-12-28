@@ -38,6 +38,15 @@ class MemoryIntentStore(IntentStore):
         if row and row.status in (ACCEPTED, UNKNOWN):
             await self.mark(row.tag, status)
 
+    async def tags(self, account_id, symbol=None):
+        return {r.tag: int(r.payload["side"]) if (r.payload or {}).get("side") else None
+                for r in self.rows.values()
+                if str(r.account_id) == str(account_id) and symbol in (None, r.symbol)}
+
+    async def knows(self, account_id, order_id):
+        return any(str(r.account_id) == str(account_id) and str(r.order_id) == str(order_id)
+                   for r in self.rows.values())
+
     async def by_order_id(self, account_id, order_id):
         found = [r for r in self.rows.values()
                  if (r.account_id, r.order_id) == (str(account_id), str(order_id))]

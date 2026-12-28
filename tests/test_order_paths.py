@@ -15,6 +15,8 @@ from tests.test_order_safety import (  # noqa: F401  (fixtures)
     MARKET, alerts, close, enter, positions, world,
 )
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 
 class TestCancel:
     async def test_journaled_before_it_goes(self, alerts, order_store):

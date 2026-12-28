@@ -25,6 +25,8 @@ from backend.services.broker_api import OrderResponse
 from tests.fake_broker import FakeBroker, client_for
 from tests.market_sim import ACCOUNT_ID, reset_db, switch_live_on
 
+pytestmark = pytest.mark.usefixtures("holdings_are_ours")
+
 SYMBOL = "NSE:SIM-EQ"
 MARKET = {"symbol": SYMBOL, "qty": 10, "type": 2, "side": 1, "stopPrice": 0}
 
@@ -45,6 +47,8 @@ def alerts(monkeypatch):
 
 
 async def send(broker, purpose=orders.ENTRY, order=MARKET):
+    if purpose != orders.ENTRY:     # a stop or close needs the shares it takes to be held
+        broker.net.setdefault(order["symbol"], -order["side"] * order["qty"])
     return await orders.send(client_for(broker), ACCOUNT_ID, order, purpose)
 
 
@@ -96,8 +100,7 @@ class TestSend:
     @pytest.mark.parametrize("purpose", [orders.ENTRY, orders.CLOSE, orders.STOP_LOSS])
     async def test_order_book_unavailable_no_resend_and_alert(
             self, alerts, order_store, arrived, purpose):
-        broker = FakeBroker(arrived)
-        broker.book_up = False
+        broker = FakeBroker(arrived).lose_books_on_send()
         resp = await send(broker, purpose)
         assert len(broker.sent) == 1
         assert resp.unknown and not resp.success
@@ -179,6 +182,7 @@ class TestSend:
         tag = await orders.prepare(ACCOUNT_ID, MARKET, orders.STOP_LOSS)
         order_store.attempted = AsyncMock(side_effect=RuntimeError("db down"))
         broker = FakeBroker()
+        broker.net[SYMBOL] = -10        # the buy stop closes a short
         resp = await orders.send(client_for(broker), ACCOUNT_ID, MARKET, orders.STOP_LOSS,
                                  tag=tag, prepared=True)
         assert resp.success and broker.sent[0]["orderTag"] == tag
@@ -192,7 +196,9 @@ class TestSend:
         tag = await orders.prepare(ACCOUNT_ID, MARKET, orders.STOP_LOSS)
         attempted, mark = order_store.attempted, order_store.mark
         order_store.attempted = order_store.mark = AsyncMock(side_effect=RuntimeError("db down"))
-        await orders.send(client_for(FakeBroker()), ACCOUNT_ID, MARKET, orders.STOP_LOSS,
+        broker = FakeBroker()
+        broker.net[SYMBOL] = -10        # the buy stop closes a short
+        await orders.send(client_for(broker), ACCOUNT_ID, MARKET, orders.STOP_LOSS,
                           tag=tag, prepared=True)
         order_store.attempted, order_store.mark = attempted, mark    # back up again
         await orders.withdraw(tag)
@@ -365,8 +371,7 @@ class TestEntry:
         assert p.sl_order_id == broker.working_stops[0]["id"]
 
     async def test_unknown_entry_is_found_and_protected_once_the_book_is_back(self, world):
-        broker = FakeBroker("lost_after")
-        broker.book_up = False
+        broker = FakeBroker("lost_after").lose_books_on_send()
         client = client_for(broker)
         result = await enter(client)
         assert result.error_code == "ENTRY_UNKNOWN" and await positions() == []
@@ -398,15 +403,22 @@ class TestEntry:
         assert not await orders.is_blocked(ACCOUNT_ID, SYMBOL)
         assert len(broker.sent) == 1                 # resolving sends nothing for it
 
-    async def test_found_by_its_position_when_the_books_lag(self, world):
+    async def test_a_holding_is_not_adopted_while_the_books_lag(self, world):
         broker = FakeBroker("lost_after")
         client = client_for(broker)
         books = broker.orderbook, broker.tradebook
-        broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
-        broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+        real = broker.place_order
+
+        def place(data):    # the books stop showing anything once it has gone
+            broker.orderbook = lambda data=None: {"s": "ok", "orderBook": []}
+            broker.tradebook = lambda data=None: {"s": "ok", "tradeBook": []}
+            return real(data)
+
+        broker.place_order = place
         assert (await enter(client)).error_code == "ENTRY_UNKNOWN"
         await recover(client)
-        protected_once(broker)
+        assert await positions() == [] and not broker.working_stops
+        assert await orders.is_blocked(ACCOUNT_ID, SYMBOL)
         broker.orderbook, broker.tradebook = books
         await recover(client)
         protected_once(broker)
@@ -1108,6 +1120,7 @@ class TestDatabaseDown:
     async def test_recovered_entry(self, world, monkeypatch):
         from backend.core.live_executor import protect_entry
         broker = FakeBroker()
+        broker._accept(dict(MARKET, orderTag="T"))      # the entry's own fill
         async with get_async_session() as s:
             DatabaseDown(monkeypatch)
             result = await protect_entry(client_for(broker), REQUEST, s, "T", "O1")
@@ -1390,6 +1403,7 @@ class TestStateMachine:
         await switch_live_on()
         await put("T1", status, purpose)
         broker = FakeBroker()
+        broker.net[SYMBOL] = -10        # a stop or close here takes these shares
         resp = await orders.send(client_for(broker), ACCOUNT_ID, MARKET, purpose,
                                  tag="T1", prepared=True)
         assert broker.sent == [] and not resp.success
@@ -1460,6 +1474,7 @@ class TestJournal:
     async def _send(self, store, broker):
         tag = await orders.prepare(ACCOUNT_ID, MARKET, orders.CLOSE)
         store.attempted = AsyncMock(side_effect=RuntimeError("db down"))
+        broker.net.setdefault(SYMBOL, -10)      # the shares this close takes
         resp = await orders.send(client_for(broker), ACCOUNT_ID, MARKET, orders.CLOSE,
                                  tag=tag, prepared=True)
         return tag, resp
@@ -1504,6 +1519,7 @@ class TestJournal:
         monkeypatch.setattr(order_store, "attempted", AsyncMock(side_effect=RuntimeError("db down")))
         monkeypatch.setattr(order_store, "mark", AsyncMock(side_effect=RuntimeError("db down")))
         broker = FakeBroker("lost_before")
+        broker.net[SYMBOL] = -10        # the shares this close takes
         await orders.send(client_for(broker), ACCOUNT_ID, MARKET, orders.CLOSE,
                           tag=tag, prepared=True)
         assert len(broker.sent) == 1
@@ -1675,8 +1691,7 @@ class TestNotFoundIsNotProof:
     """Every other place where FYERS not showing something could mislead."""
 
     async def test_entry_that_filled_but_whose_position_is_not_listed(self, world):
-        broker = FakeBroker("lost_after")
-        broker.book_up = False
+        broker = FakeBroker("lost_after").lose_books_on_send()
         client = client_for(broker)
         await enter(client)
         broker.book_up, broker.net = True, {}

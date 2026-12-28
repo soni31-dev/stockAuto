@@ -267,3 +267,53 @@ def as_if_through_orders(monkeypatch):
         real_hold(owner, model)
     monkeypatch.setattr(orders, "hold_sdk", hold)
     monkeypatch.setattr(orders, "order_sdk", lambda owner: held.get(owner))
+
+
+@pytest.fixture
+def holdings_are_ours(monkeypatch):
+    """For tests whose holdings are the app's own but are seeded straight into the fake
+    broker, with no tagged fill behind them. What FYERS shows held counts as ours; with
+    the trade book unreadable there is still no proof. The real rule (only tagged fills)
+    is tested in tests/acceptance/v1_core/test_tagged_fills.py."""
+    from backend.services import orders
+    real = orders.owned
+
+    async def owned(client, account_id, symbol):
+        try:
+            trades = client._fyers_model.tradebook()
+            readable = isinstance(trades, dict) and trades.get("s") == "ok"
+        except Exception:
+            readable = False
+        if not readable:
+            return None
+        net = (orders.positions_net(client) or {}).get(symbol)
+        return net if net else await real(client, account_id, symbol)
+
+    monkeypatch.setattr(orders, "owned", owned)
+    # Likewise a seeded stop with no record behind it is the app's. One FYERS shows as
+    # placed by hand is not.
+    known = orders._is_our_order
+
+    async def is_our_order(client, account_id, order_id):
+        if await known(client, account_id, order_id):
+            return True
+        try:
+            rows = client._fyers_model.orderbook().get("orderBook") or []
+        except Exception:
+            rows = []
+        row = next((o for o in rows if str(o.get("id")) == str(order_id)), {})
+        return row.get("orderTag") != "2:Untagged"
+
+    monkeypatch.setattr(orders, "_is_our_order", is_our_order)
+
+
+@pytest.fixture
+def long_shares_are_held(monkeypatch):
+    """For tests about the journal and in-doubt orders, whose stops and closes sell shares
+    that no test ever bought: the app holds enough, whatever the books show."""
+    from backend.services import orders
+
+    async def owned(client, account_id, symbol):
+        return 1000
+
+    monkeypatch.setattr(orders, "owned", owned)

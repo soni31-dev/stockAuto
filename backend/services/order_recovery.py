@@ -600,12 +600,7 @@ async def _resolve_entry(intent, client, context: str) -> None:
         net = _broker_net_qty(client, intent.symbol)
         found = orders.find(client, intent.tag)
 
-        # (Never for an order that was never sent: the holding would be the user's.)
-        if (found == orders.ABSENT and net is not None and net * sign > 0 and request
-                and not orders.never_sent(intent)):
-            # The books don't list it (yet), but the position is there.
-            found = {"id": intent.order_id or "", "status": 2, "message": "",
-                     "filled": min(abs(net), request["quantity"]), "price": 0.0}
+        # A holding is never adopted for an order FYERS doesn't show: it may be the user's.
         if not isinstance(found, dict):
             if orders.never_sent(intent):
                 await orders.learn(intent, orders.CANCELLED, message="never sent")
@@ -622,6 +617,13 @@ async def _resolve_entry(intent, client, context: str) -> None:
             await orders.learn(intent, orders.REJECTED, found["id"], found["message"])
             return
         await orders.learn(intent, orders.ACCEPTED, found["id"])
+
+        # Only the trade book proves what it filled.
+        proven = orders.filled_by_tag(client, intent.tag)
+        if not proven:
+            await _alert(intent, context, "it shows as filled, but the trade book doesn't "
+                                          "show its fill yet")
+            return
 
         # It filled. Is the position still there?
         if net is None:
@@ -644,7 +646,7 @@ async def _resolve_entry(intent, client, context: str) -> None:
                 return
 
         # A stop-loss that may exist is never placed a second time.
-        request["quantity"] = min(found["filled"], abs(net))
+        request["quantity"] = min(proven, abs(net))
         sl_order_id, place_stop = None, True
         stop = await orders.store.last_child(intent.tag, orders.STOP_LOSS)
         if stop is not None and stop.may_exist:

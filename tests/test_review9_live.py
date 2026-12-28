@@ -23,7 +23,7 @@ from tests.test_order_safety import (
     MARKET, SYMBOL, add_position, close, enter, positions, recover, user_resolves,
 )
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("holdings_are_ours")]
 
 
 @pytest.fixture
